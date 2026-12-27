@@ -3,7 +3,7 @@ import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { useIsMutating, useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { api, type BooruArchiveCleanup, type BooruKey, type BooruHashCounts, type BooruCacheCounts, type BooruCacheSnapshot, type BooruPackInfo, type BooruShareProgress, type BooruShareStatus, type ContributionQueueStatus, type CreatorProfileCounts, type CreatorProfileUploadReceipt } from "../lib/api";
+import { api, type BooruArchiveCleanup, type BooruKey, type BooruCacheCounts, type BooruCacheSnapshot, type BooruPackInfo, type BooruShareProgress, type BooruShareStatus, type ContributionQueueStatus, type CreatorProfileCounts, type CreatorProfileUploadReceipt } from "../lib/api";
 import { ask } from "../lib/ask";
 import { formatBytes, formatRelative } from "../lib/media";
 import { notify } from "./Toasts";
@@ -47,34 +47,36 @@ export function CacheRepositoryLink() {
   </a>;
 }
 
-function SummaryCard({ title, posts, hashes, children }: {
-  title: string; posts?: number; hashes?: BooruHashCounts | null; children: ReactNode;
-}) {
-  return (
-    <article className="booru-cache-stat">
-      <h3>{title}</h3>
-      <h4 className="repository-stat-heading">Booru cache</h4>
-      <dl>
-        <div><dt>Cached posts</dt><dd>{number(posts)}</dd></div>
-        <div><dt>Unique files <small>by MD5</small></dt><dd>{number(hashes?.uniqueFiles)}</dd></div>
-      </dl>
-      {hashes && <p className="small muted">{number(hashes.postsWithoutMd5)} {hashes.postsWithoutMd5 === 1 ? "post" : "posts"} without a usable MD5</p>}
-      {children}
-    </article>
-  );
+// These are net count differences, not a set comparison or upload estimate.
+function CountDifference({ published, local }: { published?: number; local?: number }) {
+  const delta = local != null && published != null ? local - published : undefined;
+  return <span className="repository-count-difference muted" title={
+    local == null ? "Local count unavailable" :
+      `Your local count: ${number(local)}. Net count difference, not the number of unshared entries.`}>
+    {delta == null ? (local == null ? "Local count unavailable" : `(${number(local)} local; repository unknown)`)
+      : delta === 0 ? "(Same local count)" : `(${delta > 0 ? "+" : ""}${number(delta)} locally)`}
+  </span>;
 }
-function CreatorStatCounts({ counts }: { counts?: CreatorProfileCounts }) {
-  return <div className="repository-profile-stats">
-    <h4 className="repository-stat-heading">Creator profiles</h4>
-    <dl>
-      <div><dt>Linked account pairs</dt><dd>{number(counts?.links)}</dd></div>
-      <div><dt>Booru query mappings</dt><dd>{number(counts?.booruQueries)}</dd></div>
-      <div><dt>Social identifiers</dt><dd>{number(counts ? counts.socialQueries ?? 0 : undefined)}</dd></div>
-      <div><dt>Blacklist entries</dt><dd>{number(counts ? counts.blacklist + counts.booruBlacklist + (counts.socialBlacklist ?? 0) : undefined)}</dd></div>
-      <div><dt>Social blacklist entries</dt><dd>{number(counts ? counts.socialBlacklist ?? 0 : undefined)}</dd></div>
-      <div><dt>Display names</dt><dd>{number(counts?.displayNames)}</dd></div>
-    </dl>
-  </div>;
+
+function RepositoryCount({ label, published, local }: {
+  label: ReactNode; published?: number; local?: number;
+}) {
+  return <div><dt>{label}</dt><dd>{number(published)}<CountDifference published={published} local={local} /></dd></div>;
+}
+
+function CreatorStatCounts({ local, published }: {
+  local?: CreatorProfileCounts; published?: CreatorProfileCounts;
+}) {
+  const blacklist = (counts?: CreatorProfileCounts) => counts
+    ? counts.blacklist + counts.booruBlacklist + (counts.socialBlacklist ?? 0) : undefined;
+  return <dl className="repository-profile-stats">
+    <RepositoryCount label="Linked account pairs" published={published?.links} local={local?.links} />
+    <RepositoryCount label="Booru query mappings" published={published?.booruQueries} local={local?.booruQueries} />
+    <RepositoryCount label="Social identifiers" published={published ? published.socialQueries ?? 0 : undefined} local={local ? local.socialQueries ?? 0 : undefined} />
+    <RepositoryCount label="Blacklist entries" published={blacklist(published)} local={blacklist(local)} />
+    <RepositoryCount label="Social blacklist entries" published={published ? published.socialBlacklist ?? 0 : undefined} local={local ? local.socialBlacklist ?? 0 : undefined} />
+    <RepositoryCount label="Display names" published={published?.displayNames} local={local?.displayNames} />
+  </dl>;
 }
 
 const archiveReviewPreference = "booru-review-archives-after-export";
@@ -576,9 +578,15 @@ export function BooruShare({ label, contributorAccess, backgroundFill, creatorPr
       </dialog>
       <section className="card booru-share">
         <div className="row between gap wrap"><h2>Shared repository overview</h2><CacheRepositoryLink /></div>
-        <p className="small muted">Your local metadata and the last checked public repository. Uploaded data is verified and published independently.</p>
+        <p className="small muted">Published repository totals, with your local count difference underneath. Counts can differ without indicating which entries are missing.</p>
         <div className="booru-cache-stat-grid">
-          <SummaryCard title="Your cache" posts={local?.total.posts} hashes={local?.total.hashes}>
+          <article className="booru-cache-stat">
+            <h3>Booru cache</h3>
+            <dl>
+              <RepositoryCount label="Cached posts" published={all?.posts} local={local?.total.posts} />
+              <RepositoryCount label={<>Unique files <small>by MD5</small></>} published={all?.hashCounts?.uniqueFiles} local={local?.total.hashes.uniqueFiles} />
+              <RepositoryCount label="Posts without usable MD5" published={all?.hashCounts?.postsWithoutMd5} local={local?.total.hashes.postsWithoutMd5} />
+            </dl>
             <p className="small" title="Overall net growth since the most recent verified upload of any site. Files are deduplicated across all sites.">
               <span className="muted">Since last upload: </span><GrowthCounts current={local?.live ? local.total : undefined} previous={lastUpload?.total} />
               {lastUpload && <span className="muted"> · {formatRelative(lastUpload.at)}</span>}
@@ -602,10 +610,8 @@ export function BooruShare({ label, contributorAccess, backgroundFill, creatorPr
               </div>
             )}
             {(recount.isError || stats.isError) && <p className="small err" role="alert">{String(recount.error ?? stats.error)}</p>}
-            <CreatorStatCounts counts={profiles?.local} />
-            <p className="small muted">{profiles ? `${formatBytes(profiles.localBytes)} local compact JSON` : profileStats.isPending ? "Counting profiles…" : "Creator counts unavailable"}</p>
-          </SummaryCard>
-          <SummaryCard title="Published repository" posts={all?.posts} hashes={all?.hashCounts}>
+            <hr />
+
             <p className="small muted">{m && all
               ? `Published ${formatRelative(m.exported)} · ${published.size} sites · ${formatBytes(size(all))} compressed`
               : st.isLoading ? "Checking what’s published…" : "Published stats unavailable"}</p>
@@ -619,7 +625,11 @@ export function BooruShare({ label, contributorAccess, backgroundFill, creatorPr
                     onClick={() => dl.mutate(null)}>Add every booru ({formatBytes(remaining(all))})</button>)}
             </div>
             {manifestError && <p className="small muted" role="status">{manifestError}</p>}
-            <CreatorStatCounts counts={profiles?.published?.counts} />
+          </article>
+          <article className="booru-cache-stat">
+            <h3>Creator profiles</h3>
+            <CreatorStatCounts local={profiles?.local} published={profiles?.published?.counts} />
+            <p className="small muted">{profiles ? `${formatBytes(profiles.localBytes)} local compact JSON` : profileStats.isPending ? "Counting profiles…" : "Creator counts unavailable"}</p>
             <p className="small muted" title={profiles?.published ? new Date(profiles.published.checkedAt * 1000).toLocaleString() : undefined}>
               {profiles?.published ? `Last successful sync ${formatRelative(profiles.published.checkedAt)} · ${formatBytes(profiles.published.bytes)} JSON · v${profiles.published.version}` : "Published creator counts not checked yet"}
             </p>
@@ -628,7 +638,7 @@ export function BooruShare({ label, contributorAccess, backgroundFill, creatorPr
               {profiles?.published && <span className={profiles.matchesPublished ? "ok-text" : "muted"}>{profiles.matchesPublished ? "✓ Matches published snapshot" : "Local mappings differ"}</span>}
             </div>
             {(profileStats.isError || syncProfiles.isError) && <p className="small err" role="alert">{String(profileStats.error ?? syncProfiles.error)}</p>}
-          </SummaryCard>
+          </article>
         </div>
         {(profiles?.published?.version ?? 0) >= 2 && <details className="repository-registry">
           <summary>Numeric site registry · {registry.length.toLocaleString()} IDs {missingSiteIds.length ? `· ${missingSiteIds.length} missing` : "· All supported IDs registered"}</summary>

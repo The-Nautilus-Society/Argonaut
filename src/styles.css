@@ -1454,10 +1454,12 @@ video.kept-version {
   letter-spacing: -.025em; font-variant-numeric: tabular-nums;
 }
 .booru-cache-stat p { margin: 6px 0; }
-.repository-stat-heading { margin: 10px 0 8px; color: var(--muted); font-size: .82rem; font-weight: 650; }
-.repository-profile-stats { border-top: 1px solid var(--line); margin-top: 12px; padding-top: 2px; }
-.repository-profile-stats dl { gap: 8px 16px; }
+.booru-cache-stat .repository-count-difference {
+  display: block; font-size: .75rem; font-weight: 400; letter-spacing: normal;
+}
+.booru-cache-stat .repository-profile-stats { gap: 10px 16px; }
 .repository-profile-stats dd { font-size: 1.15rem; }
+.booru-cache-stat hr { border: 0; border-top: 1px solid var(--line); margin: 12px 0; }
 .repository-registry summary { cursor: pointer; font-size: .85rem; }
 .repository-registry code { overflow-wrap: anywhere; }
 .booru-cache-stat > .row { margin-top: 8px; }
