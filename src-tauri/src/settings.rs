@@ -429,6 +429,11 @@ impl Settings {
         self.hidden_services.contains(&key)
     }
 
+    /// Whether automatic creator checks may use this site and service.
+    pub fn service_enabled(&self, site: crate::sites::SiteId, service: &str) -> bool {
+        self.site_enabled(site) && !self.service_hidden(site, service)
+    }
+
     /// Services of a site that are shown (None when nothing is hidden).
     pub fn visible_services(&self, site: crate::sites::SiteId) -> Option<Vec<&'static str>> {
         let all = site.services();

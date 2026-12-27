@@ -176,7 +176,7 @@ impl Core {
     ) -> usize {
         let mut asked = 0;
         for (s, cid) in self.creator_copies(site, service, creator_id) {
-            if s.family() != Family::Kemono {
+            if s.family() != Family::Kemono || !self.settings().service_enabled(s, service) {
                 continue;
             }
             if !force && self.links_checked_at(s, service, &cid).is_some_and(|t| crate::db::now() - t < RECHECK) {
@@ -653,6 +653,7 @@ impl Core {
             if asked >= limit {
                 break;
             }
+            if !self.settings().service_enabled(site, &service) { continue; }
             let n = self.check_linked_accounts(site, &service, &id, false).await;
             if n == 0 {
                 // A cum.st-only follow: nothing lists its accounts; don't
@@ -689,10 +690,12 @@ impl Core {
             .collect();
         let mut read = 0;
         for site in sites {
+            let visible = self.settings().visible_services(site).unwrap_or_else(|| site.services().to_vec());
+            let visible = serde_json::to_string(&visible).unwrap_or_else(|_| "[]".into());
             let todo: Vec<(String, String)> = match self.db.conn().and_then(|c| {
                 let mut st = c.prepare(
                     "SELECT c.service, c.id FROM creators c
-                     WHERE c.site = ?1
+                     WHERE c.site = ?1 AND c.service IN (SELECT value FROM json_each(?3))
                        AND NOT EXISTS (SELECT 1 FROM linked_accounts_checked k
                                        WHERE k.site = c.site AND k.service = c.service AND k.creator_id = c.id)
                        AND NOT EXISTS (SELECT 1 FROM account_groups g
@@ -700,7 +703,7 @@ impl Core {
                      ORDER BY c.favorited DESC LIMIT ?2",
                 )?;
                 let rows = st
-                    .query_map(params![site.as_str(), (limit - read) as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .query_map(params![site.as_str(), (limit - read) as i64, visible], |r| Ok((r.get(0)?, r.get(1)?)))?
                     .collect::<std::result::Result<_, _>>()?;
                 Ok(rows)
             }) {
@@ -711,6 +714,7 @@ impl Core {
                 }
             };
             for (service, id) in todo {
+                if !self.settings().service_enabled(site, &service) { continue; }
                 match crate::sites::kemono::linked_accounts(&self.http, site, &service, &id).await {
                     Ok(list) => {
                         let _ = self.store_linked_accounts(site, &service, &id, &list, true);

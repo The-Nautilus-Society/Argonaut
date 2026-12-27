@@ -222,9 +222,10 @@ impl Core {
         id: &str,
         to: SiteId,
     ) -> Result<Option<Creator>> {
-        // A site without the service can't have them: not a miss to keep
-        // (the service may be added to the site later).
-        if !to.services().contains(&service) || !site.services().contains(&service) {
+        // A disabled site/service is not a miss to keep.
+        let settings = self.settings();
+        if !settings.service_enabled(site, service) || !settings.service_enabled(to, service)
+            || !to.services().contains(&service) || !site.services().contains(&service) {
             return Ok(None);
         }
         let cached: Option<(Option<String>, i64)> = self
@@ -527,11 +528,11 @@ impl Core {
             let Ok(site) = SiteId::parse(&site) else {
                 continue;
             };
-            if !settings.site_enabled(site) || self.is_blacklisted(site, &service, &id) {
+            if !settings.service_enabled(site, &service) || self.is_blacklisted(site, &service, &id) {
                 continue;
             }
             for to in sister_sites(site, &service) {
-                if !settings.site_enabled(to) {
+                if !settings.service_enabled(to, &service) {
                     continue;
                 }
                 let stored = known

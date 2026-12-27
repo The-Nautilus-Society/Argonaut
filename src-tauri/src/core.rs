@@ -6816,7 +6816,7 @@ impl Core {
             .unwrap_or_else(|_| vec![(site, creator_id.to_string())])
             .into_iter()
             .filter(|(s, _)| {
-                *s == site || (settings.site_enabled(*s) && s.services().contains(&service))
+                settings.service_enabled(*s, service) && (*s == site || s.services().contains(&service))
             })
             .collect();
         g.sort_by_key(|(s, _)| (*s != site, order.iter().position(|o| o == s)));
@@ -6839,8 +6839,8 @@ impl Core {
         let mut added = 0;
         for (site, service, id, enabled, auto) in subs {
             let Ok(site) = SiteId::parse(&site) else { continue };
-            for (s, cid) in self.follow_group(site, &service, &id).into_iter().skip(1) {
-                if self.own_subscription(s, &service, &cid)? || self.is_blacklisted(s, &service, &cid) {
+            for (s, cid) in self.follow_group(site, &service, &id) {
+                if (s == site && cid == id) || self.own_subscription(s, &service, &cid)? || self.is_blacklisted(s, &service, &cid) {
                     continue;
                 }
                 if self.subscribe_one(s, &service, &cid, false, auto).await.is_ok() {
@@ -6916,6 +6916,9 @@ impl Core {
                 "this creator is blacklisted; remove them from the blacklist first",
             ));
         }
+        if !self.settings().service_enabled(site, service) {
+            return Ok(());
+        }
         let name = self.creator_name(site, service, creator_id).await;
         let db = self.db.clone();
         let (service, creator_id) = (service.to_owned(), creator_id.to_owned());
@@ -6935,6 +6938,7 @@ impl Core {
         }
         let me = self.clone();
         tauri::async_runtime::spawn(async move {
+            if !me.settings().service_enabled(site, &service) { return; }
             if !backfill {
                 // Baseline: everything that exists now counts as handled.
                 let key = format!("baseline:{}:{}:{}", site.as_str(), service, creator_id);
@@ -7092,6 +7096,11 @@ impl Core {
     async fn sync_subscription_mode(
         &self, site: SiteId, service: &str, creator_id: &str, backfill: bool,
     ) -> Result<usize> {
+        // Re-read settings here too: a queued check may have been selected
+        // before the user hid its service. Keep its follow and cursor intact.
+        if !self.settings().service_enabled(site, service) {
+            return Ok(0);
+        }
         let mut network = self.http.network.enter()?;
         let (name, auto_download): (String, bool) = self.db.conn()?.query_row(
             "SELECT name, auto_download FROM subscriptions WHERE site = ?1 AND service = ?2 AND creator_id = ?3",
@@ -7203,7 +7212,8 @@ impl Core {
 
     /// Subscriptions whose last check is older than the sync interval.
     pub fn due_subscriptions(&self, force: bool) -> Result<Vec<(SiteId, String, String)>> {
-        let interval = self.settings().check_interval_hours as i64 * 3600;
+        let settings = self.settings();
+        let interval = settings.check_interval_hours as i64 * 3600;
         let cutoff = if force { i64::MAX } else { now() - interval };
         let conn = self.db.conn()?;
         let mut st = conn.prepare(
@@ -7216,8 +7226,8 @@ impl Core {
         for row in rows {
             let (site, service, id) = row?;
             if let Ok(site) = SiteId::parse(&site) {
-                // Switched-off sites aren't checked.
-                if self.settings().site_enabled(site) {
+                // Keep disabled follows stored; resume when enabled again.
+                if settings.service_enabled(site, &service) {
                     out.push((site, service, id));
                 }
             }
@@ -7536,6 +7546,7 @@ impl Core {
             if let Ok(list) = self.favorite_creator_list(Some(site), false) {
                 for f in list {
                     let c = &f.creator;
+                    if !s.service_enabled(site, &c.service) { continue; }
                     let _ = self
                         .subscribe(site, &c.service, &c.id, s.auto_follow_backfill, true)
                         .await;
@@ -7839,7 +7850,8 @@ impl Core {
         let mut files = 0;
         for lp in self.favorite_post_list(site)? {
             let p = &lp.post;
-            if lp.state.as_ref().is_some_and(|s| s.state == "complete") {
+            if !self.settings().service_enabled(p.site, &p.service)
+                || lp.state.as_ref().is_some_and(|s| s.state == "complete") {
                 continue;
             }
             if let Ok(n) = self
@@ -7922,6 +7934,33 @@ mod favorites_tests {
         let core = Core::new(app.handle().clone(), db, http, Settings::default(), crate::storage::Dirs::for_test(tmp.path()));
         let future = core.sync_subscription(SiteId::Kemono, "patreon", "example");
         assert!(std::mem::size_of_val(&future) <= 2048);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn hidden_service_follows_are_retained_but_never_checked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tauri::test::mock_app();
+        let db = Db::open(&tmp.path().join("t.db")).unwrap();
+        let http = Arc::new(Http::new(db.clone()).unwrap());
+        let mut settings = Settings::default();
+        settings.hidden_services.push("kemono:discord".into());
+        let core = Arc::new(Core::new(app.handle().clone(), db.clone(), http, settings, crate::storage::Dirs::for_test(tmp.path())));
+        db.conn().unwrap().execute(
+            "INSERT INTO subscriptions (site, service, creator_id, name, created_at, last_checked)
+             VALUES ('kemono','discord','hidden','Hidden',0,0), ('kemono','patreon','shown','Shown',0,0)",
+            [],
+        ).unwrap();
+        assert_eq!(core.due_subscriptions(true).unwrap(), vec![(SiteId::Kemono, "patreon".into(), "shown".into())]);
+        assert_eq!(core.sync_subscription(SiteId::Kemono, "discord", "hidden").await.unwrap(), 0);
+        assert!(core.follow_group(SiteId::Kemono, "discord", "hidden").is_empty());
+        core.subscribe_one(SiteId::Kemono, "discord", "new", false, true).await.unwrap();
+        let count: i64 = db.conn().unwrap().query_row("SELECT COUNT(*) FROM subscriptions", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 2);
+        // No request was made or check timestamp advanced.
+        let checked: i64 = db.conn().unwrap().query_row("SELECT last_checked FROM subscriptions WHERE creator_id='hidden'", [], |r| r.get(0)).unwrap();
+        assert_eq!(checked, 0);
+        core.settings.write().hidden_services.clear();
+        assert!(core.due_subscriptions(true).unwrap().iter().any(|(_, svc, _)| svc == "discord"));
     }
 
     #[test]

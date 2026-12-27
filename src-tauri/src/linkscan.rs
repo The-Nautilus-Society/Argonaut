@@ -128,7 +128,7 @@ fn targets(core: &Core) -> Result<Vec<Target>> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     let mut add = |site: SiteId, service: &str, id: String| {
-        if settings.site_enabled(site)
+        if settings.service_enabled(site, service)
             && !core.is_blacklisted(site, service, &id)
             && seen.insert((site, service.to_owned(), id.clone()))
         {
@@ -241,6 +241,7 @@ async fn round(core: &Arc<Core>) -> Result<usize> {
         if restart_asked() {
             return Ok(worked.max(1));
         }
+        if !core.settings().service_enabled(site, &service) { continue; }
         // The same creator on the other sites (looked up once, misses again
         // after a few days): read right after this one.
         for c in core.counterparts(site, &service, &creator_id).await {
@@ -293,7 +294,7 @@ async fn round(core: &Arc<Core>) -> Result<usize> {
             .into_iter()
             .take(if urgent.contains(&(site, service.clone(), creator_id.clone())) { usize::MAX } else { BATCH })
         {
-            if !active(core) {
+            if !active(core) || !core.settings().service_enabled(site, &service) {
                 break;
             }
             if RESTART.load(std::sync::atomic::Ordering::Relaxed) {

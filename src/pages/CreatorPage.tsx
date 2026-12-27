@@ -425,12 +425,6 @@ export function CreatorPage() {
             <button className="btn" onClick={() => dlAll.mutate()} disabled={dlAll.isPending}>
               ⤓ Download all
             </button>
-            {!booruAll && !booruRow && (
-              <button className="btn" onClick={() => forceRefresh.mutate()} disabled={!copies.isSuccess || forceRefresh.isPending}
-                title="Read the complete list and refresh every post's detail on the selected mirror(s)">
-                ↻ Force refresh all posts…
-              </button>
-            )}
             <SkipMenu
               builtIn={(prefs.data?.skipPreviewGifs ? 1 : 0) + (prefs.data?.skipRedgifsCopies ? 1 : 0)}
               filter={savedFilter.data?.length ? savedFilter.data.map((x) => `${x.keep ? "keep" : "skip"} ${x.text}`).join(", ") : null}
@@ -462,7 +456,8 @@ export function CreatorPage() {
             <button
               className="btn ghost"
               title="More actions: open on site, copy link, open folder…"
-              onClick={(e) => menu({ site, service, id: creatorId, name: c?.displayName || c?.name || creatorId, copyLink: true }, e)}
+              onClick={(e) => menu({ site, service, id: creatorId, name: c?.displayName || c?.name || creatorId, copyLink: true,
+                forceRefresh: !booruAll && !booruRow ? { run: () => forceRefresh.mutate(), disabled: !copies.isSuccess || forceRefresh.isPending } : undefined }, e)}
             >
               ⋯
             </button>

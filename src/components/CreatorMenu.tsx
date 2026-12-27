@@ -17,6 +17,8 @@ export interface MenuCreator {
   name: string;
   /** Offer both shareable creator links. */
   copyLink?: boolean;
+  /** Only the creator page knows whether its gallery is merged. */
+  forceRefresh?: { run: () => void; disabled: boolean };
 }
 
 interface MenuState {
@@ -105,7 +107,7 @@ function CreatorMenu({ state, onClose, onLinks, onLists }: { state: MenuState; o
 
   // Keep the menu on screen.
   const x = Math.min(state.x, window.innerWidth - 250);
-  const y = Math.max(0, Math.min(state.y, window.innerHeight - (c.copyLink ? 472 : 412)));
+  const y = Math.max(0, Math.min(state.y, window.innerHeight - (c.copyLink ? 472 : 412) - (c.forceRefresh ? 32 : 0)));
 
   return (
     <div className="context-menu" style={{ left: x, top: y }} onClick={(e) => e.stopPropagation()} onContextMenu={(e) => e.preventDefault()}>
@@ -129,6 +131,9 @@ function CreatorMenu({ state, onClose, onLinks, onLists }: { state: MenuState; o
       </button>
       {followed.data && <button onClick={run(() => api.syncSubscription(r))}>Check for new posts</button>}
       <button onClick={run(() => api.refreshCreatorPosts(r), `Refreshing ${c.name}'s post list for stats…`)}>Refresh post list</button>
+      {c.forceRefresh && <button disabled={c.forceRefresh.disabled}
+        title="Read the complete list and refresh every post's detail on the selected mirror(s)"
+        onClick={() => { onClose(); c.forceRefresh?.run(); }}>↻ Force refresh all posts…</button>}
       <button
         title="The same person's accounts on other platforms: see why they're linked, take one out or add one"
         onClick={() => {

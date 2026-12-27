@@ -366,13 +366,18 @@ impl Core {
     }
 
     fn pending_preview_upgrades(&self, limit: usize) -> Result<Vec<(SiteId,String,String,String)>> {
+        let settings = self.settings();
+        let hidden = serde_json::to_string(&settings.hidden_services).unwrap_or_else(|_| "[]".into());
+        let disabled = serde_json::to_string(&settings.disabled_sites).unwrap_or_else(|_| "[]".into());
         let conn=self.db.conn()?;
         let mut st=conn.prepare("SELECT v.site,v.service,v.creator_id,v.post_id FROM preview_posts v JOIN subscriptions s
            ON s.site=v.site AND s.service=v.service AND s.creator_id=v.creator_id
            WHERE v.download_pending=1 AND v.resolved_at IS NOT NULL
              AND s.enabled=1 AND s.auto_download=1 AND s.created_at<=v.resolved_at
+             AND v.site NOT IN (SELECT value FROM json_each(?2))
+             AND (v.site || ':' || v.service) NOT IN (SELECT value FROM json_each(?3))
            ORDER BY v.resolved_at LIMIT ?1")?;
-        let rows=st.query_map([limit as i64],|r|Ok((r.get::<_,String>(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?
+        let rows=st.query_map(params![limit as i64, disabled, hidden],|r|Ok((r.get::<_,String>(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?
             .filter_map(|r|r.ok()).filter_map(|(s,a,b,c)|Some((SiteId::parse(&s).ok()?,a,b,c))).collect();
         Ok(rows)
     }
@@ -513,14 +518,19 @@ impl Core {
 
     /// Open flags a site set itself, not read for a day.
     fn previews_to_recheck(&self, limit: usize) -> Result<Vec<(SiteId, String, String, String)>> {
+        let settings = self.settings();
+        let hidden = serde_json::to_string(&settings.hidden_services).unwrap_or_else(|_| "[]".into());
+        let disabled = serde_json::to_string(&settings.disabled_sites).unwrap_or_else(|_| "[]".into());
         let conn = self.db.conn()?;
         let mut st = conn.prepare(
             "SELECT site, service, creator_id, post_id FROM preview_posts
              WHERE origin = 'site' AND resolved_at IS NULL AND checked_at < ?1
+               AND site NOT IN (SELECT value FROM json_each(?3))
+               AND (site || ':' || service) NOT IN (SELECT value FROM json_each(?4))
              ORDER BY checked_at LIMIT ?2",
         )?;
         let rows = st
-            .query_map(params![now() - 86_400, limit as i64], |r| {
+            .query_map(params![now() - 86_400, limit as i64, disabled, hidden], |r| {
                 Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })?
             .filter_map(|r| r.ok())
@@ -542,6 +552,7 @@ pub fn spawn(core: Arc<Core>) {
             match core.pending_preview_upgrades(40) {
                 Ok(list) => for (site,service,creator_id,post_id) in list {
                     if core.http.network.is_paused() { break; }
+                    if !core.settings().service_enabled(site, &service) { continue; }
                     let result=match core.cached_post(site,&service,&creator_id,&post_id) {
                         Ok(Some(p)) if p.is_detail && p.preview.is_none() && p.files.iter().any(|f| !p.is_preview_attachment(f)) =>
                             core.queue_preview_upgrade(&p).map(|_|()),
@@ -560,6 +571,7 @@ pub fn spawn(core: Arc<Core>) {
                 Ok(list) => {
                     for (site, service, creator_id, post_id) in list {
                         if core.http.network.is_paused() { break; }
+                        if !core.settings().service_enabled(site, &service) { continue; }
                         match core.claim_preview_check(site,&service,&creator_id,&post_id,86_400) {
                             Ok(true) => {},
                             Ok(false) => continue,
