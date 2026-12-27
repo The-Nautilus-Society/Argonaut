@@ -885,6 +885,15 @@ fn finish(core: &Arc<Core>, job: &Job, result: Result<bool>, cancelled: bool) ->
                 params![job.id, now()],
             )?;
         }
+        // A busy local database is not a failed remote copy or an attempt.
+        Err(Error::Db(ref e)) if crate::db::is_busy(e) => {
+            record_partial(&conn, job);
+            conn.execute(
+                "UPDATE downloads SET status='queued', error='Waiting for the database', via=NULL,
+                   next_attempt_at=?2, updated_at=?3 WHERE id=?1 AND status='active'",
+                params![job.id, now() + 5, now()],
+            )?;
+        }
         // The host said to wait: every file from it waits, this one first in
         // line again, without counting as a failed attempt.
         Err(Error::SourceLimit { wait, message }) => {
@@ -928,7 +937,7 @@ fn finish(core: &Arc<Core>, job: &Job, result: Result<bool>, cancelled: bool) ->
         Err(e) if job.via.is_some() => {
             record_partial(&conn, job);
             if e.to_string().starts_with("checksum mismatch") {
-                mark_bad_copy(core, job);
+                mark_bad_copy(&conn, job);
             }
             let via = job.via.as_deref().unwrap_or_default();
             let label = source_label(via);
@@ -937,7 +946,8 @@ fn finish(core: &Arc<Core>, job: &Job, result: Result<bool>, cancelled: bool) ->
                     core.mirrors.set_health(site, false, e.to_string(), false);
                     core.emit_health();
                 }
-                _ => crate::mirrors::forget(&conn, &job.url, via, &job.post_id),
+                (_, Ok(_)) => crate::mirrors::forget(&conn, &job.url, via, &job.service, &job.post_id, job.sha256.as_deref(), &job.name),
+                _ => {} // Booru alternates are not file_mirrors rows.
             }
             log::info!(
                 "download {}: {label}'s copy failed ({e}); trying elsewhere",
@@ -2755,16 +2765,20 @@ fn note_booru_md5(core: &Core, job: &Job, md5: &str) {
 }
 
 /// A copy from another booru whose file wasn't the MD5 it listed.
-fn mark_bad_copy(core: &Core, job: &Job) {
-    if job.via.is_some() && on_booru(&job.url) {
-        if let Ok(conn) = core.db.conn() {
-            let _ = conn.execute(
-                "UPDATE booru_posts SET md5_ok = 0 WHERE file_url = ?1 OR rowid IN (
-                    SELECT rowid FROM booru_posts_read WHERE md5 = ?2 AND file_url = ?1
-                )",
-                params![job.url, job.md5],
-            );
-        }
+// A load-sharing candidate was selected by advertised MD5 and source.
+// The decoded URL is only compared within that indexed MD5 set: a URL-wide
+// OR scan inside UPDATE otherwise holds SQLite's sole writer across the
+// entire (potentially tens of millions of rows) Booru cache.
+const MARK_BAD_COPY: &str = "UPDATE booru_posts SET md5_ok = 0 WHERE rowid IN (
+    SELECT rowid FROM booru_posts_read WHERE md5 = ?1 AND booru = ?2 AND file_url = ?3
+      AND (md5_ok IS NULL OR md5_ok != 0)
+)";
+
+fn mark_bad_copy(conn: &rusqlite::Connection, job: &Job) {
+    let Some(booru) = job.via.as_deref().and_then(crate::boorus::Booru::from_source) else { return };
+    let Some(md5) = job.md5.as_deref() else { return };
+    if let Err(e) = conn.execute(MARK_BAD_COPY, params![md5.to_ascii_lowercase(), booru.key(), job.url]) {
+        log::warn!("download {}: could not mark bad Booru copy: {e}", job.id);
     }
 }
 
@@ -3039,6 +3053,33 @@ fn clear_where(core: &Core, cond: &str, source: Option<&str>) -> Result<usize> {
 mod tests {
     use super::{host_of, sha256_of};
     use sha2::{Digest, Sha256};
+
+    #[test]
+    fn bad_copy_update_uses_md5_index_and_exact_source_url() {
+        use super::*;
+        let tmp = tempfile::tempdir().unwrap();
+        let db = crate::db::Db::open(&tmp.path().join("test.db")).unwrap();
+        let c = db.conn().unwrap();
+        let md5 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let url = format!("https://fixture.invalid/{md5}.jpg");
+        c.execute("INSERT INTO booru_url_patterns (id,prefix,suffix,sharded) VALUES(1,'https://fixture.invalid/','.jpg',0)", []).unwrap();
+        for (booru, id, file) in [
+            ("safebooruorg", "raw", rusqlite::types::Value::Text(url.clone())),
+            ("safebooruorg", "packed", rusqlite::types::Value::Blob(b"1".to_vec())),
+            ("safebooruorg", "other-url", rusqlite::types::Value::Text("https://other.invalid/a.jpg".into())),
+            ("danbooru", "other-source", rusqlite::types::Value::Text(url.clone())),
+        ] {
+            c.execute("INSERT INTO booru_posts(booru,post_id,md5,url,file_url,fetched_at) VALUES(?1,?2,?3,'fixture',?4,0)", params![booru,id,md5,file]).unwrap();
+        }
+        let mut plan = c.prepare(&format!("EXPLAIN QUERY PLAN {MARK_BAD_COPY}")).unwrap();
+        let lines: Vec<String> = plan.query_map(params![md5,"safebooruorg",url], |r| r.get(3)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        assert!(lines.iter().any(|line| line.contains("booru_posts_md5")), "{lines:?}");
+        assert!(!lines.iter().any(|line| line.contains("SCAN booru_posts") || line.contains("SCAN p")), "{lines:?}");
+        assert_eq!(c.execute(MARK_BAD_COPY, params![md5,"safebooruorg",url]).unwrap(), 2);
+        assert_eq!(c.execute(MARK_BAD_COPY, params![md5,"safebooruorg",url]).unwrap(), 0);
+        let marked: Vec<String> = c.prepare("SELECT post_id FROM booru_posts WHERE md5_ok=0 ORDER BY post_id").unwrap().query_map([], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        assert_eq!(marked, vec!["packed".to_string(), "raw".to_string()]);
+    }
 
     #[test]
     fn banner_cleanup_uses_hash_indexes_and_preserves_unrelated_rows() {

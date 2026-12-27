@@ -25,9 +25,10 @@ pub(crate) const LOOKUP: &str = "
 ";
 
 pub(crate) const FORGET: &str = "
-    DELETE FROM file_mirrors WHERE site = ?2 AND post_id = ?3
-    AND (url = ?1 OR (typeof(url) = 'blob' AND CAST(url AS INTEGER) IN
-        (SELECT id FROM mirror_urls WHERE url = ?1)))
+    DELETE FROM file_mirrors WHERE site = ?2 AND post_id = ?3 AND service = ?4
+    AND file_key IN (?5, unhex(?5))
+    AND COALESCE((SELECT u.url FROM mirror_urls u WHERE typeof(file_mirrors.url) = 'blob'
+        AND u.id = CAST(file_mirrors.url AS INTEGER)), file_mirrors.url) = ?1
 ";
 
 /// Run on a standalone copy only. Do not merge records or reconstruct
@@ -145,7 +146,7 @@ mod tests {
         assert_eq!(read(&hash), fresh);
         assert_eq!(read("name:demo.jpg"), url);
         assert_eq!(
-            db.execute(FORGET, params![url, "pawchive", "p1"]).unwrap(),
+            db.execute(FORGET, params![url, "pawchive", "p1", "patreon", "name:demo.jpg"]).unwrap(),
             1
         );
         assert_eq!(repack(&db, true).unwrap(), 1);

@@ -199,11 +199,14 @@ pub fn mirrors_of(
 }
 
 /// A copy that didn't work (removed, or not the same file after all).
-pub fn forget(conn: &r2d2_sqlite::rusqlite::Connection, url: &str, site: &str, post_id: &str) {
-    let _ = conn.execute(
-        crate::mirror_store::FORGET,
-        params![url, site, post_id],
-    );
+pub fn forget(conn: &r2d2_sqlite::rusqlite::Connection, url: &str, site: &str, service: &str, post_id: &str, sha256: Option<&str>, name: &str) {
+    // Use the same name/hash keys as lookup. This also removes matching
+    // legacy name entries without scanning every unrelated cached mirror.
+    for key in keys(sha256, name) {
+        if let Err(e) = conn.execute(crate::mirror_store::FORGET, params![url, site, post_id, service, key]) {
+            log::warn!("could not forget an unavailable mirror copy: {e}");
+        }
+    }
 }
 
 /// Background work: look queued posts up on the other sites, and check

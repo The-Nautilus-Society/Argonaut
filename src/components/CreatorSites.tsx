@@ -70,6 +70,7 @@ export function ServiceCircle({ service, active, title, onClick }: { service: st
 export function CreatorSites({
   current,
   others,
+  knownCopies,
   merged,
   hasCopies,
   onMerged,
@@ -80,6 +81,8 @@ export function CreatorSites({
 }: {
   current: Creator | undefined;
   others: Creator[];
+  /** Locally linked mirror IDs, available before their live profiles load. */
+  knownCopies?: [SiteId, string][];
   /** All sites selected; the current service may have just one copy. */
   merged: boolean;
   hasCopies: boolean;
@@ -100,6 +103,9 @@ export function CreatorSites({
   const targets = new Map<SiteId, (Pick<Creator, "site" | "service" | "id" | "name" | "updated"> & { empty: boolean; account?: LinkedAccount })[]>();
   for (const c of all) {
     targets.set(c.site, [{ ...c, name: c.displayName || c.name, empty: c.postCount === 0 }]);
+  }
+  for (const [site, id] of knownCopies ?? []) {
+    if (!targets.has(site)) targets.set(site, [{ site, id, service: current.service, name: current.displayName || current.name, updated: 0, empty: false }]);
   }
   for (const a of accounts ?? []) {
     for (const site of a.availableSites ?? []) {

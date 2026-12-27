@@ -55,6 +55,12 @@ export function CreatorPage() {
     },
   });
   const creator = useQuery({ queryKey: ["creator", site, service, creatorId], queryFn: () => api.creator(r) });
+  // Only the small stored header is loaded eagerly. Live metadata can
+  // replace it without blocking the title, avatar or navigation buttons.
+  const cachedCreator = useQuery({
+    queryKey: ["cachedCreator", site, service, creatorId], queryFn: () => api.cachedCreator(r),
+    enabled: !creator.data, staleTime: 10_000, gcTime: 5 * 60_000,
+  });
   // The same person on other platforms (the sites' "Linked accounts").
   const accounts = useQuery({
     queryKey: ["linkedAccounts", service, creatorId, site],
@@ -69,7 +75,7 @@ export function CreatorPage() {
   // The creator on the boorus that are on: a booru's circle opens its
   // posts in place of the sites' ("?booru=key").
   const [booruParam, setBooru] = useUrlState("booru");
-  const cr = creator.data;
+  const cr = creator.data ?? cachedCreator.data ?? undefined;
   const booruNames = [cr?.name, cr?.displayName, ...(accounts.data ?? []).map((a) => a.name)].filter(
     (n, i, all): n is string => !!n && all.indexOf(n) === i,
   );
@@ -329,7 +335,7 @@ export function CreatorPage() {
     onError: (e) => notify(String(e), "err"),
   });
 
-  const c = creator.data;
+  const c = cr;
   return (
     <div className="page">
       {blacklisted.data && (
@@ -366,6 +372,7 @@ export function CreatorPage() {
               <CreatorSites
                 current={c}
                 others={elsewhere.data ?? []}
+                knownCopies={copies.data}
                 merged={onlyParam !== "1" && !dms}
                 hasCopies={multi}
                 onMerged={(on) => setOnly(on ? "" : "1")}

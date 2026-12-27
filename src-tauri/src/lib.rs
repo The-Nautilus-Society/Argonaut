@@ -444,6 +444,7 @@ pub fn run() {
             creator_lists::export_creator_list,
             creator_lists::import_creator_list,
             commands::get_creator,
+            commands::get_cached_creator,
             commands::get_creator_posts,
             commands::get_posts,
             commands::get_post,

@@ -1981,6 +1981,7 @@ export const api = {
   searchCreators: (siteId: SiteId, query: CreatorQuery) =>
     invoke<Page<Creator>>("search_creators", { siteId, query }),
   creator: (r: Ref) => invoke<Creator>("get_creator", r),
+  cachedCreator: (r: Ref) => invoke<Creator | null>("get_cached_creator", r),
   creatorPosts: (r: Ref, query: PostQuery) => invoke<Page<Post>>("get_creator_posts", { ...r, query }),
   creatorPostFiles: (r: Ref, postIds: string[], merged: boolean) =>
     invoke<Record<string, CreatorPostFiles>>("creator_post_files", { ...r, postIds, merged }),

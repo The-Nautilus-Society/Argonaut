@@ -140,6 +140,19 @@ pub async fn get_creator(
     core.creator(site(&site_id)?, &service, &creator_id).await
 }
 
+/// The lightweight stored profile can render immediately, independently of
+/// the network profile or any recoverable metadata write.
+#[tauri::command]
+pub async fn get_cached_creator(
+    core: S<'_>,
+    site_id: String,
+    service: String,
+    creator_id: String,
+) -> Result<Option<Creator>> {
+    let site = site(&site_id)?;
+    blocking(core, move |c| c.local_creator(site, &service, &creator_id)).await
+}
+
 #[tauri::command]
 pub async fn get_creator_posts(
     core: S<'_>,

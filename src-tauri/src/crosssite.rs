@@ -62,8 +62,9 @@ impl Core {
             Family::Kemono => kemono::profile(&self.http, site, service, id).await?,
             Family::OnlyHaven => onlyhaven::profile(&self.http, site, service, id).await?,
         };
-        self.upsert_creators(std::slice::from_ref(&c))?;
-        Ok(c)
+        // A known mirror's live profile still belongs in the creator header
+        // when another writer temporarily prevents caching its metadata.
+        self.cache_live_creator(c)
     }
 
     /// The creator on `to`, looked up on the sites (not cached).

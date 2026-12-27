@@ -155,6 +155,25 @@ impl Db {
         Ok(Conn { inner, at: std::time::Instant::now(), caller, hold })
     }
 
+    /// Best-effort writes of recoverable browsing metadata. Do not queue
+    /// behind a saturated pool or wait ten seconds for another writer.
+    /// Durable/background work continues to use the normal connection path.
+    #[track_caller]
+    pub(crate) fn try_browse_write<T>(&self, write: impl FnOnce(&mut Conn) -> Result<T>) -> Result<Option<T>> {
+        let Some(inner) = self.pool.try_get() else { return Ok(None) };
+        let caller = std::panic::Location::caller();
+        let hold = crate::activity::db_taken(caller);
+        let mut conn = Conn { inner, at: std::time::Instant::now(), caller, hold };
+        conn.busy_timeout(std::time::Duration::from_millis(500))?;
+        let result = write(&mut conn);
+        conn.busy_timeout(std::time::Duration::from_secs(10))?;
+        match result {
+            Ok(value) => Ok(Some(value)),
+            Err(crate::error::Error::Db(ref e)) if is_busy(e) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Copy the write-ahead log (`stashddl.db-wal`) into the database.
     /// `truncate` also empties the log file, which needs a moment with no
     /// one reading: it waits up to `wait_ms` for that, else copies what it

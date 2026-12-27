@@ -959,7 +959,10 @@ impl Core {
     }
 
     pub fn upsert_creators(&self, creators: &[Creator]) -> Result<()> {
-        let mut conn = self.db.conn()?;
+        Self::upsert_creators_on(&mut self.db.conn()?, creators)
+    }
+
+    fn upsert_creators_on(conn: &mut crate::db::Conn, creators: &[Creator]) -> Result<()> {
         let tx = conn.transaction()?;
         {
             let mut st = tx.prepare_cached(
@@ -1377,17 +1380,28 @@ impl Core {
         };
         match fetched {
             Ok(c) => {
-                self.upsert_creators(std::slice::from_ref(&c))?;
-                // Merge in fields only the index carries (e.g. favorite count).
-                Ok(self
-                    .local_creator(site, service, id)?
-                    .map(|mut l| {
-                        l.post_count = c.post_count.or(l.post_count);
-                        l
-                    })
-                    .unwrap_or(c))
+                self.cache_live_creator(c)
             }
             Err(e) => self.local_creator(site, service, id)?.ok_or(e),
+        }
+    }
+
+    // The network profile is useful even when a recoverable cache update
+    // loses to another writer. Keep the existing index-only fields when saved.
+    pub(crate) fn cache_live_creator(&self, c: Creator) -> Result<Creator> {
+        let saved = self.db.try_browse_write(|conn| {
+            Self::upsert_creators_on(conn, std::slice::from_ref(&c))?;
+            self.local_creator_on(conn, c.site, &c.service, &c.id)
+        })?;
+        match saved.flatten() {
+            Some(mut l) => {
+                l.post_count = c.post_count.or(l.post_count);
+                Ok(l)
+            }
+            None => {
+                log::debug!("database busy or profile not cached; showing live creator metadata");
+                Ok(c)
+            }
         }
     }
 
@@ -1408,6 +1422,12 @@ impl Core {
     }
 
     pub(crate) fn store_posts(&self, posts: &[Post]) -> Result<()> {
+        self.store_posts_with_policy(posts, false).map(|_| ())
+    }
+
+    // Browsing may display live results when a recoverable cache write is
+    // busy. Background sync must still persist every page before advancing.
+    fn store_posts_with_policy(&self, posts: &[Post], browse: bool) -> Result<bool> {
         // A post's detail replaces the cached one: carry its earlier
         // versions over (and the cached copy, if the post changed).
         let kept: Vec<Option<Post>> = posts
@@ -1429,64 +1449,73 @@ impl Core {
             })
             .collect::<Result<Vec<_>>>()?;
         if prepared.is_empty() {
-            return Ok(());
+            return Ok(true);
         }
-        let mut conn = self.db.conn()?;
-        let tx = conn.write_transaction()?;
-        {
-            let mut st = tx.prepare_cached(
-                "INSERT INTO posts (site, service, creator_id, id, title, published, has_detail, data, fetched_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                 ON CONFLICT(site, service, creator_id, id) DO UPDATE SET
-                   title = excluded.title,
-                   -- When the post's full copy was last read (a list doesn't renew it).
-                   fetched_at = CASE WHEN excluded.has_detail >= has_detail THEN excluded.fetched_at ELSE fetched_at END,
-                   published = CASE WHEN excluded.published > 0 THEN excluded.published ELSE published END,
-                   data = CASE WHEN excluded.has_detail >= has_detail THEN excluded.data ELSE data END,
-                   has_detail = MAX(has_detail, excluded.has_detail)",
-            )?;
-            // What creator stats read of a post (date, files' kinds and
-            // sizes): when it changes, the creator's posts_gen goes up.
-            let mut shape = tx.prepare_cached(
-                "SELECT p.published, (SELECT group_concat(ifnull(json_extract(f.value, '$.kind'), '') || ':' ||
-                                                          ifnull(json_extract(f.value, '$.size'), ''), ',')
-                                      FROM json_each(p.data, '$.files') f)
-                 FROM posts p WHERE site = ?1 AND service = ?2 AND creator_id = ?3 AND id = ?4",
-            )?;
-            let mut changed: HashSet<(SiteId, &str, &str)> = HashSet::new();
-            for (p, data) in prepared {
-                crate::mirrors::record(&tx, p)?;
-                let key = params![p.site.as_str(), p.service, p.creator_id, p.id];
-                let mut read_shape = || -> r2d2_sqlite::rusqlite::Result<Option<(i64, Option<String>)>> {
-                    shape.query_row(key, |r| Ok((r.get(0)?, r.get(1)?))).optional()
-                };
-                let before = read_shape()?;
-                st.execute(params![
-                    p.site.as_str(),
-                    p.service,
-                    p.creator_id,
-                    p.id,
-                    p.title,
-                    p.best_date(),
-                    p.is_detail as i64,
-                    data,
-                    now()
-                ])?;
-                let after = read_shape()?;
-                if before != after && changed.insert((p.site, p.service.as_str(), p.creator_id.as_str())) {
-                    posts_changed(&tx, p.site.as_str(), &p.service, &p.creator_id)?;
+        let write = |conn: &mut crate::db::Conn| -> Result<()> {
+            let tx = conn.write_transaction()?;
+            {
+                let mut st = tx.prepare_cached(
+                    "INSERT INTO posts (site, service, creator_id, id, title, published, has_detail, data, fetched_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                     ON CONFLICT(site, service, creator_id, id) DO UPDATE SET
+                       title = excluded.title,
+                       -- When the post's full copy was last read (a list doesn't renew it).
+                       fetched_at = CASE WHEN excluded.has_detail >= has_detail THEN excluded.fetched_at ELSE fetched_at END,
+                       published = CASE WHEN excluded.published > 0 THEN excluded.published ELSE published END,
+                       data = CASE WHEN excluded.has_detail >= has_detail THEN excluded.data ELSE data END,
+                       has_detail = MAX(has_detail, excluded.has_detail)",
+                )?;
+                // What creator stats read of a post (date, files' kinds and
+                // sizes): when it changes, the creator's posts_gen goes up.
+                let mut shape = tx.prepare_cached(
+                    "SELECT p.published, (SELECT group_concat(ifnull(json_extract(f.value, '$.kind'), '') || ':' ||
+                                                              ifnull(json_extract(f.value, '$.size'), ''), ',')
+                                          FROM json_each(p.data, '$.files') f)
+                     FROM posts p WHERE site = ?1 AND service = ?2 AND creator_id = ?3 AND id = ?4",
+                )?;
+                let mut changed: HashSet<(SiteId, &str, &str)> = HashSet::new();
+                for (p, data) in prepared {
+                    crate::mirrors::record(&tx, p)?;
+                    let key = params![p.site.as_str(), p.service, p.creator_id, p.id];
+                    let mut read_shape = || -> r2d2_sqlite::rusqlite::Result<Option<(i64, Option<String>)>> {
+                        shape.query_row(key, |r| Ok((r.get(0)?, r.get(1)?))).optional()
+                    };
+                    let before = read_shape()?;
+                    st.execute(params![
+                        p.site.as_str(),
+                        p.service,
+                        p.creator_id,
+                        p.id,
+                        p.title,
+                        p.best_date(),
+                        p.is_detail as i64,
+                        data,
+                        now()
+                    ])?;
+                    let after = read_shape()?;
+                    if before != after && changed.insert((p.site, p.service.as_str(), p.creator_id.as_str())) {
+                        posts_changed(&tx, p.site.as_str(), &p.service, &p.creator_id)?;
+                    }
                 }
             }
+            tx.commit()?;
+            Ok(())
+        };
+        if browse {
+            if self.db.try_browse_write(write)?.is_none() {
+                log::debug!("database busy; showing live creator posts without a cache update");
+                return Ok(false);
+            }
+        } else {
+            write(&mut self.db.conn()?)?;
         }
-        tx.commit()?;
-        drop(conn);
         self.note_previews(posts);
         // Every post that passes through is looked at for links to hosts
         // StashDDL can't download from (lists too, as far as they go).
         for p in posts {
             self.log_unsupported_links(p);
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Fetch a post's full version and store it (no file host lookups):
@@ -1576,7 +1605,7 @@ impl Core {
                 return Ok(page);
             }
         }
-        self.fetch_creator_posts(site, service, id, q, ttl).await
+        self.fetch_creator_posts(site, service, id, q, ttl, true).await
     }
 
     /// A page of a creator's posts from the site (stored as they come).
@@ -1587,16 +1616,27 @@ impl Core {
         id: &str,
         q: &PostQuery,
         ttl: Option<Duration>,
+        browse: bool,
     ) -> Result<Page<Post>> {
+        let fetch_started = std::time::Instant::now();
         let page = match site.family() {
             Family::Kemono => kemono::creator_posts(&self.http, site, service, id, q, ttl).await?,
             Family::OnlyHaven => {
                 onlyhaven::creator_posts(&self.http, site, service, id, q, ttl).await?
             }
         };
-        self.store_posts(&page.items)?;
-        if let Err(e)=Box::pin(self.recheck_changed_previews(&page.items)).await {
-            log::warn!("re-checking changed preview posts: {e}");
+        let fetch_time = fetch_started.elapsed();
+        let save_started = std::time::Instant::now();
+        let saved = self.store_posts_with_policy(&page.items, browse)?;
+        let save_time = save_started.elapsed();
+        if saved {
+            if let Err(e)=Box::pin(self.recheck_changed_previews(&page.items)).await {
+                log::warn!("re-checking changed preview posts: {e}");
+            }
+        }
+        if fetch_started.elapsed() > Duration::from_secs(5) {
+            log::info!("{} creator page ({} posts, offset {}): fetch {:.1}s, cache {:.1}s, preview checks {:.1}s", site.label(), page.items.len(), q.offset,
+                fetch_time.as_secs_f64(), save_time.as_secs_f64(), save_started.elapsed().saturating_sub(save_time).as_secs_f64());
         }
         // The site's search only knows title/text words; an ID, a date or a
         // pasted folder name finds nothing there, so look in the stored posts.
@@ -3777,6 +3817,7 @@ impl Core {
 
     // ---- queueing downloads -----------------------------------------------------
 
+    #[cfg(test)]
     fn is_handled(
         &self,
         site: SiteId,
@@ -3791,6 +3832,20 @@ impl Core {
                 "SELECT 1 FROM handled_posts WHERE site = ?1 AND service = ?2 AND creator_id = ?3 AND post_id = ?4",
             )?
             .exists(params![site.as_str(), service, creator_id, post_id])?)
+    }
+
+    /// One indexed read for a provider page, rather than checking out a
+    /// connection and querying SQLite for every individual post ID.
+    fn handled_on_page(&self, site: SiteId, service: &str, creator_id: &str, posts: &[Post]) -> Result<HashSet<String>> {
+        if posts.is_empty() { return Ok(HashSet::new()); }
+        let ids = serde_json::to_string(&posts.iter().map(|p| p.id.as_str()).collect::<Vec<_>>())?;
+        let conn = self.db.conn()?;
+        let mut st = conn.prepare_cached("SELECT post_id FROM handled_posts
+            WHERE site=?1 AND service=?2 AND creator_id=?3
+              AND post_id IN (SELECT value FROM json_each(?4))")?;
+        let handled = st.query_map(params![site.as_str(), service, creator_id, ids], |r| r.get(0))?
+            .collect::<std::result::Result<HashSet<String>, _>>()?;
+        Ok(handled)
     }
 
     fn mark_handled(&self, posts: &[Post]) -> Result<()> {
@@ -4788,7 +4843,7 @@ impl Core {
             };
             loop {
                 let page = self
-                    .fetch_creator_posts(site, service, creator_id, &q, None)
+                    .fetch_creator_posts(site, service, creator_id, &q, None, false)
                     .await?;
                 let n = page.items.len();
                 let new = page.items.iter().filter(|p| !known.contains(&p.id)).count();
@@ -4931,12 +4986,13 @@ impl Core {
             };
             loop {
                 let page = self
-                    .fetch_creator_posts(site, service, creator_id, &q, None)
+                    .fetch_creator_posts(site, service, creator_id, &q, None, false)
                     .await?;
                 let n = page.items.len() as i64;
+                let handled = if stop_at_handled { self.handled_on_page(site, service, creator_id, &page.items)? } else { HashSet::new() };
                 let mut all_known = n > 0;
                 for p in page.items {
-                    if stop_at_handled && self.is_handled(site, service, creator_id, &p.id)? {
+                    if handled.contains(&p.id) {
                         continue;
                     }
                     all_known = false;
@@ -7007,9 +7063,10 @@ impl Core {
                 // Same as paging until a page of only handled posts.
                 let mut out = Vec::new();
                 for page in all.chunks(50) {
+                    let handled = self.handled_on_page(site, service, creator_id, page)?;
                     let mut any = false;
                     for p in page {
-                        if !self.is_handled(site, service, creator_id, &p.id)? {
+                        if !handled.contains(&p.id) {
                             out.push(p.clone());
                             any = true;
                         }
@@ -7059,12 +7116,17 @@ impl Core {
                 }).await?;
                 return Ok((posts, name.clone(), Some(files)));
             }
+            let list_started = std::time::Instant::now();
             let new_posts = self.new_posts_of(site, service, creator_id).await?;
+            let list_time = list_started.elapsed();
+            let preview_started = std::time::Instant::now();
             if auto_download {
                 if let Err(e)=Box::pin(self.recheck_followed_previews(site,service,creator_id)).await {
                     log::warn!("checking older preview posts of {creator_id}: {e}");
                 }
             }
+            let preview_time = preview_started.elapsed();
+            let queue_started = std::time::Instant::now();
             let fresh_name = self.creator_name(site, service, creator_id).await;
             if auto_download {
                 // Small batches get full post text for post.json; big backfills
@@ -7083,6 +7145,10 @@ impl Core {
                 }
             } else {
                 self.mark_handled(&new_posts)?;
+            }
+            if list_started.elapsed() > Duration::from_secs(5) {
+                log::info!("{} followed creator check ({} new posts): listing {:.1}s, older previews {:.1}s, queue/metadata {:.1}s", site.label(), new_posts.len(),
+                    list_time.as_secs_f64(), preview_time.as_secs_f64(), queue_started.elapsed().as_secs_f64());
             }
             Ok::<_, Error>((new_posts.len(), fresh_name, None))
         })).await.unwrap_or(Err(Error::NetworkPaused));
@@ -7856,6 +7922,39 @@ mod favorites_tests {
         let core = Core::new(app.handle().clone(), db, http, Settings::default(), crate::storage::Dirs::for_test(tmp.path()));
         let future = core.sync_subscription(SiteId::Kemono, "patreon", "example");
         assert!(std::mem::size_of_val(&future) <= 2048);
+    }
+
+    #[test]
+    fn live_creator_and_posts_survive_a_busy_writer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tauri::test::mock_app();
+        let db = Db::open(&tmp.path().join("t.db")).unwrap();
+        let http = Arc::new(Http::new(db.clone()).unwrap());
+        let core = Core::new(app.handle().clone(), db, http, Settings::default(), crate::storage::Dirs::for_test(tmp.path()));
+        let mut writer = core.db.conn().unwrap();
+        let tx = writer.write_transaction().unwrap();
+        let mut c = creator("12116330");
+        c.name = "Fresh fixture".into();
+        c.avatar_url = Some("https://fixture.invalid/avatar".into());
+        let result = core.cache_live_creator(c.clone()).unwrap();
+        assert_eq!(result.name, c.name);
+        assert_eq!(result.avatar_url, c.avatar_url);
+        let p = post("busy-post", "Fresh post", 123);
+        assert!(!core.store_posts_with_policy(std::slice::from_ref(&p), true).unwrap());
+        tx.rollback().unwrap();
+        drop(writer);
+        assert!(core.cached_post(p.site, &p.service, &p.creator_id, &p.id).unwrap().is_none());
+        core.store_posts(std::slice::from_ref(&p)).unwrap();
+        assert!(core.cached_post(p.site, &p.service, &p.creator_id, &p.id).unwrap().is_some());
+        let saved = core.cache_live_creator(c.clone()).unwrap();
+        assert_eq!(saved.name, c.name);
+        assert_eq!(core.local_creator(c.site, &c.service, &c.id).unwrap().unwrap().name, c.name);
+        core.mark_handled(std::slice::from_ref(&p)).unwrap();
+        let unhandled = post("new-post", "New", 124);
+        let page = [p.clone(), unhandled];
+        assert_eq!(core.handled_on_page(p.site, &p.service, &p.creator_id, &page).unwrap(),
+            std::collections::HashSet::from([p.id.clone()]));
+        assert!(core.handled_on_page(SiteId::Kemono, &p.service, &p.creator_id, &page).unwrap().is_empty());
     }
 
     fn creator(id: &str) -> Creator {
