@@ -7220,7 +7220,7 @@ impl Core {
             "SELECT site, service, creator_id FROM subscriptions WHERE enabled = 1 AND last_checked <= ?1 ORDER BY last_checked",
         )?;
         let rows = st.query_map([cutoff], |r| {
-            Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?))
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
         })?;
         let mut out = Vec::new();
         for row in rows {
