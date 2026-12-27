@@ -79,7 +79,7 @@ export function CreatorPage() {
   const booruNames = [cr?.name, cr?.displayName, ...(accounts.data ?? []).map((a) => a.name)].filter(
     (n, i, all): n is string => !!n && all.indexOf(n) === i,
   );
-  const boorus = useCreatorBoorus(service, creatorId, cr ? booruNames : []);
+  const boorus = useCreatorBoorus(service, creatorId, cr ? booruNames : [], booruParam || null);
   const booruRow = boorus.rows.find((x) => x.booru === booruParam);
   const booruAll = booruParam === "all";
   const [showFilter, setShowFilter] = useState(false);
@@ -363,7 +363,7 @@ export function CreatorPage() {
             />
             {!blacklisted.data && <FollowButton site={site} service={service} creatorId={creatorId} merged={merged} countReady={copies.isFetched} />}
             {!blacklisted.data && cr && boorus.rows.some((b) => b.search) && (
-              <BooruFollowButton site={site} service={service} creatorId={creatorId} creatorName={c?.displayName || c?.name || creatorId} />
+              <BooruFollowButton site={site} service={service} creatorId={creatorId} creatorName={c?.displayName || c?.name || creatorId} poll={!!booruParam} />
             )}
           </div>
           <div className="hero-text">

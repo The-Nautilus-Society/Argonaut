@@ -2501,7 +2501,54 @@ fn listing_sizes_and_cursors() {
 }
 
 /// How long a creator's search and post count are kept before asking again.
-const CREATOR_RECHECK_SECS: i64 = 90 * 86_400;
+const CREATOR_RECHECK_SECS: i64 = 3 * 86_400;
+// Keep failed attempts separate from successful checked_at timestamps. A
+// modest session-only cooldown prevents a failing board from monopolizing
+// the followed-creator refresh worker. Explicit recheck may bypass it.
+const CREATOR_RETRY_DELAY: Duration = Duration::from_secs(30 * 60);
+type CreatorCheckKey = (String, String, Booru);
+static CREATOR_CHECKS: Lazy<Mutex<HashMap<CreatorCheckKey, Option<Instant>>>> = Lazy::new(Default::default);
+
+struct CreatorCheck(CreatorCheckKey);
+impl Drop for CreatorCheck {
+    fn drop(&mut self) {
+        CREATOR_CHECKS.lock().insert(self.0.clone(), Some(Instant::now()));
+    }
+}
+fn creator_query_due(checked_at: i64, now_at: i64, force: bool) -> bool {
+    force || checked_at <= 0 || checked_at <= now_at - CREATOR_RECHECK_SECS
+}
+fn creator_refresh_targets(active: Vec<Booru>, stored: &HashMap<Booru, CreatorBooru>, only: Option<Booru>, now_at: i64, force: bool) -> Vec<Booru> {
+    active.into_iter().filter(|b| only.is_none_or(|only| *b == only)
+        && creator_query_due(stored.get(b).map_or(0, |o| o.checked_at), now_at, force)).collect()
+}
+
+#[cfg(test)]
+#[test]
+fn creator_refresh_is_scoped_and_uses_three_day_success_timestamp() {
+    let a = Booru::parse("danbooru").unwrap();
+    let b = Booru::parse("safebooruorg").unwrap();
+    let c = Booru::parse("e621").unwrap();
+    let now_at = 10 * CREATOR_RECHECK_SECS;
+    let row = |booru, checked_at| CreatorBooru { booru, search: Some("fixture".into()), source: "user".into(), count: Some(1), url: None, checked_at, progress: None };
+    let stored = HashMap::from([(a,row(a,now_at-CREATOR_RECHECK_SECS+1)), (b,row(b,now_at-CREATOR_RECHECK_SECS))]);
+    assert_eq!(creator_refresh_targets(vec![a,b,c], &stored, Some(a), now_at, false), vec![]);
+    assert_eq!(creator_refresh_targets(vec![a,b,c], &stored, Some(b), now_at, false), vec![b]);
+    assert_eq!(creator_refresh_targets(vec![a,b,c], &stored, Some(c), now_at, false), vec![c]);
+    assert_eq!(creator_refresh_targets(vec![a,b,c], &stored, None, now_at, false), vec![b,c]);
+    assert_eq!(creator_refresh_targets(vec![a,b,c], &stored, Some(a), now_at, true), vec![a]);
+    assert_eq!(creator_refresh_targets(vec![a,b], &stored, Some(c), now_at, true), vec![]);
+}
+
+fn begin_creator_check(service: &str, creator_id: &str, b: Booru, force: bool) -> Option<CreatorCheck> {
+    let mut checks = CREATOR_CHECKS.lock();
+    checks.retain(|_, at| at.is_none_or(|at| at.elapsed() < CREATOR_RETRY_DELAY));
+    let key = (service.to_owned(), creator_id.to_owned(), b);
+    if checks.get(&key).is_some_and(|at| at.is_none() || !force) { return None; }
+    checks.insert(key.clone(), None);
+    Some(CreatorCheck(key))
+}
+
 /// Artist-kind tags that aren't artists.
 const NOT_ARTISTS: &[&str] = &[
     "anonymous", "unknown artist", "artist request", "third-party edit", "conditional dnp", "sound warning", "avoid posting",
@@ -3431,10 +3478,25 @@ impl Core {
     /// artist tag among their files found there, else one found on another
     /// booru, else their name, when the booru has it as an artist; and how
     /// many posts it finds. Kept a few days; a search set by hand stays.
-    pub async fn creator_boorus_refresh(&self, service: &str, creator_id: &str, names: &[String], force: bool) -> Result<Vec<CreatorBooru>> {
+    pub async fn creator_boorus_refresh(&self, service: &str, creator_id: &str, names: &[String], force: bool, only: Option<Booru>) -> Result<Vec<CreatorBooru>> {
+        self.refresh_creator_queries(service, creator_id, names, force, only).await?;
+        self.creator_boorus(service, creator_id)
+    }
+
+    async fn refresh_creator_queries(&self, service: &str, creator_id: &str, names: &[String], force: bool, only: Option<Booru>) -> Result<()> {
         let s = self.settings().boorus;
         let stored = self.creator_booru_rows(service, creator_id)?;
-        let file_tags = self.creator_file_tags(service, creator_id)?;
+        let checks: Vec<_> = creator_refresh_targets(s.active(), &stored, only, now(), force).into_iter().filter_map(|b| {
+            if resting(b) { return None; }
+            begin_creator_check(service, creator_id, b, force).map(|guard| (b, guard))
+        }).collect();
+        if checks.is_empty() { return Ok(()); }
+        let due: Vec<Booru> = checks.iter().map(|(b, _)| *b).collect();
+        // Existing queries only need their count refreshed, not a scan of
+        // each downloaded file's artist tags. Discovery still uses those tags.
+        let discover = due.iter().any(|b| stored.get(b).is_none_or(|r|
+            !matches!(r.source.as_str(), "user" | "shared") && (r.search.is_none() || force)));
+        let file_tags = if discover { self.creator_file_tags(service, creator_id)? } else { HashMap::new() };
         let mut all: HashMap<String, usize> = HashMap::new();
         for list in file_tags.values() {
             for (t, n) in list {
@@ -3446,22 +3508,17 @@ impl Core {
         others.truncate(3);
         let others: Vec<String> = others.into_iter().map(|x| x.0).collect();
         let guesses = name_guesses(names);
-        let jobs = s.active().into_iter().map(|b| {
+        let jobs = due.iter().copied().map(|b| {
             let old = stored.get(&b).cloned();
             let acct = s.account(b);
             let own = file_tags.get(&b).and_then(|l| l.first()).map(|x| x.0.clone());
             let (others, guesses) = (&others, &guesses);
             async move {
-                let kept = old.as_ref().map(|o| o.source.as_str());
-                let fresh = old.as_ref().is_some_and(|o| o.checked_at > now() - CREATOR_RECHECK_SECS);
-                // Their files found there say better than a guess.
-                let better = own.is_some() && !matches!(kept, Some("user" | "files" | "shared"));
-                if (fresh && !force && !better) || resting(b) {
-                    return Ok(());
-                }
+                if resting(b) || self.http.network.is_paused() { return Ok(()); }
                 let (search, source) = match (&old, own) {
                     (Some(o), _) if o.source == "user" => (o.search.clone(), "user"),
                     (Some(o), _) if o.source == "shared" => (o.search.clone(), "shared"),
+                    (Some(o), _) if !force && o.search.is_some() => (o.search.clone(), o.source.as_str()),
                     (_, Some(t)) => (Some(t), "files"),
                     _ => {
                         let mut found = (None, "none");
@@ -3497,16 +3554,16 @@ impl Core {
                 log::warn!("boorus: {e}");
             }
         }
-        if let Err(e) = self.creator_boorus_spread(service, creator_id, force).await {
+        if let Err(e) = self.creator_boorus_spread(service, creator_id, force || only.is_some(), &due).await {
             log::warn!("boorus: {e}");
         }
-        self.creator_boorus(service, creator_id)
+        Ok(())
     }
 
     /// A name found on one booru is tried on the boorus where nothing was
     /// found: as an artist tag, or else as any tag with posts. Once per
     /// newly found name (or when asked again).
-    async fn creator_boorus_spread(&self, service: &str, creator_id: &str, force: bool) -> Result<()> {
+    async fn creator_boorus_spread(&self, service: &str, creator_id: &str, force: bool, due: &[Booru]) -> Result<()> {
         let s = self.settings().boorus;
         let rows = self.creator_booru_rows(service, creator_id)?;
         // Single-tag searches found or set elsewhere, newest first.
@@ -3524,9 +3581,9 @@ impl Core {
             return Ok(());
         }
         found.sort_by(|a, b| b.1.cmp(&a.1));
-        let jobs = s.active().into_iter().filter_map(|b| {
+        let jobs = due.iter().copied().filter_map(|b| {
             let row = rows.get(&b)?;
-            if row.search.is_some() || matches!(row.source.as_str(),"user"|"shared") || resting(b) {
+            if row.search.is_some() || matches!(row.source.as_str(),"user"|"shared") || resting(b) || self.http.network.is_paused() {
                 return None;
             }
             // Only names found since this booru was last asked.
@@ -3624,7 +3681,7 @@ impl Core {
             crate::creator_profiles::reconcile_accounts(&tx,&[(service.into(),creator_id.into())])?;
             tx.commit()?;
         }
-        self.creator_boorus_refresh(service, creator_id, names, false).await
+        self.creator_boorus_refresh(service, creator_id, names, true, Some(b)).await
     }
 
     /// When this provider has an existing Danbooru profile check, test a
@@ -4983,6 +5040,40 @@ impl Core {
             log::info!("booru follow: queued {} new posts of {name}", total.queued);
         }
         Ok(total)
+    }
+
+    /// The metadata refresh worker uses ordinary follows and dedicated
+    /// Booru follows. It never queues downloads; the existing follow worker
+    /// still owns that. Process at most one due query each scheduler round.
+    pub(crate) async fn refresh_due_followed_booru(&self) -> Result<()> {
+        if self.http.network.is_paused() { return Ok(()); }
+        let boards: Vec<_> = self.settings().boorus.active().into_iter()
+            .filter(|b| !resting(*b)).map(|b| b.key()).collect();
+        if boards.is_empty() { return Ok(()); }
+        let boards = serde_json::to_string(&boards)?;
+        let due: Vec<(String, String, String, String)> = {
+            let c = self.db.conn()?;
+            let mut st = c.prepare_cached("WITH followed AS (
+                SELECT service, creator_id, MAX(name) AS name FROM (
+                    SELECT service, creator_id, name FROM subscriptions WHERE enabled=1
+                    UNION ALL SELECT service, creator_id, creator_name AS name FROM booru_follows
+                ) GROUP BY service, creator_id
+            ) SELECT f.service, f.creator_id, f.name, b.value
+              FROM followed f CROSS JOIN json_each(?1) b
+              LEFT JOIN booru_creators c ON c.service=f.service AND c.creator_id=f.creator_id AND c.booru=b.value
+              WHERE COALESCE(c.checked_at,0)<=?2
+              ORDER BY COALESCE(c.checked_at,0), f.service, f.creator_id, b.value LIMIT 64")?;
+            let rows = st.query_map(params![boards,now()-CREATOR_RECHECK_SECS], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?
+                .collect::<std::result::Result<_,_>>()?;
+            rows
+        };
+        for (service, id, name, key) in due {
+            let Some(b) = Booru::parse(&key) else { continue };
+            if CREATOR_CHECKS.lock().get(&(service.clone(), id.clone(), b))
+                .is_some_and(|at| at.is_none_or(|at| at.elapsed() < CREATOR_RETRY_DELAY)) { continue; }
+            return self.refresh_creator_queries(&service, &id, &[name], false, Some(b)).await;
+        }
+        Ok(())
     }
 
     /// Check the followed creators' boorus that are due (as often as site

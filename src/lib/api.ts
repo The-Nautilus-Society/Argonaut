@@ -2232,8 +2232,8 @@ export const api = {
   /** The creator on each booru that's on, as last checked. */
   creatorBoorus: (service: string, creatorId: string) => invoke<CreatorBooru[]>("creator_boorus", { service, creatorId }),
   /** Find (or check again, when due or forced) the creator on the boorus. */
-  creatorBoorusRefresh: (service: string, creatorId: string, names: string[], force = false) =>
-    invoke<CreatorBooru[]>("creator_boorus_refresh", { service, creatorId, names, force }),
+  creatorBoorusRefresh: (service: string, creatorId: string, names: string[], force = false, booru?: BooruKey) =>
+    invoke<CreatorBooru[]>("creator_boorus_refresh", { service, creatorId, names, force, booru }),
   /** Set the creator's search on a booru by hand (null: find it again). */
   setCreatorBooruSearch: (service: string, creatorId: string, booru: BooruKey, search: string | null, names: string[]) =>
     invoke<CreatorBooru[]>("set_creator_booru_search", { service, creatorId, booru, search, names }),

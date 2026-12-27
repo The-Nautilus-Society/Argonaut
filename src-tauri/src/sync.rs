@@ -9,6 +9,18 @@ use crate::core::Core;
 const LINK_BATCH: usize = 6;
 
 pub fn spawn_scheduler(core: Arc<Core>) {
+    // Discovery/count refresh is deliberately independent of the normal
+    // new-post check, so a slow board doesn't hold up subscription checks.
+    let boorus = core.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        loop {
+            if let Err(e) = boorus.refresh_due_followed_booru().await {
+                log::warn!("followed Booru query refresh: {e}");
+            }
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        }
+    });
     tauri::async_runtime::spawn(async move {
         // Give the UI a moment to come up before the first round of requests.
         tokio::time::sleep(Duration::from_secs(5)).await;

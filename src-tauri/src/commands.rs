@@ -3030,9 +3030,11 @@ pub async fn creator_boorus_refresh(
     creator_id: String,
     names: Vec<String>,
     force: bool,
+    booru: Option<String>,
 ) -> Result<Vec<crate::boorus::CreatorBooru>> {
     let core = core.inner().clone();
-    core.creator_boorus_refresh(&service, &creator_id, &names, force).await
+    let only = booru.as_deref().map(booru_key).transpose()?;
+    core.creator_boorus_refresh(&service, &creator_id, &names, force, only).await
 }
 
 /// Set the creator's search on a booru by hand (empty: find it again).

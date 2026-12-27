@@ -644,22 +644,23 @@ const FOUND_BY: Record<CreatorBooru["source"], string> = {
   unchecked: "not looked for yet",
 };
 
-/** The creator on the boorus that are on: as kept, then looked for again
- * (once per visit, when due). */
-export function useCreatorBoorus(service: string, creatorId: string, names: string[]) {
+/** The ordinary creator header is cache-only. A selected single board may
+ * refresh its own due query; the merged gallery already reads its listings. */
+export function useCreatorBoorus(service: string, creatorId: string, names: string[], selected: string | null) {
   const qc = useQueryClient();
   const key = ["creatorBoorus", service, creatorId];
   // Refetched now and then: the rings follow downloads as they finish.
-  const q = useQuery({ queryKey: key, queryFn: () => api.creatorBoorus(service, creatorId), refetchInterval: 20_000 });
+  const q = useQuery({ queryKey: key, queryFn: () => api.creatorBoorus(service, creatorId), refetchInterval: selected ? 20_000 : false });
+  const row = q.data?.find((r) => r.booru === selected);
   const refresh = useQuery({
-    queryKey: ["creatorBoorusRefresh", service, creatorId],
+    queryKey: ["creatorBoorusRefresh", service, creatorId, selected, row?.search],
     queryFn: async () => {
-      const rows = await api.creatorBoorusRefresh(service, creatorId, names);
+      const rows = await api.creatorBoorusRefresh(service, creatorId, names, false, row!.booru);
       qc.setQueryData(key, rows);
       return rows.length;
     },
-    enabled: names.length > 0 && !!q.data?.length,
-    staleTime: Infinity,
+    enabled: !!row && (!!row.search || names.length > 0) && row.checkedAt <= Date.now() / 1000 - 3 * 86_400,
+    staleTime: 60_000,
     retry: false,
   });
   return { rows: q.data ?? [], checking: refresh.isFetching };
@@ -760,7 +761,7 @@ export function CreatorBooruCircles({
         const lit = open === r.booru;
         const ring = booruRing(r);
         const count =
-          r.source === "unchecked" ? (checking ? "…" : "") : r.search == null ? "–" : r.count == null ? "?" : shortCount(r.count);
+          r.source === "unchecked" ? (checking && lit ? "…" : "") : r.search == null ? "–" : r.count == null ? "?" : shortCount(r.count);
         const title = `${label(r.booru)}${lit ? " (open)" : ""}: ${r.search ?? "not found"}${
           r.count != null ? ` · ${r.count.toLocaleString()} post${r.count === 1 ? "" : "s"}` : ""
         } (${FOUND_BY[r.source]})${ring ? `\n${ring.text}` : ""}`;
@@ -891,15 +892,17 @@ export function BooruFollowButton({
   service,
   creatorId,
   creatorName,
+  poll = false,
 }: {
   site: SiteId;
   service: string;
   creatorId: string;
   creatorName: string;
+  poll?: boolean;
 }) {
   const qc = useQueryClient();
   const key = ["booruFollow", service, creatorId];
-  const info = useQuery({ queryKey: key, queryFn: () => api.booruFollowInfo(service, creatorId), refetchInterval: 20_000 });
+  const info = useQuery({ queryKey: key, queryFn: () => api.booruFollowInfo(service, creatorId), refetchInterval: poll ? 20_000 : false });
   const [asking, setAsking] = useState(false);
   const [backfill, setBackfill] = useState(true);
   const follow = useMutation({
@@ -1118,7 +1121,7 @@ export function BooruGallery({
     onError: (e) => notify(String(e), "err"),
   });
   const recheck = useMutation({
-    mutationFn: () => api.creatorBoorusRefresh(service, creatorId, names, true),
+    mutationFn: () => api.creatorBoorusRefresh(service, creatorId, names, true, row.booru),
     onSuccess: (rows) => {
       saved(rows);
       qc.invalidateQueries({ queryKey: ["booruCreatorPosts", service, creatorId] });
