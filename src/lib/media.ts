@@ -55,6 +55,11 @@ export function thumbSrc(downloadId: number): string {
   return `${mediaBases[downloadId % mediaBases.length]}/t/${downloadId}`;
 }
 
+/** A cached external or saved local cover for an otherwise text-only post. */
+export function postCoverSrc(service: string, postId: string): string {
+  return `${mediaBases[0]}/pc/${encodeURIComponent(service)}/${encodeURIComponent(postId)}`;
+}
+
 /** Local-only library preview: never falls back to a Hydrus request. */
 export function localOnlyThumbSrc(id: number): string {
   return `${mediaBases[id % mediaBases.length]}/tl/${id}`;

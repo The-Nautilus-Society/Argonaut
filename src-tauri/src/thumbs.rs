@@ -33,7 +33,7 @@ const HOST_ICONS: [&str; 13] = [
     "https://onedrive.live.com/favicon.ico",
 ];
 
-fn cache_path(dir: &Path, url: &str) -> PathBuf {
+pub(crate) fn cache_path(dir: &Path, url: &str) -> PathBuf {
     let key = hex::encode(Sha256::digest(url.as_bytes()));
     dir.join(&key[..2]).join(&key)
 }

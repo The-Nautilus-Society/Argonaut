@@ -7,7 +7,8 @@ import { ShareCard } from "./ShareDrag";
 import { api, isDm, ref, postDisplayTitle, type LowerVersion, type Post, type PostDownloadState, type PostNav, type SiteId } from "../lib/api";
 import { SiteDots } from "./CreatorSites";
 import { useQuery } from "@tanstack/react-query";
-import { cached, formatDate, formatDuration, localSrc } from "../lib/media";
+import { cached, formatDate, formatDuration, localSrc, postCoverSrc } from "../lib/media";
+import { VideoStill } from "./VideoStill";
 import { LoopVideo } from "./LoopVideo";
 import { Thumb } from "./Thumb";
 import { ArchiveGlyph, FileIcon, isArchive } from "./FileIcon";
@@ -74,6 +75,8 @@ export function PostCard({ post, state, showCreator, onDownload, postNav, sites,
           <div className="thumb">
             <LoopVideo src={playVideo} poster={cached(cover?.thumbUrl ?? post.coverUrl)} />
           </div>
+        ) : !cover && !post.coverUrl ? (
+          <TextPostCover key={`${post.service}:${post.id}:${state?.done ?? 0}:${state?.coverVideo ?? ""}`} post={post} state={state} />
         ) : (
           <Thumb
             url={cover?.thumbUrl ?? post.coverUrl}
@@ -125,6 +128,21 @@ export function PostCard({ post, state, showCreator, onDownload, postNav, sites,
       </div>
     </ShareCard>
   );
+}
+
+/** Only visible cards try the local cache. A saved video without a cached
+ * poster may generate one using the existing still-frame writer. */
+function TextPostCover({ post, state }: { post: Post; state?: PostDownloadState }) {
+  const [missing, setMissing] = useState(false);
+  const [videoFailed, setVideoFailed] = useState(false);
+  const fallback = <span className="muted">text</span>;
+  if (missing && state?.coverVideo != null && !videoFailed) {
+    return <div className="thumb"><VideoStill libraryId={state.coverVideo} src={localSrc(state.coverVideo)}
+      localOnly onError={() => setVideoFailed(true)} /></div>;
+  }
+  return <Thumb direct retry={false}
+    url={missing ? null : postCoverSrc(post.service, post.id)}
+    fallback={fallback} onError={() => setMissing(true)} />;
 }
 
 /** Downloaded / partially downloaded / queued badge for a post. */

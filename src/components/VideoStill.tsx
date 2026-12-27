@@ -60,7 +60,12 @@ function SavedVideoStill({ libraryId, extracted, localOnly, ...props }: Props) {
   const [badImage, setBadImage] = useState<string>();
   const [noCapture, setNoCapture] = useState<string>();
   const key = still.data?.key;
-  if (still.isPending) return null;
+  // A local-only gallery must not fall through to streaming a missing
+  // original from Hydrus or another host.
+  useEffect(() => {
+    if (localOnly && !still.isPending && !still.data) props.onError?.();
+  }, [localOnly, still.isPending, still.data, props.onError]);
+  if (still.isPending || (localOnly && !still.data)) return null;
   if (key && still.data?.ready && badImage !== key) {
     return (
       <img

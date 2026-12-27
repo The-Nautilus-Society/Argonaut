@@ -2457,23 +2457,26 @@ impl Core {
         Ok(found)
     }
 
+    /// Shared path for external pictures; looking it up never visits the host.
+    pub(crate) fn external_picture_path(&self, link: &str) -> PathBuf {
+        use sha2::Digest;
+        let key = hex::encode(sha2::Sha256::digest(link.as_bytes()))[..32].to_string();
+        self.dirs.thumbs.join("external").join(format!("{key}.jpg"))
+    }
+
     /// A picture for an external file that has no thumbnail on the site
     /// (MEGA keeps one for most images and videos, RedGifs a poster frame), as a data: URL. Cached
     /// on disk, and so is "there's none" (for a day).
     pub async fn external_picture(&self, link: &str) -> Result<Option<String>> {
         use crate::external::Host;
         use base64::Engine;
-        use sha2::Digest;
         let host = crate::external::detect(link);
         if !matches!(host, Some(Host::Mega | Host::Redgifs)) {
             return Ok(None);
         }
+        let pic = self.external_picture_path(link);
+        let none = pic.with_extension("none");
         let dir = self.dirs.thumbs.join("external");
-        let key = hex::encode(sha2::Sha256::digest(link.as_bytes()))[..32].to_string();
-        let (pic, none) = (
-            dir.join(format!("{key}.jpg")),
-            dir.join(format!("{key}.none")),
-        );
         let as_url = |b: &[u8]| {
             format!(
                 "data:image/jpeg;base64,{}",

@@ -266,6 +266,74 @@ async fn simple(
         .await
 }
 
+enum PostCover {
+    Cached(PathBuf),
+    Image(i64, String),
+}
+
+/// No network calls: inspect the indexed post's saved media and stored host
+/// listings, then look only for thumbnails already in the app cache.
+fn post_cover_source(core: &Core, service: &str, post_id: &str) -> Option<PostCover> {
+    use crate::sites::MediaKind;
+    let local = core.db.try_browse_write(|conn| {
+        let mut st = conn.prepare_cached(
+            "SELECT id, dest, name, sha256, missing_at IS NULL FROM library_files
+             WHERE service = ?1 AND post_id = ?2 AND revision IS NULL
+             ORDER BY quality IS NOT NULL, id",
+        )?;
+        let rows = st.query_map(rusqlite::params![service, post_id], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?, r.get::<_, bool>(4)?))
+        })?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }).ok().flatten()?;
+    for (id, dest, name, sha, present) in local {
+        let kind = MediaKind::from_name(&name);
+        if !matches!(kind, MediaKind::Image | MediaKind::Video) { continue; }
+        if let Some(path) = sha.as_deref().and_then(|h| sharded_thumbnail(&library_thumbs_dir(core), h)).filter(|p| p.is_file()) {
+            return Some(PostCover::Cached(path));
+        }
+        if !present || !Path::new(&dest).is_file() { continue; }
+        if kind == MediaKind::Image {
+            return Some(PostCover::Image(id, dest));
+        }
+        if let Some(jpeg) = legacy_video_jpeg(core, id, Path::new(&dest)) {
+            if let Some(path) = [jpeg.with_extension("webp"), jpeg].into_iter().find(|p| p.is_file()) {
+                return Some(PostCover::Cached(path));
+            }
+        }
+    }
+
+    // The first mirror's listing can have no attachments even though
+    // another mirror has a cached full post with MEGA files.
+    let paths = core.db.try_browse_write(|conn| {
+        let mut st = conn.prepare_cached("SELECT data FROM posts WHERE service=?1 AND id=?2 ORDER BY has_detail DESC, fetched_at DESC")?;
+        let posts = st.query_map(rusqlite::params![service, post_id], |r| r.get::<_, String>(0))?;
+        let mut paths = Vec::new();
+        for data in posts.flatten() {
+            let Ok(p) = serde_json::from_str::<crate::sites::Post>(&data) else { continue };
+            let p = core.with_cached_extras(conn, p);
+            paths.extend(p.cover_url.as_deref().map(|u| crate::thumbs::cache_path(&core.thumbs_dir, u)));
+            for f in p.files {
+                paths.extend(f.thumb_url.as_deref().map(|u| crate::thumbs::cache_path(&core.thumbs_dir, u)));
+                if matches!(crate::external::detect(&f.url), Some(crate::external::Host::Mega | crate::external::Host::Redgifs)) {
+                    paths.push(core.external_picture_path(&f.url));
+                }
+            }
+        }
+        Ok(paths)
+    }).ok().flatten()?;
+    paths.into_iter().find(|p| p.is_file()).map(PostCover::Cached)
+}
+
+async fn post_cover(core: &Arc<Core>, service: String, post_id: String) -> Option<String> {
+    let owner = core.clone();
+    match tokio::task::spawn_blocking(move || post_cover_source(&owner, &service, &post_id)).await.ok().flatten()? {
+        PostCover::Cached(path) => Some(path.to_string_lossy().into_owned()),
+        PostCover::Image(id, path) => small_thumb(core, id, path).await,
+    }
+}
+
 async fn serve_conn(core: Arc<Core>, sock: TcpStream, token: &str) -> std::io::Result<()> {
     let (rd, mut w) = sock.into_split();
     let mut rd = BufReader::new(rd);
@@ -311,6 +379,15 @@ async fn serve_conn(core: Arc<Core>, sock: TcpStream, token: &str) -> std::io::R
             continue;
         }
         let dest = match (ok_token, first) {
+            // The image is lazy-loaded by visible text-only cards; never
+            // enumerate external hosts or decode unsaved remote media.
+            (true, Some("pc")) => {
+                match (segs.next().and_then(|s| urlencoding::decode(s).ok()),
+                       segs.next().and_then(|s| urlencoding::decode(s).ok())) {
+                    (Some(service), Some(post_id)) => post_cover(&core, service.into_owned(), post_id.into_owned()).await,
+                    _ => None,
+                }
+            }
             // A cache-only thumbnail deliberately avoids fetching or making
             // anything for the Home gallery.
             (true, Some("tc")) => segs.next()
@@ -394,7 +471,7 @@ async fn serve_conn(core: Arc<Core>, sock: TcpStream, token: &str) -> std::io::R
             _ => None,
         };
         let Some(dest) = dest else {
-            simple(&mut w, "404 Not Found", "").await?;
+            simple(&mut w, "404 Not Found", "Cache-Control: no-store\r\n").await?;
             continue;
         };
         let path = Path::new(&dest);
@@ -422,7 +499,7 @@ async fn serve_conn(core: Arc<Core>, sock: TcpStream, token: &str) -> std::io::R
         let mut headers = format!(
             "HTTP/1.1 {status}\r\nContent-Type: {}\r\nContent-Length: {size}\r\nAccept-Ranges: bytes\r\n\
              Cache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\n",
-            if path.extension().is_some_and(|e| e == "thumbnail") {
+            if path.extension().is_some_and(|e| e == "thumbnail") || (first == Some("pc") && path.extension().is_none()) {
                 sniff_image(&mut file).await
             } else {
                 mime_for(path)
@@ -1375,6 +1452,56 @@ mod video_still_tests {
         assert_eq!(super::small_thumb(&core, 2, path).await.as_deref().map(Path::new), Some(output.as_path()));
         super::warm_extracted_thumbnails(&core, 1, &folder, &job).await;
         assert_eq!(std::fs::read(&output).unwrap(), cached);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn text_post_cover_uses_cached_external_and_downloaded_mirror_media() {
+        use super::{Arc, Core, Path};
+        use crate::external::{ExtFile, Host};
+        let dir = tempfile::tempdir().unwrap();
+        let app = tauri::test::mock_app();
+        let db = crate::db::Db::open(&dir.path().join("t.db")).unwrap();
+        let http = Arc::new(crate::http::Http::new(db.clone()).unwrap());
+        let core = Arc::new(Core::new(app.handle().clone(), db, http,
+            crate::settings::Settings::default(), crate::storage::Dirs::for_test(dir.path())));
+        let link = "https://mega.nz/folder/fixture#key";
+        let file = ExtFile { url: format!("{link}/file/video"), name: "fixture.mp4".into(),
+            size: Some(10), host: Host::Mega, sha256: None, md5: None, uploaded: None };
+        let base: crate::sites::Post = serde_json::from_value(serde_json::json!({
+            "site":"pawchive","service":"patreon","creatorId":"fixture","id":"test-post",
+            "title":"Fixture","text":"","published":1,"added":1,"files":[],"tags":[],"isDetail":false
+        })).unwrap();
+        let mut other = base.clone();
+        other.site = crate::sites::SiteId::Kemono;
+        other.text = link.into();
+        other.is_detail = true;
+        core.store_posts(&[base, other]).unwrap();
+        core.db.conn().unwrap().execute(
+            "INSERT INTO external_links(link,files,fetched_at) VALUES (?1,?2,1)",
+            rusqlite::params![link, serde_json::to_string(&[file.clone()]).unwrap()],
+        ).unwrap();
+        assert!(super::post_cover_source(&core, "patreon", "test-post").is_none());
+        let cached = core.external_picture_path(&file.url);
+        std::fs::create_dir_all(cached.parent().unwrap()).unwrap();
+        let img = image::RgbImage::from_pixel(2, 2, image::Rgb([40u8, 70, 120]));
+        img.save(&cached).unwrap();
+        assert!(matches!(super::post_cover_source(&core, "patreon", "test-post"), Some(super::PostCover::Cached(p)) if p == cached));
+        let bases = super::start(core.clone()).await.unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!("{}/pc/patreon/test-post", bases[0]);
+        let response = client.get(&url).send().await.unwrap();
+        assert!(response.status().is_success());
+        assert_eq!(response.bytes().await.unwrap().as_ref(), std::fs::read(&cached).unwrap().as_slice());
+        let dest = dir.path().join("saved.png");
+        img.save(&dest).unwrap();
+        core.db.conn().unwrap().execute(
+            "INSERT INTO library_files(id,site,service,creator_id,post_id,url,dest,name,completed_at)
+             VALUES (7,'kemono','patreon','fixture','test-post','https://fixture.invalid/image',?1,'saved.png',1)",
+            [dest.to_str().unwrap()],
+        ).unwrap();
+        assert!(matches!(super::post_cover_source(&core, "patreon", "test-post"), Some(super::PostCover::Image(7, p)) if Path::new(&p)==dest));
+        assert!(client.get(&url).send().await.unwrap().status().is_success());
+        assert_eq!(client.get(format!("{}/pc/patreon/not-present", bases[0])).send().await.unwrap().status(), reqwest::StatusCode::NOT_FOUND);
     }
 
     #[tokio::test(flavor = "multi_thread")]
