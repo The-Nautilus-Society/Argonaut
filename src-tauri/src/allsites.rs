@@ -386,7 +386,7 @@ pub(crate) fn text_picture_twins(copies: &[&Post]) -> std::collections::HashSet<
 /// Merge the copies of one post (in the user's site order). `frame` is the
 /// site the page was opened on: its copy keeps its place (site, creator,
 /// neighbours, revisions) when it has the post.
-fn merge_post_copies(
+pub(crate) fn merge_post_copies(
     frame: SiteId,
     preferred: Option<SiteId>,
     found: Vec<(SiteId, String, Post)>,

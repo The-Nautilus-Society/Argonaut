@@ -397,12 +397,13 @@ export function PostPage() {
   } | null;
   const copies = useQuery({ queryKey: ["creatorCopies", site, service, creatorId], queryFn: () => api.creatorCopies(r), staleTime: 300_000 });
   const merged = (copies.data?.length ?? 0) > 1 && !(opened?.only ?? opened?.postNav?.only);
+  const [refreshing, setRefreshing] = useState(false);
   const [linkLookups, setLinkLookups] = useState<Record<string, PostLinkProgress>>({});
   useEffect(() => setLinkLookups({}), [site, service, creatorId, postId, merged]);
   useTauriEvent<PostLinkProgress>("post-link-progress", (ev) => {
     if (ev.service !== service || ev.postId !== postId) return;
     const own = ev.site === site && ev.creatorId === creatorId;
-    if (!own && !(merged && copies.data?.some(([s, id]) => s === ev.site && id === ev.creatorId))) return;
+    if (!own && !((merged || refreshing) && copies.data?.some(([s, id]) => s === ev.site && id === ev.creatorId))) return;
     const key = `${ev.site}:${ev.creatorId}:${ev.linkIndex}`;
     setLinkLookups((old) => {
       const last = old[key];
@@ -413,7 +414,6 @@ export function PostPage() {
   const postKey = (id: string | null) => ["post", site, service, creatorId, id, merged ? "all" : "one"];
   const fetchPost = (id: string): Promise<Post> => (merged ? api.mergedPost(r, id) : api.post(r, id));
   const post = useQuery({ queryKey: postKey(postId), queryFn: () => fetchPost(postId), enabled: ready });
-  const [refreshing, setRefreshing] = useState(false);
   // The sites that have this post (only those are offered; none when just
   // one has it). One site's copy open: asked of the merged post, which
   // comes from what's stored.
@@ -1140,6 +1140,31 @@ export function PostPage() {
     );
   };
 
+  const refreshButton = (
+    <button className="btn" disabled={refreshing || !ready}
+      title="Refresh just this post across all its mirror sites"
+      onClick={async () => {
+        setRefreshing(true);
+        setLinkLookups({});
+        try {
+          // Refresh all mirrors even if the user is viewing only one copy.
+          const fresh = await api.mergedPost(r, postId, true);
+          qc.setQueryData(postKey(postId).slice(0, 5).concat("all"), fresh);
+          if (!merged) qc.setQueryData(postKey(postId), await api.post(r, postId));
+          void local.refetch();
+          void states.refetch();
+          void archiveLinks.refetch();
+          void qc.invalidateQueries({ queryKey: ["filterPreview"] });
+        } catch (e) {
+          notify(String(e), "err");
+        } finally {
+          setRefreshing(false);
+        }
+      }}>
+      {refreshing ? <span className="spinner" /> : "↻"} Refresh post
+    </button>
+  );
+
   return (
     <div className="page post-page" ref={previewRoot}>
       <div className="crumbs">
@@ -1176,27 +1201,7 @@ export function PostPage() {
           <button className="btn ghost" disabled={!olderId} onClick={() => olderId && goPost(olderId, "older")}>
             Older ›
           </button>
-          <button
-            className="btn ghost"
-            disabled={refreshing || !p}
-            title={merged ? "Read this post again from every site that has it" : "Read this post again from the site"}
-            onClick={async () => {
-              setRefreshing(true);
-              setLinkLookups({});
-              try {
-                const fresh = merged ? await api.mergedPost(r, postId, true) : await api.post(r, postId, true);
-                qc.setQueryData(postKey(postId), fresh);
-                void local.refetch();
-                void states.refetch();
-              } catch (e) {
-                notify(String(e), "err");
-              } finally {
-                setRefreshing(false);
-              }
-            }}
-          >
-            {refreshing ? <span className="spinner" /> : "↻"} Refresh
-          </button>
+          {!p && refreshButton}
         </div>
       </div>
       <LinkLookupStatus links={Object.values(linkLookups).filter((link) =>
@@ -1312,6 +1317,7 @@ export function PostPage() {
                   Extract archives after download
                 </label>
               )}
+              {refreshButton}
               <button
                 className="btn ghost"
                 onClick={() => openUrl(siteUrl(info, postPath(site, service, creatorId, postId)))}

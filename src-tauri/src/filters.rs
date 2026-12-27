@@ -69,6 +69,10 @@ pub struct FileRule {
     /// so both download and are known as versions of each other.
     #[serde(default)]
     pub pair: bool,
+    /// Prefer text over this lower tier, only when both are matching twins.
+    /// The lower tier must never become a global hash blacklist entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<String>,
 }
 
 fn yes() -> bool {
@@ -80,6 +84,7 @@ fn yes() -> bool {
 pub struct Compiled {
     re: Regex,
     group: usize,
+    preferred: Option<Box<Compiled>>,
 }
 
 impl Compiled {
@@ -90,12 +95,23 @@ impl Compiled {
 
 impl FileRule {
     pub fn compile(&self) -> Result<Compiled> {
-        let t = self.text.trim();
+        let mut compiled = self.compile_text(self.fallback.as_deref().unwrap_or(&self.text))?;
+        if let Some(fallback) = &self.fallback {
+            if fallback.trim().eq_ignore_ascii_case(self.text.trim()) {
+                return Err(Error::other("Preferred and fallback text must differ"));
+            }
+            compiled.preferred = Some(Box::new(self.compile_text(&self.text)?));
+        }
+        Ok(compiled)
+    }
+
+    fn compile_text(&self, text: &str) -> Result<Compiled> {
+        let t = text.trim();
         if t.is_empty() {
             return Err(Error::other("A rule has no text"));
         }
         if self.regex {
-            return Ok(Compiled { re: compile(t)?, group: 0 });
+            return Ok(Compiled { re: compile(t)?, group: 0, preferred: None });
         }
         // Whole words: a word character at either end must not continue
         // into a longer word ("Alt" isn't "Alternative"); `_`, `-`, spaces
@@ -106,6 +122,7 @@ impl FileRule {
         Ok(Compiled {
             re: compile(&format!("(?i){pre}({}){post}", regex::escape(t)))?,
             group: 1,
+            preferred: None,
         })
     }
 }
@@ -118,7 +135,7 @@ fn parse_stored(p: &str) -> Vec<FileRule> {
     match p.strip_prefix(STORED) {
         Some(json) => serde_json::from_str(json).unwrap_or_default(),
         // Before rules: one expression, skipping every file it matched.
-        None => vec![FileRule { keep: false, text: p.to_string(), regex: true, twin: false, merge: true, pair: false }],
+        None => vec![FileRule { keep: false, text: p.to_string(), regex: true, twin: false, merge: true, pair: false, fallback: None }],
     }
 }
 
@@ -242,6 +259,10 @@ pub fn judge(
         .iter()
         .map(|(name, label)| rules.iter().map(|(_, c)| find_in(c, name, *label)).collect())
         .collect();
+    let preferred_hits: Vec<Vec<Option<Hit>>> = files.iter()
+        .map(|(name, label)| rules.iter().map(|(_, c)| {
+            c.preferred.as_deref().and_then(|p| find_in(p, name, *label))
+        }).collect()).collect();
     // Each file's comparable names: as is, and without each rule's word.
     // Each comparable name with the word taken out to get it, if any.
     type Key = (Option<usize>, String, Option<String>);
@@ -283,11 +304,35 @@ pub fn judge(
         .enumerate()
         .map(|(i, (name, _))| {
             for (r, (rule, _)) in rules.iter().enumerate() {
+                // A preferred match is kept, including when no lower tier exists.
+                if let Some((hit, label)) = &preferred_hits[i][r] {
+                    return Some(Verdict {
+                        rule: r, keep: true, pair: false,
+                        word: label.as_deref().unwrap_or(name).chars().skip(hit.0).take(hit.1-hit.0).collect(),
+                        twin_word: None, hit: *hit, label: label.clone(), twin: None, twin_at: None,
+                    });
+                }
                 let Some((hit, label)) = &hits[i][r] else { continue };
                 let mut twin = None;
                 let mut twin_at = None;
                 let mut twin_word = None;
-                if rule.twin || rule.pair {
+                if rule.fallback.is_some() {
+                    // Match the specified higher tier, not an arbitrary
+                    // different word. Compare names with their tier removed.
+                    let key = twin_key(&without(label.as_deref().unwrap_or(name), *hit));
+                    let found = files.iter().enumerate().filter_map(|(j, (other, _))| {
+                        if i == j { return None; }
+                        let (other_hit, other_label) = preferred_hits[j][r].as_ref()?;
+                        let other_text = other_label.as_deref().unwrap_or(other);
+                        if twin_key(&without(other_text, *other_hit)) != key { return None; }
+                        let word = other_text.chars().skip(other_hit.0).take(other_hit.1-other_hit.0).collect::<String>();
+                        Some((j, word))
+                    }).min_by_key(|(j, _)| j.abs_diff(i));
+                    let Some((j, word)) = found else { continue };
+                    twin = Some(files[j].0.to_string());
+                    twin_at = Some(j);
+                    twin_word = Some(word);
+                } else if rule.twin || rule.pair {
                     let text = label.as_deref().unwrap_or(name);
                     let key = twin_key(&without(text, *hit));
                     let found = (!key.is_empty())
@@ -342,8 +387,8 @@ pub fn judge(
                 }
                 return Some(Verdict {
                     rule: r,
-                    keep: rule.keep && !rule.pair,
-                    pair: rule.pair,
+                    keep: rule.fallback.is_none() && rule.keep && !rule.pair,
+                    pair: rule.fallback.is_none() && rule.pair,
                     word: label
                         .as_deref()
                         .unwrap_or(name)
@@ -386,6 +431,9 @@ pub struct RuleSplit {
 
 /// The reason shown for a file a rule skips.
 pub fn skip_reason(rule: &FileRule, v: &Verdict) -> String {
+    if rule.fallback.is_some() {
+        return format!("{FILTERED}: prefers “{}” over “{}”", rule.text.trim(), v.word);
+    }
     match &v.twin {
         Some(t) => format!("{FILTERED} “{}” (the other version: “{t}”)", rule.text.trim()),
         None => format!("{FILTERED} “{}”", rule.text.trim()),
@@ -599,7 +647,7 @@ impl Core {
                     reason: skip_reason(rule, &v),
                     twin: v
                         .twin_at
-                        .filter(|_| rule.merge)
+                        .filter(|_| rule.merge && rule.fallback.is_none())
                         .map(|j| post.files[j].url.clone()),
                 });
             }
@@ -666,7 +714,31 @@ impl Core {
     ) -> Result<FilterPreview> {
         let rules = compile_all(rules)?;
         let group = self.creator_group(site, service, creator_id)?;
-        let posts = self.group_posts(&group, service)?;
+        // Read every cached mirror's attachments, rather than discarding
+        // the second copy of a post (which may be the only one with MEGA links).
+        let mut copies: HashMap<String, Vec<(SiteId, String, Post)>> = HashMap::new();
+        let mut want = HashSet::new();
+        let has_hard_skips = rules.iter().any(|(r, _)| !r.keep && !r.pair && r.fallback.is_none());
+        for p in self.group_posts(&group, service)? {
+            // The global blacklist is computed per source exactly as on save;
+            // a preference is a local choice, never a global blacklist.
+            if has_hard_skips {
+                for (f, v) in p.files.iter().zip(self.rule_verdicts(&rules, &p)) {
+                    if v.is_some_and(|v| !v.keep && !v.pair && rules[v.rule].0.fallback.is_none()) {
+                        want.extend(file_sha(f));
+                    }
+                }
+            }
+            copies.entry(p.id.clone()).or_default().push((p.site, p.creator_id.clone(), p));
+        }
+        let order = self.site_order();
+        let preferred = self.preferred_site(site, service, creator_id);
+        let mut posts: Vec<Post> = copies.into_values().filter_map(|mut group| {
+            if group.len() == 1 { return group.pop().map(|(_, _, p)| p); }
+            group.sort_by_key(|(s, _, _)| (*s != preferred.unwrap_or(*s), order.iter().position(|o| o == s)));
+            crate::allsites::merge_post_copies(site, preferred, group).map(|m| m.post)
+        }).collect();
+        posts.sort_by_key(|p| std::cmp::Reverse(p.published));
         let conn = self.db.conn()?;
 
         // Downloaded files of the group, by (site, post, url) and (post, name).
@@ -703,15 +775,9 @@ impl Core {
             sites: group.iter().map(|g| g.0).collect(),
             ..Default::default()
         };
-        let mut seen_posts = HashSet::new();
         let mut seen_names: HashSet<(String, String)> = HashSet::new();
         let mut counted_local = HashSet::new();
-        let mut want: HashSet<String> = HashSet::new();
         for p in &posts {
-            // The same post on two sites lists the same files.
-            if !seen_posts.insert(p.id.clone()) {
-                continue;
-            }
             out.posts_scanned += 1;
             out.files_scanned += p.files.len();
             let verdicts = self.rule_verdicts(&rules, p);
@@ -744,9 +810,6 @@ impl Core {
                 };
                 if let Some(v) = &v {
                     out.rule_counts[v.rule] += 1;
-                    if !v.keep && !v.pair {
-                        want.extend(file_sha(f));
-                    }
                 }
                 match verdict {
                     "keep" => out.keep_count += 1,
@@ -759,7 +822,7 @@ impl Core {
                     .get(&(p.site.as_str().to_string(), p.id.clone(), f.url.clone()))
                     .or_else(|| local_by_name.get(&(p.id.clone(), f.name.clone())))
                     .copied();
-                if verdict == "skip" {
+                if verdict == "skip" && !v.as_ref().is_some_and(|v| rules[v.rule].0.fallback.is_some()) {
                     if let Some((id, size)) = lib {
                         if counted_local.insert(id) {
                             out.on_disk += 1;
@@ -805,7 +868,7 @@ impl Core {
             if counted_local.contains(&row.0) || seen_names.contains(&(row.2.clone(), row.4.clone())) {
                 continue;
             }
-            let first = rules.iter().find(|(r, c)| !r.twin && find_in(c, &row.4, None).is_some());
+            let first = rules.iter().find(|(r, c)| r.fallback.is_none() && !r.twin && !r.pair && find_in(c, &row.4, None).is_some());
             if first.is_some_and(|(r, _)| !r.keep) {
                 counted_local.insert(row.0);
                 out.on_disk += 1;
@@ -874,7 +937,7 @@ impl Core {
             }
         }
         let mut removed = FilterResult::default();
-        if rules.iter().any(|r| !r.keep) {
+        if rules.iter().any(|r| !r.keep || r.fallback.is_some()) {
             let conn = self.db.conn()?;
             let mut queued = Vec::new();
             {
@@ -989,11 +1052,11 @@ impl Core {
         let (s0, id0) = group.first().cloned().ok_or_else(|| Error::Other("no creator".into()))?;
         let rules = compile_all(&self.creator_filter(s0, service, &id0)?)?;
         let mut want: HashMap<String, RuleBlock> = HashMap::new();
-        if rules.iter().any(|(r, _)| !r.keep && !r.pair) {
+        if rules.iter().any(|(r, _)| !r.keep && !r.pair && r.fallback.is_none()) {
             for p in self.group_posts(group, service)? {
                 for (f, v) in p.files.iter().zip(self.rule_verdicts(&rules, &p)) {
                     let Some(v) = v else { continue };
-                    if v.keep || v.pair {
+                    if v.keep || v.pair || rules[v.rule].0.fallback.is_some() {
                         continue;
                     }
                     if let Some(h) = file_sha(f) {
@@ -1117,7 +1180,21 @@ mod tests {
     use super::*;
 
     fn rule(keep: bool, text: &str, twin: bool) -> FileRule {
-        FileRule { keep, text: text.into(), regex: false, twin, merge: true, pair: false }
+        FileRule { keep, text: text.into(), regex: false, twin, merge: true, pair: false, fallback: None }
+    }
+
+    #[test]
+    fn preferences_require_the_explicit_higher_tier_of_the_same_file() {
+        let pref = FileRule { fallback: Some("30fps".into()), ..rule(true, "60fps", true) };
+        let names = ["Clip 30fps.mp4", "Clip 60fps.mp4", "Another 30fps.mp4",
+                     "Another 24fps.mp4", "Solo 60fps.mp4"];
+        assert_eq!(run(&[pref.clone()], &names), vec![Some((0,false)),Some((0,true)),None,None,Some((0,true))]);
+        assert_eq!(run(&[pref.clone()], &["Clip 30fps.mp4"]), vec![None]);
+        let compiled = compile_all(&[pref.clone()]).unwrap();
+        let v = judge(&compiled, &[("Clip 30fps.mp4", None), ("Clip 60fps.mp4", None)]);
+        assert_eq!(v[0].as_ref().unwrap().twin_at, Some(1));
+        assert_eq!(v[0].as_ref().unwrap().twin_word.as_deref(), Some("60fps"));
+        assert!(FileRule { fallback: Some("60fps".into()), ..pref }.compile().is_err());
     }
 
     #[test]
@@ -1267,7 +1344,7 @@ mod tests {
     fn old_expressions_become_one_skip_line() {
         assert_eq!(
             parse_stored(r"(?i)\balt\b"),
-            vec![FileRule { keep: false, text: r"(?i)\balt\b".into(), regex: true, twin: false, merge: true, pair: false }]
+            vec![FileRule { keep: false, text: r"(?i)\balt\b".into(), regex: true, twin: false, merge: true, pair: false, fallback: None }]
         );
         let stored = format!("{STORED}{}", serde_json::to_string(&[rule(true, "x", true)]).unwrap());
         assert_eq!(parse_stored(&stored), vec![rule(true, "x", true)]);

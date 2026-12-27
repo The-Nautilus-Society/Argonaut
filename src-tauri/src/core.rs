@@ -1806,6 +1806,10 @@ impl Core {
         creator_id: &str,
         post_id: &str,
     ) -> Result<Post> {
+        self.read_post(site, service, creator_id, post_id, false).await
+    }
+
+    async fn read_post(&self, site: SiteId, service: &str, creator_id: &str, post_id: &str, force_links: bool) -> Result<Post> {
         let fetched = match site.family() {
             Family::Kemono => kemono::post(&self.http, site, service, creator_id, post_id).await,
             Family::OnlyHaven => {
@@ -1826,7 +1830,7 @@ impl Core {
                 .cached_post(site, service, creator_id, post_id)?
                 .ok_or(e)?,
         };
-        self.finish_post(p).await
+        self.finish_post(p, force_links).await
     }
 
     /// A post the page can use without asking the site: its stored full
@@ -1874,7 +1878,7 @@ impl Core {
         force: bool,
     ) -> Result<Post> {
         if force {
-            return self.post(site, service, creator_id, post_id).await;
+            return self.read_post(site, service, creator_id, post_id, true).await;
         }
         match self.stored_post(site, service, creator_id, post_id, list_ok)? {
             Some((p, age)) => {
@@ -1888,7 +1892,7 @@ impl Core {
                         }
                     });
                 }
-                self.finish_post(p).await
+                self.finish_post(p, false).await
             }
             None => self.post(site, service, creator_id, post_id).await,
         }
@@ -1996,7 +2000,7 @@ impl Core {
 
     /// What every copy of a post gets before it's shown: the creator's name,
     /// links' files, passwords, and the rules' skips and versions.
-    async fn finish_post(&self, mut p: Post) -> Result<Post> {
+    async fn finish_post(&self, mut p: Post, force_links: bool) -> Result<Post> {
         let (site, service, creator_id, post_id) = (
             p.site,
             p.service.clone(),
@@ -2010,7 +2014,7 @@ impl Core {
                 .local_creator(site, service, creator_id)?
                 .map(|c| c.name);
         }
-        self.add_post_extras(&mut p).await;
+        self.add_post_extras_mode(&mut p, force_links).await;
         self.classify_preview_copy(&mut p)?;
         if p.preview.is_some() || p.files.iter().any(|f| f.preview_only) {
             self.note_preview_downloads(&p)?;
@@ -2076,6 +2080,10 @@ impl Core {
     /// Passwords from the post text, and files the post links to on other
     /// hosts (MEGA, Google Drive, ...) added to its file list.
     pub async fn add_post_extras(&self, p: &mut Post) {
+        self.add_post_extras_mode(p, false).await
+    }
+
+    async fn add_post_extras_mode(&self, p: &mut Post, force_links: bool) {
         let names: Vec<String> = p.files.iter().map(|f| f.name.clone()).collect();
         p.passwords = crate::passwords::find(p.html.as_deref(), &p.text, &names);
         // Passwords only an earlier version mentions are worth trying too.
@@ -2112,7 +2120,7 @@ impl Core {
                 crate::external::ListingProgress::Listing(n) => report("listing", n),
             };
             report("checking", 0);
-            match tokio::time::timeout_at(deadline, self.external_files(&link, &p.passwords, &progress)).await
+            match tokio::time::timeout_at(deadline, self.external_files(&link, &p.passwords, &progress, force_links)).await
             {
                 Ok(Ok(files)) => {
                     report(if crate::external::mega_is_protected(&link) { "verified" } else { "found" }, files.len());
@@ -2138,7 +2146,8 @@ impl Core {
                     log::info!("{}: no answer in time", crate::filen::log_label(&link));
                     let _ = self.db.conn().map(|c| {
                         c.execute(
-                            "INSERT OR REPLACE INTO external_links (link, files, error, fetched_at) VALUES (?1, NULL, ?2, ?3)",
+                            "INSERT INTO external_links (link, files, error, fetched_at) VALUES (?1, NULL, ?2, ?3)
+                            ON CONFLICT(link) DO UPDATE SET error=excluded.error, fetched_at=excluded.fetched_at WHERE external_links.files IS NULL",
                             params![link, SLOW_HOST, now()],
                         )
                     });
@@ -2146,13 +2155,19 @@ impl Core {
             }
         }
         merge_external_files(p, found);
+        // A failing forced re-list must not make previously known files vanish.
+        if force_links {
+            if let Ok(conn) = self.db.conn() {
+                *p = self.with_cached_extras(&conn, p.clone());
+            }
+        }
         // Links only earlier versions had: their files are listed with that
         // version (an old link may still work when the new one doesn't).
         for ri in 0..p.revisions.len() {
             let links = p.revisions[ri].links.clone();
             let mut found = Vec::new();
             for link in links {
-                match tokio::time::timeout_at(deadline, self.external_files(&link, &p.passwords, &|_| {}))
+                match tokio::time::timeout_at(deadline, self.external_files(&link, &p.passwords, &|_| {}, false))
                     .await
                 {
                     Ok(Ok(files)) => {
@@ -2505,6 +2520,7 @@ impl Core {
         link: &str,
         passwords: &[String],
         progress: &(dyn Fn(crate::external::ListingProgress) + Sync),
+        force: bool,
     ) -> Result<Vec<crate::external::ExtFile>> {
         // Without a Premium token, a Gofile link's files are the ones the
         // user downloaded in its window; Gofile's API isn't asked.
@@ -2523,11 +2539,13 @@ impl Core {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        if let Some((files, error, at)) = cached {
-            let age = now() - at;
+        if let Some((files, error, at)) = &cached {
+            let age = now() - *at;
             match (files, error) {
-                (Some(f), _) if age < 7 * 24 * 3600 => {
-                    return Ok(serde_json::from_str(&f).unwrap_or_default())
+                // Explicit refresh can re-list a share, but keep a brief
+                // cooldown for the same link on multiple mirrors.
+                (Some(f), _) if age < (if force { 60 } else { 7 * 24 * 3600 }) => {
+                    return Ok(serde_json::from_str(f).unwrap_or_default())
                 }
                 (_, Some(e)) => {
                     // A password can be added or corrected in the post; don't keep
@@ -2538,7 +2556,7 @@ impl Core {
                         6 * 3600
                     };
                     if age < ttl {
-                        return Err(Error::other(e));
+                        return Err(Error::other(e.clone()));
                     }
                 }
                 _ => {}
@@ -2547,6 +2565,10 @@ impl Core {
         let result = crate::external::list_with_progress(&self.http, link, passwords, progress).await;
         // A host asking to slow down says nothing about the link: not kept.
         if matches!(result, Err(Error::SourceLimit { .. })) {
+            return result;
+        }
+        if force && result.is_err() && cached.as_ref().is_some_and(|(files, _, _)| files.is_some()) {
+            // The caller will show the cached files and the re-list error.
             return result;
         }
         let (files, error) = match &result {
@@ -5074,7 +5096,7 @@ impl Core {
                     .unwrap_or_else(|_| p.clone());
                 &detail
             } else if has_external {
-                detail = self.finish_post(p.clone()).await?;
+                detail = self.finish_post(p.clone(), false).await?;
                 &detail
             } else {
                 p
@@ -8045,6 +8067,50 @@ mod favorites_tests {
     }
 
     #[test]
+    fn preferred_tier_and_cached_mega_files_are_visible_in_rule_preview() {
+        use crate::external::{ExtFile, Host};
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tauri::test::mock_app();
+        let db = Db::open(&tmp.path().join("t.db")).unwrap();
+        let http = Arc::new(Http::new(db.clone()).unwrap());
+        let core = Core::new(app.handle().clone(), db.clone(), http, Settings::default(), crate::storage::Dirs::for_test(tmp.path()));
+        let p = post("test-prefer", "Fixture", 123);
+        let mut other = p.clone();
+        other.site = SiteId::Kemono;
+        other.is_detail = true;
+        let link = "https://mega.nz/folder/fixture#key";
+        other.text = link.into();
+        let lower_hash = "a".repeat(64);
+        let files = vec![
+            ExtFile { url: format!("{link}/file/lower"), name:"Clip 30fps.mp4".into(), size:Some(30), host:Host::Mega,
+                sha256:Some(lower_hash.clone()), md5:None, uploaded:None },
+            ExtFile { url: format!("{link}/file/higher"), name:"Clip 60fps.mp4".into(), size:Some(60), host:Host::Mega,
+                sha256:Some("b".repeat(64)), md5:None, uploaded:None },
+        ];
+        core.store_posts(&[p.clone(), other.clone()]).unwrap();
+        db.conn().unwrap().execute("INSERT OR REPLACE INTO creator_links (site,service,creator_id,other_site,other_id,checked_at) VALUES ('pawchive','patreon','12116330','kemono','12116330',0)", []).unwrap();
+        db.conn().unwrap().execute("INSERT INTO external_links (link,files,fetched_at) VALUES (?1,?2,?3)", params![link,serde_json::to_string(&files).unwrap(),now()]).unwrap();
+        let pref = crate::filters::FileRule { keep:true, text:"60fps".into(), twin:true, fallback:Some("30fps".into()), ..Default::default() };
+        let preview = core.filter_preview(p.site, &p.service, &p.creator_id, &[pref.clone()], false, false).unwrap();
+        assert_eq!((preview.posts_scanned, preview.files_scanned, preview.skip_count, preview.keep_count, preview.block_add), (1,2,1,1,0));
+        assert!(preview.posts[0].files.iter().any(|f| f.name == "Clip 30fps.mp4" && f.verdict == "skip"));
+        core.set_creator_filter(p.site, &p.service, &p.creator_id, &[pref]).unwrap();
+        assert!(!core.hash_blocked(&lower_hash));
+        let mut lone = other.clone();
+        super::merge_external_files(&mut lone, vec![files[0].clone()]);
+        assert!(core.file_rules_of(&lone).skip.is_empty());
+        super::merge_external_files(&mut other, files);
+        assert_eq!(core.file_rules_of(&other).pairs.len(), 1);
+        assert_eq!(core.skip_list(&other).len(), 1);
+        db.conn().unwrap().execute(
+            "INSERT INTO downloads (site,service,creator_id,creator_name,post_id,url,dest,name,status,created_at,updated_at)
+             VALUES ('kemono','patreon','12116330','Fixture','test-prefer',?1,'fixture.mp4','Clip 60fps.mp4','failed',0,0)",
+            [format!("{link}/file/higher")],
+        ).unwrap();
+        assert!(core.skip_list(&other).is_empty(), "failed preferred file leaves fallback eligible");
+    }
+
+    #[test]
     fn bulk_extraction_tracks_each_new_standalone_archive_only() {
         let temp = tempfile::tempdir().unwrap();
         let app = tauri::test::mock_app();
@@ -9063,6 +9129,7 @@ mod favorites_tests {
             twin,
             merge: true,
             pair: false,
+            fallback: None,
         };
         core.set_creator_filter(
             SiteId::Pawchive,

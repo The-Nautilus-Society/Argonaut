@@ -10,8 +10,17 @@ import { Thumb } from "./Thumb";
 import { notify } from "./Toasts";
 import { PostOverlay, type OverlayPost } from "./PostOverlay";
 
-const blank = (keep = false): FileRule => ({ keep, text: "", regex: false, twin: true, merge: true });
-const usable = (rules: FileRule[]) => rules.filter((r) => r.text.trim());
+type RuleAction = "skip" | "prefer" | "keep" | "pair";
+const action = (r: FileRule): RuleAction => r.fallback != null ? "prefer" : r.pair ? "pair" : r.keep ? "keep" : "skip";
+const actionPatch = (kind: RuleAction, rule: FileRule): Partial<FileRule> => ({
+  keep: kind === "keep" || kind === "prefer", pair: kind === "pair",
+  fallback: kind === "prefer" ? rule.fallback ?? "" : undefined,
+});
+const blank = (kind: RuleAction = "prefer"): FileRule => ({
+  keep: kind === "keep" || kind === "prefer", text: "", regex: false, twin: true, merge: true,
+  pair: kind === "pair", fallback: kind === "prefer" ? "" : undefined,
+});
+const usable = (rules: FileRule[]) => rules.filter((r) => r.text.trim() && (r.fallback == null || r.fallback.trim()));
 type Built = { gifs: boolean; redgifs: boolean };
 
 /**
@@ -107,11 +116,12 @@ export function FileFilterPanel({
   const p = preview.data;
   const changed = JSON.stringify(usable(rules)) !== JSON.stringify(saved.data ?? []) || builtDraft != null;
   const stale = debounced !== key;
+  const incompleteRule = rules.some((r) => r.fallback != null && (!r.text.trim() || !r.fallback.trim()));
   const incomplete = p && p.postsOnSite != null && p.postsScanned < p.postsOnSite;
   const add = () => {
-    if (!adding.text.trim()) return;
-    setDraft([...rules, { ...adding, text: adding.text.trim() }]);
-    setAdding(blank(adding.keep));
+    if (!usable([adding]).length) return;
+    setDraft([...rules, { ...adding, text: adding.text.trim(), fallback: adding.fallback?.trim() }]);
+    setAdding(blank(action(adding)));
   };
   const spotOn = (i: number) => {
     const next = spot === i ? null : i;
@@ -125,7 +135,7 @@ export function FileFilterPanel({
       <div className="row between gap wrap">
         <h3>File rules</h3>
         <span className="muted small">
-          Skip or keep files by a word in their name. The first line that matches a file decides
+          Skip, prefer, keep or pair files by name. The first applicable line decides
           {p && p.sites.length > 1 ? ` (on ${p.sites.map((s) => SITE_LABELS[s]).join(", ")})` : ""}.
         </span>
         {onClose && (
@@ -139,11 +149,12 @@ export function FileFilterPanel({
           <div key={i} className={`version-line rule-line${x.pair ? " pair" : x.keep ? " keep" : " skip"}`}>
             <span className="version-rank">{i + 1}</span>
             <select
-              value={x.pair ? "pair" : x.keep ? "keep" : "skip"}
-              title="Skip: leave the files out. Keep: download them whatever the built-in skips say. Pair: download both versions, known as versions of each other."
-              onChange={(e) => set(i, { keep: e.target.value === "keep", pair: e.target.value === "pair" })}
+              value={action(x)}
+              title="Skip: leave matching files out. Prefer: download the higher tier when its matching fallback is present. Keep: override built-in skips. Pair: keep both linked as versions."
+              onChange={(e) => set(i, actionPatch(e.target.value as RuleAction, x))}
             >
               <option value="skip">Skip</option>
+              <option value="prefer">Prefer</option>
               <option value="keep">Keep</option>
               <option value="pair">Pair</option>
             </select>
@@ -153,6 +164,11 @@ export function FileFilterPanel({
               spellCheck={false}
               onChange={(e) => set(i, { text: e.target.value })}
             />
+            {x.fallback != null && <>
+              <span className="muted small">over</span>
+              <input className={`version-input${x.regex ? " regex-input" : ""}`} value={x.fallback} placeholder="Fallback, e.g. 30fps"
+                spellCheck={false} onChange={(e) => set(i, { fallback: e.target.value })} />
+            </>}
             <RuleFlags rule={x} onChange={(patch) => set(i, patch)} />
             {p && !stale && <span className="muted small" title="Files this line decides">{p.ruleCounts[usable(rules).indexOf(x)] ?? 0}</span>}
             <button
@@ -182,23 +198,29 @@ export function FileFilterPanel({
           }}
         >
           <select
-            value={adding.pair ? "pair" : adding.keep ? "keep" : "skip"}
-            onChange={(e) => setAdding({ ...adding, keep: e.target.value === "keep", pair: e.target.value === "pair" })}
+            value={action(adding)}
+            onChange={(e) => setAdding({ ...adding, ...actionPatch(e.target.value as RuleAction, adding) })}
           >
             <option value="skip">Skip</option>
+            <option value="prefer">Prefer</option>
             <option value="keep">Keep</option>
             <option value="pair">Pair</option>
           </select>
           <input
             className={`version-input${adding.regex ? " regex-input" : ""}`}
-            placeholder={adding.regex ? String.raw`Regular expression, e.g. \bAlt\b` : "A word in the name, e.g. Dark, Alt, (1080)"}
+            placeholder={adding.fallback != null ? "Preferred, e.g. 60fps" : adding.regex ? String.raw`Regular expression, e.g. \bAlt\b` : "A word in the name, e.g. Dark, Alt, (1080)"}
             value={adding.text}
             spellCheck={false}
             autoFocus
             onChange={(e) => setAdding({ ...adding, text: e.target.value })}
           />
+          {adding.fallback != null && <>
+            <span className="muted small">over</span>
+            <input className={`version-input${adding.regex ? " regex-input" : ""}`} value={adding.fallback} placeholder="Fallback, e.g. 30fps"
+              spellCheck={false} onChange={(e) => setAdding({ ...adding, fallback: e.target.value })} />
+          </>}
           <RuleFlags rule={adding} onChange={(patch) => setAdding({ ...adding, ...patch })} />
-          <button className="btn small" type="submit" disabled={!adding.text.trim()}>
+          <button className="btn small" type="submit" disabled={!usable([adding]).length}>
             Add
           </button>
         </form>
@@ -215,7 +237,7 @@ export function FileFilterPanel({
         </label>
       </div>
       <div className="row gap wrap">
-        <button className="btn primary" disabled={!changed || save.isPending || preview.isError} onClick={() => save.mutate()}>
+        <button className="btn primary" disabled={!changed || incompleteRule || save.isPending || preview.isError} onClick={() => save.mutate()}>
           Save rules
         </button>
         {changed && (
@@ -262,7 +284,7 @@ export function FileFilterPanel({
             {p.onDisk > 0 && (
               <button
                 className="btn small danger"
-                disabled={del.isPending || stale}
+                disabled={del.isPending || stale || incompleteRule}
                 onClick={async () => {
                   if (
                     await ask(
@@ -275,6 +297,10 @@ export function FileFilterPanel({
                 Delete {p.onDisk} skipped file{p.onDisk === 1 ? "" : "s"} on disk
               </button>
             )}
+          </div>
+          <div className="muted small row gap wrap">
+            Preview uses cached post copies and file-host listings. Open a post to list its external files, then
+            <button className="btn small" disabled={preview.isFetching} onClick={() => preview.refetch()}>Refresh preview</button>
           </div>
           {incomplete && (
             <div className="notice small">
@@ -308,6 +334,7 @@ export function FileFilterPanel({
         <div className="muted small">
           Add a line to see which of this creator's files it catches. A word matches whole words in any case (
           <code>alt</code> catches “Scene Alt.mp4” but not “Alternative.mp4”); tick <b>.*</b> for a regular expression.
+          <b>Prefer</b> pairs versions of the same file (for example, 60fps over 30fps). The fallback downloads if the preferred version is missing or fails, and is not globally blacklisted. <b>Pair</b> keeps both versions, and <b>Keep</b> overrides built-in skips.
           With <b>twin</b> ticked, a line only applies when the post also has the same file without that word, e.g.{" "}
           <code>Dark</code> skips “Elf_Dark.png” only next to “Elf.png”, and posts with only one version keep it. For catbox
           links, whose names are made up, the text of the post's link is matched too.
@@ -325,14 +352,15 @@ function RuleFlags({ rule, onChange }: { rule: FileRule; onChange: (p: Partial<F
         <input type="checkbox" checked={rule.regex} onChange={(e) => onChange({ regex: e.target.checked })} />
         .*
       </label>
-      <label
+      {rule.fallback == null && <label
         className="version-join small"
         title="Only when the post also has the same file without this word (the other version), so posts with one version keep it"
       >
         <input type="checkbox" checked={rule.twin || !!rule.pair} disabled={!!rule.pair} onChange={(e) => onChange({ twin: e.target.checked })} />
         twin
-      </label>
-      {rule.twin && !rule.keep && !rule.pair && (
+      </label>}
+      {rule.fallback != null && <span className="muted small" title="Both matching versions are paired; the lower tier stays eligible as fallback">paired · fallback</span>}
+      {rule.fallback == null && rule.twin && !rule.keep && !rule.pair && (
         <label
           className="version-join small"
           title="Skipped files whose twins are one file (the same file on two hosts, e.g. MEGA and Drive) are shown and counted as one file too"

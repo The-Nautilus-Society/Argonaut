@@ -1491,6 +1491,8 @@ export interface FileRule {
   merge: boolean;
   /** Neither skip nor keep: only pair the versions (both download). */
   pair?: boolean;
+  /** Prefer text over this fallback tier of the same file. */
+  fallback?: string;
 }
 
 export interface RuleFile {
