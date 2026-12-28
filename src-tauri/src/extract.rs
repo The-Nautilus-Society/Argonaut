@@ -474,6 +474,17 @@ fn sevenz_extract(archive: &Path, dest: &Path, pw: Option<&str>) -> Result<Attem
 }
 
 // RAR is handled by a separately installed 7-Zip CLI, never a linked RAR decoder.
+// Listing RAR formats is insufficient: free-only builds can list RAR and unpack
+// stored members while omitting all compressed RAR decoders.
+fn rar_has_decoders(info: &str) -> bool {
+    ["Rar1", "Rar2", "Rar3", "Rar5"].iter().all(|codec| {
+        info.lines().any(|line| {
+            line.split_whitespace().last() == Some(*codec)
+                && line.split_whitespace().any(|s| s == "D" || s == "ED")
+        })
+    })
+}
+
 fn rar_tool() -> Result<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(p) = std::env::var_os("ARGONAUT_7ZIP") {
@@ -500,11 +511,10 @@ fn rar_tool() -> Result<PathBuf> {
     for tool in candidates {
         if !tool.is_absolute() || !tool.is_file() { continue; }
         if let Ok((true, out, _)) = rar_command(&tool, &["i".into()], None) {
-            if out.split_whitespace().any(|s| s == "Rar")
-                && out.split_whitespace().any(|s| s == "Rar5") { return Ok(tool); }
+            if rar_has_decoders(&out) { return Ok(tool); }
         }
     }
-    Err(Error::other("RAR extraction needs a separate 7-Zip CLI with RAR support (7z or 7zz, not 7za). Install it from https://7-zip.org/download.html or set ARGONAUT_7ZIP to its absolute executable path. ZIP and 7z extraction do not need this tool."))
+    Err(Error::other("RAR extraction needs the full 7-Zip CLI with compressed RAR decoders (7z or 7zz, not 7za or free-only builds such as Homebrew sevenzip). Install official 7-Zip from https://7-zip.org/download.html or set ARGONAUT_7ZIP to its absolute executable path. ZIP and 7z extraction do not need this tool."))
 }
 
 fn rar_command(tool: &Path, args: &[std::ffi::OsString], pw: Option<&str>) -> Result<(bool, String, String)> {
@@ -929,6 +939,9 @@ mod tests {
 
     #[test]
     fn rar_listing_rejects_unsafe_paths_and_links() {
+        let formats_only = "...F Rar rar r00\n...F Rar5 rar r00\n";
+        assert!(!rar_has_decoders(formats_only));
+        assert!(rar_has_decoders(&format!("{formats_only}D 40301 Rar1\nD 40302 Rar2\nD 40303 Rar3\nD 40305 Rar5\n")));
         for p in ["../evil", "/absolute", "C:\\evil", "foo/../bad", "foo\\..\\bad", "//server/file", "CON.txt", "foo:stream", "foo."] {
             assert!(rar_path(p).is_err(), "{p}");
         }

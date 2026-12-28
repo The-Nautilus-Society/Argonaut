@@ -95,11 +95,16 @@ jobs:
           $tool = Join-Path $env:ProgramFiles '7-Zip\7z.exe'
           if (-not (Test-Path $tool)) { throw '7-Zip CLI missing from runner' }
           "ARGONAUT_7ZIP=$tool" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-      - name: Install 7-Zip CLI (macOS)
+      - name: Install official pinned 7-Zip CLI (macOS)
         if: runner.os == 'macOS'
         run: |
-          brew install sevenzip
-          echo "ARGONAUT_7ZIP=$(command -v 7zz)" >> "$GITHUB_ENV"
+          set -euo pipefail
+          # Homebrew's free-only build does not include compressed RAR decoders.
+          curl --fail --location --retry 3 https://github.com/ip7z/7zip/releases/download/26.06/7z2606-mac.tar.xz -o "$RUNNER_TEMP/argonaut-7zip.tar.xz"
+          echo "b6f17920b4240940461dac8ef4009891881ac44d2a5ead625ede2ec8472185dd  $RUNNER_TEMP/argonaut-7zip.tar.xz" | shasum -a 256 -c -
+          mkdir -p "$RUNNER_TEMP/argonaut-7zip"
+          tar -xJf "$RUNNER_TEMP/argonaut-7zip.tar.xz" -C "$RUNNER_TEMP/argonaut-7zip" 7zz
+          echo "ARGONAUT_7ZIP=$RUNNER_TEMP/argonaut-7zip/7zz" >> "$GITHUB_ENV"
       - name: Download independent RAR fixtures
         run: python scripts/rar-cli-fixtures.py "${{ runner.temp }}/argonaut-rar-fixtures"
       - run: 'cargo test extract::tests:: --locked'
