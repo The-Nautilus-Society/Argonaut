@@ -741,6 +741,11 @@ export function SettingsPage() {
               </label>
               <p className="muted small">Reopen the last page at launch, including a creator or post. When off, The Argonaut starts on Home.</p>
               <label className="check">
+                <input type="checkbox" checked={s.mergeLinkedPlatformsByDefault ?? false} onChange={(e) => set("mergeLinkedPlatformsByDefault", e.target.checked)} />
+                Merge linked creator platforms by default
+              </label>
+              <p className="muted small">Open creator galleries across all linked accounts and enabled mirrors. Matching posts are grouped, which may take extra processing. Boorus remain separate. You can switch views from the creator header.</p>
+              <label className="check">
                 <input type="checkbox" checked={s.keepBackgroundAnimations ?? false} onChange={(e) => set("keepBackgroundAnimations", e.target.checked)} />
                 Keep UI animations running in the background
               </label>

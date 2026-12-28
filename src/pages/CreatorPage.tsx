@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { RevealHeader } from "../components/RevealHeader";
 import { useUrlState } from "../lib/urlState";
-import { useParams } from "react-router-dom";
+import { useLocation, useParams, useSearchParams } from "react-router-dom";
 import { CreatorHydrusPicker, CreatorHydrusTags } from "../components/HydrusPicker";
 import { useInfiniteQuery, useMutation, useQueries, useQuery } from "@tanstack/react-query";
 import { api, hasTag, isDm, isTextOnly, ref, uniquePages, postCopy, postCopyKey, type MergedPost, type CreatorMediaFilter, type CreatorPostFiles, type FeedCursor, type JobEvent, type Post, type PostNav } from "../lib/api";
@@ -128,10 +128,19 @@ export function CreatorPage() {
     queryFn: () => api.creatorCopies(r),
     staleTime: 60_000,
   });
-  const [onlyParam, setOnly] = useUrlState("only");
+  const [viewParams, setViewParams] = useSearchParams();
+  const location = useLocation();
+  const onlyParam = viewParams.get("only");
+  const platforms = viewParams.get("platforms");
   const multi = (copies.data?.length ?? 0) > 1;
-  const [platforms, setPlatforms] = useUrlState("platforms");
-  const [mergePlatforms, setMergePlatforms] = usePersistent("mergeLinkedPlatforms", false);
+  const mergePlatforms = useQuery({ queryKey: ["settings"], queryFn: api.settings, staleTime: Infinity }).data?.mergeLinkedPlatformsByDefault ?? false;
+  const setView = (only: boolean, allPlatforms: boolean) => {
+    const next = new URLSearchParams(viewParams);
+    if (only) next.set("only", "1"); else next.delete("only");
+    next.set("platforms", allPlatforms ? "all" : "mirror");
+    next.delete("booru");
+    setViewParams(next, { replace: true, preventScrollReset: true, state: location.state });
+  };
   const linkedSources = useQuery({
     queryKey: ["linkedCreatorSources", site, service, creatorId, accounts.data?.length],
     queryFn: () => api.linkedCreatorSources(r),
@@ -161,14 +170,14 @@ export function CreatorPage() {
     queryFn: ({ pageParam }) => api.creatorPosts(r, { offset: pageParam, ...postQuery, mediaType: providerText ? "text" : undefined }),
     initialPageParam: 0,
     getNextPageParam: (last) => (last.hasMore ? last.nextOffset : undefined),
-    enabled: copies.isFetched && !merged,
+    enabled: copies.isFetched && !merged && !booruParam && !downloadedOnly,
   });
   const mergedPosts = useInfiniteQuery({
     queryKey: ["mergedCreatorPosts", site, service, creatorId, search, tag, linked],
     queryFn: ({ pageParam }) => linked ? api.linkedCreatorPosts(r, postQuery, pageParam) : api.mergedCreatorPosts(r, postQuery, pageParam),
     initialPageParam: null as FeedCursor | null,
     getNextPageParam: (last) => last.cursor ?? undefined,
-    enabled: merged,
+    enabled: merged && !booruParam && !downloadedOnly,
   });
   const mergedErrors = merged ? [...new Set(mergedPosts.data?.pages.flatMap((p) => p.errors) ?? [])] : [];
   // Worked out in the background from the stored posts once the first
@@ -187,7 +196,7 @@ export function CreatorPage() {
     queryFn: ({ pageParam }) => api.creatorLibraryPosts(r, pageParam, 60, merged, linked),
     initialPageParam: 0,
     getNextPageParam: (last) => (last.hasMore ? last.nextOffset : undefined),
-    enabled: downloadedOnly,
+    enabled: downloadedOnly && !booruParam,
   });
   const refreshFileFilters = () => {
     void qc.invalidateQueries({ queryKey: ["creatorPostFiles"] });
@@ -414,7 +423,10 @@ export function CreatorPage() {
                 knownCopies={copies.data}
                 merged={onlyParam !== "1" && !dms}
                 hasCopies={multi}
-                onMerged={(on) => setOnly(on ? "" : "1")}
+                onMerged={(on) => setView(!on, on && linked)}
+                linked={linked}
+                canLink={canLink && !dms}
+                onLinked={(on) => setView(on ? false : onlyParam === "1", on)}
                 accounts={accounts.data}
                 away={!!booruRow || booruAll}
                 onBack={() => setBooru("")}
@@ -637,16 +649,10 @@ export function CreatorPage() {
         />
       )}
       {active.isError && <div className="error">{String(active.error)}</div>}
-      {canLink && !dms && <div className="row gap small pad-s">
-        <button className={`btn small${linked ? " active-filter" : ""}`} aria-pressed={linked} onClick={() => {setPlatforms(linked ? "mirror" : "all"); setMergePlatforms(!linked); setOnly("");}}>
-          {linked ? "✓ All linked accounts" : "Show all linked accounts"}
-        </button>
-        {linked && <span className="muted">{[...new Set(linkedSources.data?.map((c) => c.service))].join(" · ")}</span>}
-      </div>}
       {merged && (
         <div className="muted small pad-s merged-note">
           {linked ? "Posts from linked platform accounts. Confident matches are combined; unmatched posts stay separate. Header stats and creator rules refer to the selected account." : `Posts from all ${copies.data?.length ?? 0} sites this creator is on, each post once (from the first site in Settings' order that has it).`}{" "}
-          <button className="link-btn" onClick={() => {setOnly("1"); setPlatforms("mirror");}}>
+          <button className="link-btn" onClick={() => setView(true, false)}>
             Show only {info?.label ?? site}
           </button>
           {mergedErrors.length > 0 && <span className="err-text"> · Not reached: {mergedErrors.join("; ")}</span>}

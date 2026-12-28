@@ -998,6 +998,7 @@ export interface Settings {
   boorus: BooruSettings;
   dateFormat: DateFormat;
   rememberLastPage: boolean;
+  mergeLinkedPlatformsByDefault: boolean;
   copySiteLinks: boolean;
   keepBackgroundAnimations: boolean;
   maxConcurrentDownloads: number;

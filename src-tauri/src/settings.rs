@@ -86,6 +86,8 @@ pub struct Settings {
     pub date_format: String,
     /// Reopen the last internal page at launch instead of Home.
     pub remember_last_page: bool,
+    /// Open creator galleries across linked platform accounts (not boorus).
+    pub merge_linked_platforms_by_default: bool,
     /// Prefer the original site's URL instead of a shareable Argonaut app link.
     pub copy_site_links: bool,
     /// Animate decorative UI in a visible window even when it loses focus.
@@ -324,6 +326,7 @@ impl Default for Settings {
             boorus: Default::default(),
             date_format: "system".into(),
             remember_last_page: false,
+            merge_linked_platforms_by_default: false,
             copy_site_links: false,
             keep_background_animations: false,
             max_concurrent_downloads: 3,
@@ -633,6 +636,15 @@ impl Settings {
 mod tests {
     use super::*;
     use crate::sites::SiteId;
+
+    #[test]
+    fn linked_platform_merge_defaults_off_and_round_trips() {
+        let legacy: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.merge_linked_platforms_by_default);
+        let enabled: Settings = serde_json::from_str(r#"{"mergeLinkedPlatformsByDefault":true}"#).unwrap();
+        assert!(enabled.merge_linked_platforms_by_default);
+        assert_eq!(serde_json::to_value(&enabled).unwrap()["mergeLinkedPlatformsByDefault"], true);
+    }
 
     #[test]
     fn booru_settings_keep_only_old_sqlite_values_and_hide_runtime_keys() {

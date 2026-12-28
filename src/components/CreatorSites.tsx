@@ -74,6 +74,9 @@ export function CreatorSites({
   merged,
   hasCopies,
   onMerged,
+  linked,
+  canLink,
+  onLinked,
   accounts,
   away,
   onBack,
@@ -87,6 +90,9 @@ export function CreatorSites({
   merged: boolean;
   hasCopies: boolean;
   onMerged?: (on: boolean) => void;
+  linked?: boolean;
+  canLink?: boolean;
+  onLinked?: (on: boolean) => void;
   /** The creator's linked accounts (other platforms): after a divider, the
    * open platform lit, the others opening their pages. */
   accounts?: LinkedAccount[];
@@ -127,7 +133,7 @@ export function CreatorSites({
     if (!services.has(key)) services.set(key, c);
   }
   const open = (c: typeof primary[number], only: boolean) =>
-    nav(`/c/${c.site}/${c.service}/${encodeURIComponent(c.id)}${only ? "?only=1" : ""}`);
+    nav(`/c/${c.site}/${c.service}/${encodeURIComponent(c.id)}?platforms=mirror${only ? "&only=1" : ""}`);
   const label = (s: SiteId) => sites.data?.find((x) => x.id === s)?.label ?? s;
   return (
     <div className="creator-sites" role="group" aria-label="Sites this creator is on">
@@ -135,11 +141,10 @@ export function CreatorSites({
         <button
           type="button"
           className={`site-circle all-sites${allSitesView && !away ? " active" : ""}`}
-          title="All sites: posts for this service from all mirrors, each post once"
+          title={linked ? "All mirrors across linked platforms" : "All sites: posts for this service from all mirrors, each post once"}
           aria-label="All sites"
           aria-pressed={allSitesView && !away}
           onClick={() => {
-            if (away) onBack?.();
             onMerged?.(true);
           }}
         >
@@ -162,22 +167,27 @@ export function CreatorSites({
                 ? undefined
                 : same
                   ? () => {
-                      if (away) onBack?.();
-                      if (allSitesView) onMerged?.(false);
+                      if (allSitesView || linked) onMerged?.(false);
+                      else if (away) onBack?.();
                     }
                   : () => open(c, hasMerged)
             }
           />
         );
       })}
-      {!!(accounts?.length || services.size) && (
+      {!!(canLink || accounts?.length || services.size) && (
         <>
           <span className="sites-divider" aria-hidden="true" />
+          {canLink && <button type="button" className={`site-circle all-sites${linked && !away ? " active" : ""}`}
+            title="All linked platforms: posts from all linked accounts and enabled mirrors (not boorus)"
+            aria-label="All linked platforms" aria-pressed={!!linked && !away} onClick={() => onLinked?.(true)}>
+            <AllSitesIcon />
+          </button>}
           <ServiceCircle
             service={current.service}
-            active={!away}
-            title={`${current.service}${away ? "" : " (open)"}: ${current.displayName || current.name}`}
-            onClick={away ? onBack : undefined}
+            active={!away && !linked}
+            title={`${current.service}${away || linked ? " only" : " (open)"}: ${current.displayName || current.name}`}
+            onClick={linked ? () => onLinked?.(false) : away ? onBack : undefined}
           />
           {Array.from(services, ([key, a]) => (
             <ServiceCircle
