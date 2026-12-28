@@ -289,7 +289,7 @@ fn post_cover_source(core: &Core, service: &str, post_id: &str) -> Option<PostCo
         Ok(rows)
     }).ok().flatten()?;
     for (id, dest, name, sha, present) in local {
-        let kind = MediaKind::from_name(&name);
+        let kind = if Path::new(&name).extension().is_none() && present && sniff_image_extension(Path::new(&dest)).is_some() { MediaKind::Image } else { MediaKind::from_name(&name) };
         if !matches!(kind, MediaKind::Image | MediaKind::Video) { continue; }
         if let Some(path) = sha.as_deref().and_then(|h| sharded_thumbnail(&library_thumbs_dir(core), h)).filter(|p| p.is_file()) {
             return Some(PostCover::Cached(path));
@@ -502,6 +502,8 @@ async fn serve_conn(core: Arc<Core>, sock: TcpStream, token: &str) -> std::io::R
              Cache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\n",
             if path.extension().is_some_and(|e| e == "thumbnail") || (first == Some("pc") && path.extension().is_none()) {
                 sniff_image(&mut file).await
+            } else if path.extension().is_none() {
+                sniff_image_extension(path).map(|ext| mime_for(Path::new("file").with_extension(ext).as_path())).unwrap_or("application/octet-stream")
             } else {
                 mime_for(path)
             }
@@ -531,11 +533,34 @@ async fn serve_conn(core: Arc<Core>, sock: TcpStream, token: &str) -> std::io::R
 pub(crate) fn sniff_common_image(header: &[u8]) -> Option<&'static str> {
     match header {
         [0xFF, 0xD8, 0xFF, ..] => Some("image/jpeg"),
-        [0x89, b'P', b'N', b'G', ..] => Some("image/png"),
-        [b'G', b'I', b'F', ..] => Some("image/gif"),
+        [0x89, b'P', b'N', b'G', 13, 10, 26, 10, ..] => Some("image/png"),
+        [b'G', b'I', b'F', b'8', b'7' | b'9', b'a', ..] => Some("image/gif"),
         [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => Some("image/webp"),
         _ => None,
     }
+}
+
+/// Detect common images by their signature, not the remote Content-Type.
+pub(crate) fn sniff_image_extension(path: &Path) -> Option<&'static str> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut header = [0; 12];
+    let n = file.read(&mut header).ok()?;
+    match sniff_common_image(&header[..n])? {
+        "image/jpeg" => Some("jpg"),
+        "image/png" => Some("png"),
+        "image/gif" => Some("gif"),
+        "image/webp" => Some("webp"),
+        _ => None,
+    }
+}
+
+/// Retain the upstream base name, but give a saved extensionless image
+/// its recognized media extension for the library and viewer.
+pub(crate) fn resolved_image_name(name: &str, path: &Path) -> Option<String> {
+    if Path::new(name).extension().is_some() { return None; }
+    let ext = sniff_image_extension(path)?;
+    Some(format!("{name}.{ext}"))
 }
 
 /// The image type of a Hydrus thumbnail (stored without an extension).
@@ -965,7 +990,7 @@ pub fn extracted_video_still(core: &Core, id: i64, rel: &str, key: Option<&str>,
 
 async fn extracted_thumb(core: &Arc<Core>, id: i64, rel: String, path: String) -> Option<String> {
     let source = Path::new(&path);
-    let mime = mime_for(source);
+    let mime = if source.extension().is_none() { sniff_image_extension(source).map(|ext| mime_for(Path::new("file").with_extension(ext).as_path())).unwrap_or("application/octet-stream") } else { mime_for(source) };
     let meta = std::fs::metadata(source).ok()?;
     let video = mime.starts_with("video/");
     if !video && !mime.starts_with("image/") { return None; }
@@ -1086,6 +1111,7 @@ fn small_picture_kind(path: &Path, bytes: u64, cutoff_mb: f64) -> Option<bool> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
+        .or_else(|| sniff_image_extension(path))
         .unwrap_or("")
         .to_ascii_lowercase();
     if ext == "gif" { return Some(true); }
@@ -1108,11 +1134,9 @@ fn legacy_picture_thumb_name(id: i64, meta: &std::fs::Metadata) -> String {
 /// for good, made again when the file changes).
 async fn small_thumb(core: &Core, id: i64, path: String) -> Option<String> {
     let source = Path::new(&path);
-    let fallback = (!source.extension().is_some_and(|e| e.eq_ignore_ascii_case("gif"))).then(|| path.clone());
-    let Ok(meta) = std::fs::metadata(&path) else {
-        return fallback;
-    };
-    let Some(gif) = small_picture_kind(source, meta.len(), core.settings().small_thumb_over_mb) else { return fallback };
+    let meta = std::fs::metadata(&path).ok()?;
+    let Some(gif) = small_picture_kind(source, meta.len(), core.settings().small_thumb_over_mb) else { return Some(path) };
+    let fallback = (!gif).then(|| path.clone());
     let legacy = library_thumbs_dir(core).join(legacy_picture_thumb_name(id, &meta));
     let out = hashed_thumbnail(core, id, source).unwrap_or_else(|| legacy.clone());
     render_small_thumb(path, out, Some(legacy), gif, fallback).await
@@ -1380,6 +1404,23 @@ mod video_still_tests {
         let entries: Vec<_> = std::fs::read_dir(dir.path()).unwrap()
             .map(|entry| entry.unwrap().path()).collect();
         assert_eq!(entries, [out]);
+    }
+
+    #[test]
+    fn extensionless_gif_is_detected_and_shrunk() {
+        use base64::Engine;
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("Untitled");
+        let data = base64::engine::general_purpose::STANDARD.decode("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7").unwrap();
+        std::fs::write(&source, &data).unwrap();
+        assert_eq!(super::sniff_image_extension(&source), Some("gif"));
+        assert_eq!(super::resolved_image_name("Untitled", &source).as_deref(), Some("Untitled.gif"));
+        assert_eq!(super::small_picture_kind(&source, data.len() as u64, 0.0), Some(true));
+        let thumb = tmp.path().join("thumb.webp");
+        super::shrink(&source, &thumb, true).unwrap();
+        assert_eq!(super::sniff_image_extension(&thumb), Some("webp"));
+        assert_eq!(std::fs::read(&source).unwrap(), data);
+        assert_eq!(super::sniff_common_image(b"GIFnot an image"), None);
     }
 
     #[test]

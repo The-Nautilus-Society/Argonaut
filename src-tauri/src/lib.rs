@@ -260,6 +260,11 @@ fn start_background_workers(core: Arc<Core>) {
                 Err(e) => log::warn!("post cache prune failed: {e}"),
             }
             let _ = hk.db.cache_prune(14 * 24 * 3600);
+            match hk.migrate_legacy_link_files() {
+                Ok(0) => {}
+                Ok(n) => log::info!("updated {n} legacy app shortcuts"),
+                Err(e) => log::warn!("legacy shortcut migration deferred: {e}"),
+            }
             match hk.backfill_link_files() {
                 Ok(0) => {}
                 Ok(n) => log::info!("wrote link files for {n} downloaded posts"),

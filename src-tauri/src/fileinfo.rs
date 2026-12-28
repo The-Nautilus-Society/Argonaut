@@ -731,6 +731,7 @@ fn take_in_untracked(core: &Arc<Core>, changed: &mut HashSet<PostKey>) -> Result
 
 /// The library's details of a post's files, by URL, for its post.json.
 pub(crate) struct SavedFile {
+    pub dest: String,
     pub completed_at: i64,
     pub size: Option<i64>,
     pub sha256: Option<String>,
@@ -749,7 +750,7 @@ pub(crate) fn saved_files(
 ) -> Result<std::collections::HashMap<String, SavedFile>> {
     let conn = core.db.conn()?;
     let mut st = conn.prepare_cached(
-        "SELECT url, completed_at, size, sha256, md5, width, height, duration_ms FROM library_files
+        "SELECT url, completed_at, size, sha256, md5, width, height, duration_ms, dest FROM library_files
          WHERE site = ?1 AND service = ?2 AND creator_id = ?3 AND post_id = ?4
            AND missing_at IS NULL AND revision IS NULL",
     )?;
@@ -757,6 +758,7 @@ pub(crate) fn saved_files(
         Ok((
             r.get::<_, String>(0)?,
             SavedFile {
+                dest: r.get(8)?,
                 completed_at: r.get(1)?,
                 size: r.get(2)?,
                 sha256: r.get(3)?,

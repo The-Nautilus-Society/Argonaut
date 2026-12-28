@@ -2728,10 +2728,16 @@ async fn finalize(core: &Arc<Core>, job: &mut Job, completed: CompletedTransfer)
             ).await.map_err(|e|Error::other(e.to_string()))??;
         }
     }
-    let mut dest = if crate::boorus::is_booru_post(&job.post_id) {
-        let ext = job.dest.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_else(|| "bin".into());
-        crate::boorus::booru_file_path(&core.download_root().to_string_lossy(), &sha, &ext)
+    // Correct extensionless downloads only after receiving and verifying the
+    // bytes. Keep the queue's original part/name for resume and URL matching.
+    let intended = if job.dest.extension().is_none() {
+        crate::media::sniff_image_extension(&part)
+            .map(|ext| job.dest.with_extension(ext)).unwrap_or_else(|| job.dest.clone())
     } else { job.dest.clone() };
+    let mut dest = if crate::boorus::is_booru_post(&job.post_id) {
+        let ext = intended.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_else(|| "bin".into());
+        crate::boorus::booru_file_path(&core.download_root().to_string_lossy(), &sha, &ext)
+    } else { intended };
     if quality_choice && dest == job.dest {
         let mut conn = core.db.conn()?;
         let tx = conn.write_transaction()?;
@@ -2790,7 +2796,8 @@ async fn finalize(core: &Arc<Core>, job: &mut Job, completed: CompletedTransfer)
     if crate::boorus::is_booru_post(&job.post_id) {
         conn.execute("DELETE FROM downloads WHERE dest=?1 AND id<>?2 AND status='done'", params![dest_s, job.id])?;
     }
-    conn.execute("UPDATE downloads SET dest=?2 WHERE id=?1", params![job.id, dest_s])?;
+    let corrected_name = crate::media::resolved_image_name(&job.name, &dest);
+    conn.execute("UPDATE downloads SET dest=?2, name=COALESCE(?3,name) WHERE id=?1", params![job.id, dest_s, corrected_name])?;
     job.dest = dest;
     Ok(linked.then_some(part))
 }
@@ -3822,7 +3829,10 @@ mod library_tests {
                         "/different-content" => 43,
                         _ => 42,
                     };
-                    let body = vec![b; 200 * 1024];
+                    let body = if path == "/extensionless-gif" {
+                        use base64::Engine;
+                        base64::engine::general_purpose::STANDARD.decode("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7").unwrap()
+                    } else { vec![b; 200 * 1024] };
                     let _ = sock
                         .write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes())
                         .await;
@@ -3897,6 +3907,64 @@ mod library_tests {
             settings,
             crate::storage::Dirs::for_test(tmp),
         ))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn extensionless_download_saves_detected_extension_and_library_name() {
+        let port = server().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tauri::test::mock_app();
+        let core = core_for(tmp.path(), &app);
+        let mut p = post(port, "gif-fixture", &["extensionless-gif"]);
+        p.files[0].name = "Untitled".into();
+        core.enqueue_post(&p, "Tester", 0).unwrap();
+        super::fill_slots(&core).unwrap();
+        let start = Instant::now();
+        let (dest, name): (String, String) = loop {
+            if let Ok(row) = core.db.conn().unwrap().query_row(
+                "SELECT dest,name FROM library_files WHERE post_id='gif-fixture'", [], |r| Ok((r.get(0)?, r.get(1)?)),
+            ) { break row; }
+            assert!(start.elapsed() < Duration::from_secs(20), "download did not finish");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        assert!(dest.ends_with("Untitled.gif"), "{dest}");
+        assert_eq!(name, "Untitled.gif");
+        assert_eq!(crate::media::sniff_image_extension(std::path::Path::new(&dest)), Some("gif"));
+        assert!(!std::path::Path::new(&dest).with_extension("").exists());
+    }
+
+    #[test]
+    fn legacy_shortcut_migration_resumes_unavailable_folders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let app = tauri::test::mock_app();
+        let core = core_for(&root, &app);
+        let download_root = core.download_root();
+        let creator = download_root.join("creator");
+        let post = creator.join("post");
+        std::fs::create_dir_all(&post).unwrap();
+        let offline = download_root.join("offline").join("post");
+        let conn = core.db.conn().unwrap();
+        for (id, dest, pid) in [(1, post.join("file.gif"), "456"), (2, offline.join("file.gif"), "789")] {
+            conn.execute("INSERT INTO library_files(id,site,service,creator_id,post_id,url,dest,name,completed_at)
+                VALUES(?1,'cumst','onlyfans','123',?2,?3,?4,'file.gif',0)",
+                rusqlite::params![id,pid,format!("fixture/{id}"),dest.to_string_lossy()]).unwrap();
+        }
+        drop(conn);
+        std::fs::write(post.join("456.url"), "[InternetShortcut]\r\nURL=stashddl://post/cumst/onlyfans/123/456\r\n").unwrap();
+        std::fs::write(creator.join("Creator.url"), "[InternetShortcut]\r\nURL=stashddl://creator/cumst/onlyfans/123\r\n").unwrap();
+        let foreign = "[InternetShortcut]\r\nURL=stashddl://creator/cumst/onlyfans/other\r\n";
+        std::fs::write(creator.join("Foreign.url"), foreign).unwrap();
+        assert_eq!(core.migrate_legacy_link_files().unwrap(), 2);
+        assert!(std::fs::read_to_string(post.join("456.url")).unwrap().contains("argonaut://"));
+        assert!(std::fs::read_to_string(creator.join("Creator.url")).unwrap().contains("argonaut://"));
+        assert_eq!(std::fs::read_to_string(creator.join("Foreign.url")).unwrap(), foreign);
+        assert!(core.db.get_setting("linkfiles.argonaut.v1").unwrap().unwrap().starts_with("cursor:"));
+        std::fs::create_dir_all(&offline).unwrap();
+        std::fs::write(offline.join("789.url"), "[InternetShortcut]\r\nURL=stashddl://post/cumst/onlyfans/123/789\r\n").unwrap();
+        assert_eq!(core.migrate_legacy_link_files().unwrap(), 1);
+        assert!(core.db.get_setting("linkfiles.argonaut.v1").unwrap().unwrap().starts_with("done:"));
+        assert_eq!(core.migrate_legacy_link_files().unwrap(), 0);
     }
 
     #[tokio::test(flavor = "multi_thread")]

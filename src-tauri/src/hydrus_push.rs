@@ -1391,7 +1391,7 @@ fn creator_name(core: &Core, row: &Row, post: Option<&Post>) -> Option<String> {
 /// Per-client state kept while the app runs.
 #[derive(Default)]
 struct Session {
-    /// Hydrus refused `stashddl://` URLs: send the others only.
+    /// Hydrus refused `argonaut://` URLs: send the others only.
     no_app_links: bool,
     /// This Hydrus can't set modified times (too old for the API call).
     no_times: bool,
@@ -1784,7 +1784,7 @@ async fn send_one(
                     ..
                 }) => {
                     // Its http stand-in instead, served by The Argonaut itself.
-                    log::info!("hydrus {}: no stashddl:// links ({message})", c.name);
+                    log::info!("hydrus {}: no argonaut:// links ({message})", c.name);
                     session.no_app_links = true;
                     crate::deeplink::want_http_links(&core.app, &core.db);
                     urls.extend(crate::deeplink::http_link(&link));
@@ -3931,7 +3931,7 @@ mod tests {
                             "/add_files/migrate_files" if body.contains("invalid-domain") => {
                                 (400, r#"{"error":"unknown file service"}"#.to_string())
                             }
-                            "/add_urls/associate_url" if body.contains("stashddl://") => {
+                            "/add_urls/associate_url" if body.contains("argonaut://") => {
                                 (400, r#"{"error": "unrecognised url"}"#.to_string())
                             }
                             "/add_urls/get_url_files" => {
@@ -4155,7 +4155,7 @@ mod tests {
             let urls = m["known_urls"].to_string();
             assert!(urls.contains("patreon.com/posts/7"), "{which}: {urls}");
             assert!(
-                urls.contains("stashddl://") || urls.contains("/open/post/"),
+                urls.contains("argonaut://") || urls.contains("/open/post/"),
                 "{which}: no app link in {urls}"
             );
             assert!(m["notes"].to_string().contains("Post"), "{which}");
@@ -4375,17 +4375,17 @@ mod tests {
         assert!(tags[0].contains(MY_TAGS));
         let urls = calls("/add_urls/associate_url");
         assert!(
-            urls.iter().any(|u| u.contains("stashddl://")),
+            urls.iter().any(|u| u.contains("argonaut://")),
             "app link tried once"
         );
         assert!(urls
             .iter()
-            .any(|u| u.contains("https://www.patreon.com/posts/7") && !u.contains("stashddl://")));
+            .any(|u| u.contains("https://www.patreon.com/posts/7") && !u.contains("argonaut://")));
         // Its http stand-in instead, from then on.
         let stand_in = format!("127.0.0.1:{}/open/post/", crate::deeplink::HTTP_PORT);
         assert!(urls
             .iter()
-            .filter(|u| !u.contains("stashddl://"))
+            .filter(|u| !u.contains("argonaut://"))
             .all(|u| u.contains(&stand_in)));
         let notes = calls("/add_notes/set_notes");
         assert!(notes[0].contains("patreon post") && notes[0].contains("Post text"));

@@ -1,8 +1,8 @@
-//! `stashddl://` links: open a post or creator in the app from outside it,
+//! `argonaut://` links: open a post or creator in the app from outside it,
 //! and the small link files written into download folders that use them.
 //!
-//! - `stashddl://post/{site}/{service}/{creator_id}/{post_id}`
-//! - `stashddl://creator/{site}/{service}/{creator_id}`
+//! - `argonaut://post/{site}/{service}/{creator_id}/{post_id}`
+//! - `argonaut://creator/{site}/{service}/{creator_id}`
 //!
 //! The scheme is registered by the installers and again at every start (so
 //! the portable exe works too). A link opened while the app runs is handed to
@@ -16,7 +16,8 @@ use tauri::{Emitter, Manager};
 use crate::core::Rt;
 use crate::sites::SiteId;
 
-pub const SCHEME: &str = "stashddl";
+pub const SCHEME: &str = "argonaut";
+const LEGACY_SCHEME: &str = "stashddl";
 
 /// A route opened before the window was ready to listen, kept for it to take.
 #[derive(Default)]
@@ -49,7 +50,7 @@ pub fn creator_link(site: SiteId, service: &str, creator_id: &str) -> String {
 /// carries only the page identity and does not require a site lookup.
 pub fn target(url: &str) -> Option<crate::links::OpenTarget> {
     let (scheme, rest) = url.split_once("://")?;
-    if !scheme.eq_ignore_ascii_case("argonaut") && !scheme.eq_ignore_ascii_case(SCHEME) {
+    if !scheme.eq_ignore_ascii_case(LEGACY_SCHEME) && !scheme.eq_ignore_ascii_case(SCHEME) {
         return None;
     }
     let rest = rest.trim_start_matches('/').split(['?', '#']).next()?.trim_end_matches('/');
@@ -83,16 +84,16 @@ pub fn route(url: &str) -> Option<String> {
 
 // ---- the http stand-in ---------------------------------------------------------
 
-/// The fixed loopback port of the http stand-in for `stashddl://` links,
+/// The fixed loopback port of the http stand-in for `argonaut://` links,
 /// for programs that won't take a custom scheme (Hydrus, if it refuses
 /// one). Fixed, so links stored elsewhere keep working after a restart.
 pub const HTTP_PORT: u16 = 47264;
 /// Settings key: the stand-in was needed once, so it's served from then on.
 const HTTP_LINKS_KEY: &str = "http_app_links";
 
-/// `http://127.0.0.1:<port>/open/post/…` for a `stashddl://post/…` link.
+/// `http://127.0.0.1:<port>/open/post/…` for an `argonaut://post/…` link.
 pub fn http_link(link: &str) -> Option<String> {
-    let rest = link.strip_prefix(&format!("{SCHEME}://"))?;
+    let rest = link.strip_prefix("argonaut://").or_else(|| link.strip_prefix("stashddl://"))?;
     Some(format!("http://127.0.0.1:{HTTP_PORT}/open/{rest}"))
 }
 
@@ -199,31 +200,124 @@ pub fn handle(app: &tauri::AppHandle<Rt>, urls: &[String]) {
 /// file type, so a double-click opens it. Leaves an identical file alone.
 pub fn write_link_file(dir: &Path, stem: &str, url: &str, title: &str) -> std::io::Result<()> {
     let stem = crate::paths::sanitize(stem);
-    let (ext, body) = if cfg!(windows) {
-        ("url", format!("[InternetShortcut]\r\nURL={url}\r\n"))
-    } else if cfg!(target_os = "macos") {
-        (
-            "webloc",
-            format!(
+    let ext = if cfg!(windows) { "url" } else if cfg!(target_os = "macos") { "webloc" } else { "desktop" };
+    let body = link_body(ext, url, title).expect("supported shortcut format");
+    let path = dir.join(format!("{stem}.{ext}"));
+    std::fs::create_dir_all(dir)?;
+    match read_owned_link(&path) {
+        Ok(Some((old, old_url))) if route(&old_url) == route(url) && route(url).is_some() => {
+            if old != body { replace_owned_link(&path, &old, &body)?; }
+        }
+        Ok(_) => {
+            use std::io::Write;
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut f) => f.write_all(body.as_bytes())?,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {},
+                Err(e) => return Err(e),
+            }
+        }
+        Err(e) => return Err(e),
+    }
+    Ok(())
+}
+
+fn link_body(ext: &str, url: &str, title: &str) -> Option<String> {
+    Some(match ext {
+        "url" => format!("[InternetShortcut]\r\nURL={url}\r\n"),
+        "webloc" => format!(
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
                  \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>URL</key>\n\t\
                  <string>{}</string>\n</dict>\n</plist>\n",
                 url.replace('&', "&amp;")
             ),
-        )
-    } else {
+        "desktop" => {
         let name = title.replace(['\n', '\r'], " ");
-        (
-            "desktop",
-            format!("[Desktop Entry]\nType=Link\nName={name}\nURL={url}\nIcon=stashddl\n"),
-        )
-    };
-    let path = dir.join(format!("{stem}.{ext}"));
-    if std::fs::read_to_string(&path).is_ok_and(|old| old == body) {
-        return Ok(());
+            format!("[Desktop Entry]\nType=Link\nName={name}\nURL={url}\nIcon=stashddl\n")
+        },
+        _ => return None,
+    })
+}
+
+fn is_redirect(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() { return true; }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 { return true; }
     }
-    std::fs::create_dir_all(dir)?;
-    std::fs::write(path, body)
+    false
+}
+
+/// Only the precise formats that this app writes. Never modify a web link,
+/// different app target, arbitrary customized shortcut, or symlink.
+fn read_owned_link(path: &Path) -> std::io::Result<Option<(String, String)>> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if !meta.is_file() || is_redirect(&meta) || meta.len() > 16 * 1024 { return Ok(None); }
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let url = if ext == "webloc" {
+        text.lines().find_map(|line| line.trim().strip_prefix("<string>")?.strip_suffix("</string>"))
+            .map(|u| u.replace("&amp;", "&"))
+    } else {
+        text.lines().find_map(|line| line.strip_prefix("URL=")).map(str::to_owned)
+    };
+    let Some(url) = url.filter(|u| route(u).is_some()) else { return Ok(None) };
+    let title = text.lines().find_map(|line| line.strip_prefix("Name=")).unwrap_or("");
+    if link_body(ext, &url, title).as_deref() != Some(text.as_str()) { return Ok(None); }
+    Ok(Some((text, url)))
+}
+
+fn replace_owned_link(path: &Path, old: &str, new: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut temp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+    temp.write_all(new.as_bytes())?;
+    temp.as_file().sync_all()?;
+    let meta = std::fs::symlink_metadata(path)?;
+    if is_redirect(&meta) || !meta.is_file() || !std::fs::read_to_string(path).is_ok_and(|s| s == old) {
+        return Err(std::io::Error::other("shortcut changed during migration"));
+    }
+    temp.as_file().set_permissions(meta.permissions())?;
+    temp.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
+/// Validate each directory below the configured root, without following
+/// reparse points or symlinks. An offline directory is retryable.
+pub(crate) fn managed_link_dir(root: &Path, dir: &Path) -> std::io::Result<bool> {
+    let Ok(relative) = dir.strip_prefix(root) else { return Ok(false) };
+    for ancestor in root.ancestors().filter(|p| p.has_root()) {
+        let meta = std::fs::symlink_metadata(ancestor)?;
+        if is_redirect(&meta) || !meta.is_dir() { return Ok(false); }
+    }
+    let mut current = root.to_path_buf();
+    for component in relative.components() {
+        if !matches!(component, std::path::Component::Normal(_)) { return Ok(false); }
+        current.push(component);
+        let meta = std::fs::symlink_metadata(&current)?;
+        if is_redirect(&meta) || !meta.is_dir() { return Ok(false); }
+    }
+    Ok(dir != root)
+}
+
+pub(crate) fn migrate_link(path: &Path, expected: &str) -> std::io::Result<bool> {
+    let Some((body, url)) = read_owned_link(path)? else { return Ok(false) };
+    if !url.starts_with("stashddl://") || route(&url) != route(expected) || route(expected).is_none() {
+        return Ok(false);
+    }
+    // Preserve name, newline style, and native file format byte-for-byte.
+    let new = if body.contains("\nURL=stashddl://") {
+        body.replacen("\nURL=stashddl://", "\nURL=argonaut://", 1)
+    } else { body.replacen("<string>stashddl://", "<string>argonaut://", 1) };
+    replace_owned_link(path, &body, &new)?;
+    Ok(true)
 }
 
 /// Write the link file as `<stem>` and remove one written earlier under
@@ -240,14 +334,13 @@ pub fn write_link_file_renamed(
         crate::paths::sanitize(old_stem),
         crate::paths::sanitize(stem),
     );
-    if old != new {
+    let ext = if cfg!(windows) { "url" } else if cfg!(target_os = "macos") { "webloc" } else { "desktop" };
+    let new_path = dir.join(format!("{new}.{ext}"));
+    if old != new && read_owned_link(&new_path)?.is_some_and(|(_, actual)| route(&actual) == route(url) && route(url).is_some()) {
         for ext in ["url", "webloc", "desktop"] {
             let p = dir.join(format!("{old}.{ext}"));
-            // Only our own link to the same place (the URL is in every format).
-            if std::fs::read_to_string(&p).is_ok_and(|b| {
-                b.lines()
-                    .any(|l| l.trim().ends_with(url) || l.contains(&format!(">{url}<")))
-            }) {
+            // Only a recognized shortcut to the same page, including legacy links.
+            if read_owned_link(&p).is_ok_and(|link| link.is_some_and(|(_, old)| route(&old) == route(url) && route(url).is_some())) {
                 let _ = std::fs::remove_file(p);
             }
         }
@@ -297,7 +390,7 @@ mod tests {
     #[test]
     fn links_round_trip_to_routes() {
         let l = post_link(SiteId::Kemono, "patreon", "123", "456");
-        assert_eq!(l, "stashddl://post/kemono/patreon/123/456");
+        assert_eq!(l, "argonaut://post/kemono/patreon/123/456");
         assert_eq!(route(&l).as_deref(), Some("/p/kemono/patreon/123/456"));
         let c = creator_link(SiteId::Cumst, "onlyfans", "some name");
         assert_eq!(route(&c).as_deref(), Some("/c/cumst/onlyfans/some%20name"));
@@ -322,6 +415,46 @@ mod tests {
     }
 
     #[test]
+    fn migration_only_changes_matching_managed_shortcuts_in_all_formats() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let dir = root.join("creator").join("post");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(managed_link_dir(&root, &dir).unwrap());
+        assert!(managed_link_dir(&root, &dir.join("offline")).is_err());
+        for ext in ["url", "desktop", "webloc"] {
+            for expected in ["argonaut://post/kemono/patreon/123/456", "argonaut://creator/kemono/patreon/123"] {
+                let file = dir.join(format!("fixture.{ext}"));
+                let legacy = expected.replacen("argonaut://", "stashddl://", 1);
+                let body = link_body(ext, &legacy, "Example").unwrap();
+                std::fs::write(&file, &body).unwrap();
+                assert!(!migrate_link(&file, "argonaut://creator/kemono/patreon/foreign").unwrap());
+                assert_eq!(std::fs::read_to_string(&file).unwrap(), body);
+                assert!(migrate_link(&file, expected).unwrap());
+                assert_eq!(std::fs::read_to_string(&file).unwrap(), link_body(ext, expected, "Example").unwrap());
+                assert!(!migrate_link(&file, expected).unwrap());
+                let web = link_body(ext, "https://example.invalid", "Example").unwrap();
+                std::fs::write(&file, &web).unwrap();
+                assert!(!migrate_link(&file, expected).unwrap());
+                assert_eq!(std::fs::read_to_string(&file).unwrap(), web);
+            }
+        }
+        #[cfg(unix)] {
+            let alias = root.join("alias");
+            std::os::unix::fs::symlink(&dir, &alias).unwrap();
+            assert!(!managed_link_dir(&root, &alias).unwrap());
+            let file = dir.join("target.url");
+            let expected = "argonaut://creator/kemono/patreon/123";
+            let body = link_body("url", "stashddl://creator/kemono/patreon/123", "Example").unwrap();
+            std::fs::write(&file, &body).unwrap();
+            let alias = dir.join("alias.url");
+            std::os::unix::fs::symlink(&file, &alias).unwrap();
+            assert!(!migrate_link(&alias, expected).unwrap());
+            assert_eq!(std::fs::read_to_string(file).unwrap(), body);
+        }
+    }
+
+    #[test]
     fn link_file_is_written_once() {
         let dir = std::env::temp_dir().join(format!("stashddl-link-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -342,7 +475,7 @@ mod tests {
         let files: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
         assert_eq!(files.len(), 1);
         let body = std::fs::read_to_string(files[0].path()).unwrap();
-        assert!(body.contains("URL=stashddl://post/kemono/patreon/123/456"));
+        assert!(body.contains("stashddl://post/kemono/patreon/123/456"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

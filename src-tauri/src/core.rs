@@ -2952,7 +2952,8 @@ impl Core {
             "SELECT post_id, name FROM downloads WHERE id = ?1",
             [download_id], |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        let corrected_name = crate::boorus::resolved_saved_name(&post_id, &saved_name, existing);
+        let corrected_name = crate::boorus::resolved_saved_name(&post_id, &saved_name, existing)
+            .or_else(|| crate::media::resolved_image_name(&saved_name, std::path::Path::new(existing)));
         tx.execute(
             "UPDATE downloads SET status='done', error=?2, total_bytes=?3, done_bytes=?3,
                 updated_at=?4, name=COALESCE(?5,name) WHERE id=?1",
@@ -4456,7 +4457,7 @@ impl Core {
         Ok(out)
     }
 
-    /// `stashddl://` link files: `<post id>` in the post folder and
+    /// `argonaut://` link files: `<post id>` in the post folder and
     /// `<creator name>` in the creator folder, opening them in the app.
     fn write_link_files(&self, post: &Post, creator_name: &str, pp: &paths::PostPaths) {
         use crate::deeplink::{creator_link, post_link, write_link_file, write_link_file_renamed};
@@ -4550,6 +4551,84 @@ impl Core {
         Ok(n)
     }
 
+    /// Migrate legacy shortcuts in known download directories in bounded
+    /// batches. Keep the first unresolved row as a restart point, so an
+    /// unplugged drive or interruption cannot mark the migration complete.
+    pub fn migrate_legacy_link_files(&self) -> Result<usize> {
+        const KEY: &str = "linkfiles.argonaut.v1";
+        let root = self.download_root();
+        let state = self.db.get_setting(KEY)?.unwrap_or_default();
+        let root_key = root.to_string_lossy();
+        let post_depth = self.settings().post_template.split(['/', '\\'])
+            .filter(|p| !p.trim().is_empty()).count();
+        if state == format!("done:{root_key}") { return Ok(0); }
+        let mut cursor = state.strip_prefix(&format!("cursor:{root_key}:"))
+            .and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+        let mut retry = None;
+        let mut count = 0;
+        loop {
+            let rows = {
+                let conn = self.db.conn()?;
+                let mut stmt = conn.prepare(
+                    "SELECT id, site, service, creator_id, post_id, dest FROM library_files
+                     WHERE id > ?1 ORDER BY id LIMIT 256",
+                )?;
+                let rows = stmt.query_map([cursor], |r| Ok((
+                    r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?,
+                )))?.collect::<rusqlite::Result<Vec<_>>>()?;
+                rows
+            };
+            if rows.is_empty() { break; }
+            let mut visited = HashSet::new();
+            for (id, site, service, creator, post, dest) in rows {
+                let previous = cursor;
+                cursor = id;
+                let Ok(site) = SiteId::parse(&site) else { continue };
+                if crate::boorus::is_booru_post(&post) { continue; }
+                let Some(dir) = std::path::Path::new(&dest).parent() else { continue };
+                if !dir.starts_with(&root) { continue; }
+                let result = (|| -> std::io::Result<usize> {
+                    use crate::deeplink::{managed_link_dir, migrate_link};
+                    if !managed_link_dir(&root, dir)? { return Ok(0); }
+                    let mut n = 0;
+                    let post_url = crate::deeplink::post_link(site, &service, &creator, &post);
+                    let post_stem = paths::sanitize(&post);
+                    for ext in ["url", "desktop", "webloc"] {
+                        n += usize::from(migrate_link(&dir.join(format!("{post_stem}.{ext}")), &post_url)?);
+                    }
+                    let creator_url = crate::deeplink::creator_link(site, &service, &creator);
+                    // The creator folder is at the configured post-template
+                    // depth (possibly flat). Also support the historical
+                    // one-folder layout without walking broad site roots.
+                    for ancestor in [Some(dir), dir.ancestors().nth(post_depth), dir.parent()].into_iter().flatten() {
+                        if !ancestor.starts_with(&root) || ancestor == root { continue; }
+                        let key = (ancestor.to_path_buf(), creator_url.clone());
+                        if visited.contains(&key) { continue; }
+                        for entry in std::fs::read_dir(ancestor)? {
+                            let path = entry?.path();
+                            if path.extension().is_some_and(|e| matches!(e.to_str(), Some("url" | "desktop" | "webloc"))) {
+                                n += usize::from(migrate_link(&path, &creator_url)?);
+                            }
+                        }
+                        visited.insert(key);
+                    }
+                    Ok(n)
+                })();
+                match result {
+                    Ok(n) => count += n,
+                    Err(e) => {
+                        if retry.is_none() { retry = Some(previous); }
+                        log::debug!("legacy shortcut migration deferred: {e}");
+                    }
+                }
+            }
+            self.db.set_setting(KEY, &format!("cursor:{root_key}:{}", retry.unwrap_or(cursor)))?;
+        }
+        if retry.is_none() { self.db.set_setting(KEY, &format!("done:{root_key}"))?; }
+        Ok(count)
+    }
+
     /// Where a stored post's folder, post.json and link files are, by the
     /// current folder pattern and the creator name its files were saved under.
     pub(crate) fn post_paths_of(
@@ -4623,6 +4702,14 @@ impl Core {
             set("saved", l.is_some().into(), false);
             set("savedAt", l.and_then(|l| iso(l.completed_at)).into(), false);
             if let Some(l) = l {
+                // Preserve the provider name; record the real path basename
+                // only when the saved file actually belongs to this folder.
+                let dest = std::path::Path::new(&l.dest);
+                if dest.parent() == path.parent() {
+                    if let Some(name) = dest.file_name().and_then(|n| n.to_str()) {
+                        set("savedAs", name.into(), false);
+                    }
+                }
                 set("sha256", l.sha256.clone().into(), true);
                 set("md5", l.md5.clone().into(), true);
                 set("size", l.size.into(), true);
@@ -4689,7 +4776,10 @@ impl Core {
                 serde_json::json!({
                     // `name` is the file's own name (on external hosts, the
                     // host's name for it); `savedAs` is the name on disk.
-                    "name": f.name, "savedAs": paths::file_name(&s, post, f, i, post.files.len()),
+                    "name": f.name, "savedAs": l.and_then(|l| {
+                        let dest = std::path::Path::new(&l.dest);
+                        (dest.parent() == path.parent()).then(|| dest.file_name()?.to_str().map(str::to_owned)).flatten()
+                    }).unwrap_or_else(|| paths::file_name(&s, post, f, i, post.files.len())),
                     "url": f.url, "host": crate::external::detect(&f.url).map(|h| h.label()),
                     // Whether it's downloaded, and when.
                     "saved": l.is_some(),
