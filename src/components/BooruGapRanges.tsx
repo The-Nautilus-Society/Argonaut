@@ -33,6 +33,18 @@ function isBackdrop(e: MouseEvent<HTMLDialogElement>) {
   return e.clientX < left || e.clientX > right || e.clientY < top || e.clientY > bottom;
 }
 
+export function coverageRatio(cached: bigint, missing: bigint) {
+  return cached + missing === 0n ? 0 : Number(cached * 10000n / (cached + missing)) / 100;
+}
+
+export function CoverageBar({ cached, missing }: { cached: bigint; missing: bigint }) {
+  const percent = coverageRatio(cached, missing);
+  return <div className="row gap" style={{ minWidth: 110 }} title={`${cached.toLocaleString()} cached · ${missing.toLocaleString()} absent IDs within observed span`}>
+    <progress aria-label={`${percent}% of observed IDs cached`} value={percent} max={100} style={{ width: 90, accentColor: "var(--accent)" }} />
+    <span className="muted">{percent.toLocaleString()}%</span>
+  </div>;
+}
+
 /** The gap scan reads the local database. Navigating to Search asks the site. */
 export function BooruGapRanges({ label }: { label: (site: BooruKey) => string }) {
   const qc = useQueryClient();
@@ -133,15 +145,6 @@ export function BooruGapRanges({ label }: { label: (site: BooruKey) => string })
   const coverage = gaps.data?.pages[0]?.coverage ?? [];
   const totalCached = coverage.reduce((sum, span) => sum + BigInt(span.cachedCount), 0n);
   const totalMissing = BigInt(count ?? "0");
-  const ratio = (cached: bigint, missing: bigint) =>
-    cached + missing === 0n ? 0 : Number(cached * 10000n / (cached + missing)) / 100;
-  const coverageBar = (cached: bigint, missing: bigint) => {
-    const percent = ratio(cached, missing);
-    return <div className="row gap" style={{ minWidth: 110 }}>
-      <progress aria-label={`${percent}% of IDs cached`} value={percent} max={100} style={{ width: 90, accentColor: "var(--accent)" }} />
-      <span className="muted">{percent.toLocaleString()}%</span>
-    </div>;
-  };
   const rows = gaps.data?.pages.flatMap((p) => p.ranges) ?? [];
   const eligible = rows.flatMap((r) => {
     const ids = numericRange(r.startId, r.endId);
@@ -207,18 +210,18 @@ export function BooruGapRanges({ label }: { label: (site: BooruKey) => string })
             {clearQueue.variables === selected && clearQueue.isError && <p className="small err" role="alert">{String(clearQueue.error)}</p>}
             {clearQueue.variables === selected && clearQueue.isSuccess && <p className="small ok" role="status">Cleared {clearQueue.data.toLocaleString()} queued checks.</p>}
             {coverage.length > 0 && <details className="small">
-              <summary>Cache coverage · {ratio(totalCached, totalMissing).toLocaleString()}% of observed ID span cached</summary>
+              <summary>Cache coverage · {coverageRatio(totalCached, totalMissing).toLocaleString()}% of observed ID span cached</summary>
               <p className="muted">Counts cover the lowest to highest numeric IDs observed in this cache, not the site's entire library. Missing IDs may be deleted, hidden or unassigned.</p>
               <table className="table small">
                 <thead><tr><th>Post ID span</th><th>Cached</th><th>Missing IDs</th><th>Coverage</th></tr></thead>
                 <tbody>
                   <tr><th>Everything ({BigInt(coverage[0].startId).toLocaleString()}–{BigInt(coverage.at(-1)!.endId).toLocaleString()})</th>
-                    <td>{totalCached.toLocaleString()}</td><td>{totalMissing.toLocaleString()}</td><td>{coverageBar(totalCached, totalMissing)}</td></tr>
+                    <td>{totalCached.toLocaleString()}</td><td>{totalMissing.toLocaleString()}</td><td><CoverageBar cached={totalCached} missing={totalMissing} /></td></tr>
                   {coverage.map((span) => <tr key={span.startId}>
                     <td>{BigInt(span.startId).toLocaleString()}–{BigInt(span.endId).toLocaleString()}</td>
                     <td>{BigInt(span.cachedCount).toLocaleString()}</td>
                     <td>{BigInt(span.missingCount).toLocaleString()}</td>
-                    <td>{coverageBar(BigInt(span.cachedCount), BigInt(span.missingCount))}</td>
+                    <td><CoverageBar cached={BigInt(span.cachedCount)} missing={BigInt(span.missingCount)} /></td>
                   </tr>)}
                 </tbody>
               </table>

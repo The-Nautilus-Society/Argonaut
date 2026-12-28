@@ -92,6 +92,70 @@ fn positive_id(value: &str) -> Option<u64> {
     value.parse().ok()
 }
 
+const COVERAGE_KEY: &str = "booru_coverage_overview_v1";
+
+#[derive(Debug, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoverageSummary {
+    cached_count: String,
+    missing_count: String,
+}
+
+#[derive(Debug, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoverageOverview {
+    counted_at: i64,
+    sites: std::collections::BTreeMap<String, CoverageSummary>,
+}
+
+// Unlike the gap browser, the overview needs only min/max/count. Stream
+// the existing covering index without allocating, sorting or reading payloads.
+fn summarize(conn: &Connection, key: &str) -> Result<Option<CoverageSummary>> {
+    let mut query = conn.prepare("SELECT post_id FROM booru_posts WHERE booru=?1")?;
+    let mut rows = query.query([key])?;
+    let (mut low, mut high, mut cached) = (u64::MAX, 0u64, 0u64);
+    while let Some(row) = rows.next()? {
+        if let Some(id) = row.get_ref(0)?.as_str().ok().and_then(positive_id) {
+            low = low.min(id);
+            high = high.max(id);
+            cached += 1;
+        }
+    }
+    Ok((cached > 0).then(|| CoverageSummary {
+        cached_count: cached.to_string(),
+        missing_count: (high - low + 1 - cached).to_string(),
+    }))
+}
+
+pub fn overview(core: &crate::core::Core, refresh: bool) -> Result<CoverageOverview> {
+    if !refresh {
+        if let Some(saved) = core.db.get_setting(COVERAGE_KEY)?
+            .and_then(|json| serde_json::from_str(&json).ok()) {
+            return Ok(saved);
+        }
+    }
+    let _guard = SCAN.try_lock().map_err(|_| Error::other("A cache-gap scan is already running; try again shortly."))?;
+    let _work = core.update_gate.begin_work().ok_or_else(|| Error::other("An update is waiting."))?;
+    let path = {
+        let conn = core.db.conn()?;
+        conn.path().filter(|p| !p.is_empty()).map(str::to_owned)
+            .ok_or_else(|| Error::other("Could not locate the Booru database."))?
+    };
+    // Separate read-only connection: do not occupy a pooled foreground DB
+    // connection or hold a single read transaction over every site.
+    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.busy_timeout(std::time::Duration::from_secs(10))?;
+    let mut overview = CoverageOverview { counted_at: crate::db::now(), sites: Default::default() };
+    for site in sites() {
+        if let Some(summary) = summarize(&conn, &site)? {
+            overview.sites.insert(site, summary);
+        }
+    }
+    overview.counted_at = crate::db::now();
+    core.db.set_setting(COVERAGE_KEY, &serde_json::to_string(&overview)?)?;
+    Ok(overview)
+}
+
 fn sorted_ids(conn: &Connection, key: &str, after: Option<u64>) -> Result<Vec<u64>> {
     let mut ids = {
         // This projection and site equality are covered by the existing
@@ -306,6 +370,11 @@ mod tests {
                 ('high','9007199254740995'),('high','18446744073709551616');",
         )
         .unwrap();
+        let summary = summarize(&conn, "x").unwrap().unwrap();
+        assert_eq!((summary.cached_count.as_str(), summary.missing_count.as_str()), ("4", "6"));
+        let summary = summarize(&conn, "high").unwrap().unwrap();
+        assert_eq!((summary.cached_count.as_str(), summary.missing_count.as_str()), ("2", "2"));
+        assert!(summarize(&conn, "empty").unwrap().is_none());
         let g = |start: &str, end: &str| GapRange {
             start_id: start.into(),
             end_id: end.into(),

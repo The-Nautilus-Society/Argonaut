@@ -2598,6 +2598,13 @@ pub async fn booru_cached_gap_ranges(core: S<'_>, booru: String, after_id: Optio
 }
 
 #[tauri::command]
+pub async fn booru_coverage_overview(core: S<'_>, refresh: bool) -> Result<crate::booru_gap_browser::CoverageOverview> {
+    let core = core.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || crate::booru_gap_browser::overview(&core, refresh))
+        .await.map_err(|e| crate::error::Error::other(e.to_string()))?
+}
+
+#[tauri::command]
 pub async fn export_booru_gaps(
     core: S<'_>, booru: String, urls: bool, expected_count: String, path: Option<String>,
 ) -> Result<Option<String>> {

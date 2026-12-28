@@ -246,6 +246,15 @@ export interface BooruCacheCounts {
   hashes: BooruHashCounts;
 }
 
+export interface BooruCoverageSummary {
+  cachedCount: string;
+  missingCount: string;
+}
+export interface BooruCoverageOverview {
+  countedAt: number;
+  sites: Record<string, BooruCoverageSummary>;
+}
+
 export interface BooruCacheSnapshot {
   countedAt: number;
   live: boolean;
@@ -2397,6 +2406,7 @@ export const api = {
     invoke<number>("queue_booru_scan_range", { booru, start, end }),
   booruScanPosts: (booru: string, key: string, after: string | null) =>
     invoke<{ sourceId: string; postId?: string; checked: boolean }[]>("booru_scan_posts", { booru, key, after }),
+  booruCoverageOverview: (refresh = false) => invoke<BooruCoverageOverview>("booru_coverage_overview", { refresh }),
   booruCachedGapRanges: (booru: string, afterId: string | null) =>
     invoke<BooruCachedGapRanges>("booru_cached_gap_ranges", { booru, afterId }),
   exportBooruGaps: (booru: string, urls: boolean, expectedCount: string, path: string | null) =>

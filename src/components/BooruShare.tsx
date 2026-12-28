@@ -3,7 +3,7 @@ import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { useIsMutating, useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { api, type BooruArchiveCleanup, type BooruKey, type BooruCacheCounts, type BooruCacheSnapshot, type BooruPackInfo, type BooruShareProgress, type BooruShareStatus, type ContributionQueueStatus, type CreatorProfileCounts, type CreatorProfileUploadReceipt } from "../lib/api";
+import { api, type BooruArchiveCleanup, type BooruKey, type BooruCacheCounts, type BooruCacheSnapshot, type BooruCoverageOverview, type BooruCoverageSummary, type BooruPackInfo, type BooruShareProgress, type BooruShareStatus, type ContributionQueueStatus, type CreatorProfileCounts, type CreatorProfileUploadReceipt } from "../lib/api";
 import { ask } from "../lib/ask";
 import { formatBytes, formatRelative } from "../lib/media";
 import { notify } from "./Toasts";
@@ -12,11 +12,13 @@ import { usePersistent } from "../lib/usePersistent";
 import { StatusJobs } from "./StatusPanel";
 import { useTauriEvent } from "../lib/events";
 import { useSites } from "../lib/site";
+import { CoverageBar } from "./BooruGapRanges";
 
 const exportKey = ["exportBooruCache"];
 const statusKey = ["booruShare"];
 const statsKey = ["booruCacheStats"];
 const profileStatsKey = ["creatorProfileCacheStats"];
+const coverageKey = ["booruCoverageOverview"];
 
 function number(value?: number) {
   return value == null ? "—" : value.toLocaleString();
@@ -32,19 +34,26 @@ function GrowthCounts({ current, previous }: { current?: BooruCacheCounts; previ
   </span>;
 }
 
-export function CacheRepositoryLink() {
+export function CacheRepositoryLink({ onOpen }: { onOpen?: () => void } = {}) {
   const url = "https://github.com/The-Nautilus-Society/Argonaut-Cache";
-  return <a className="btn ghost small row gap-xs" href={url} target="_blank" rel="noreferrer"
-    title="Open the public cache repository on GitHub" onClick={(e) => {
-      e.preventDefault();
-      void openUrl(url).catch(() => notify("Could not open the cache repository.", "err"));
-    }}>
+  const icon = <>
     {/* GitHub mark from Primer Octicons (mark-github-16, MIT). */}
     <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
       <path d="M6.766 11.328c-2.063-.25-3.516-1.734-3.516-3.656 0-.781.281-1.625.75-2.188-.203-.515-.172-1.609.063-2.062.625-.078 1.468.25 1.968.703.594-.187 1.219-.281 1.985-.281.765 0 1.39.094 1.953.265.484-.437 1.344-.765 1.969-.687.218.422.25 1.515.046 2.047.5.593.766 1.39.766 2.203 0 1.922-1.453 3.375-3.547 3.64.531.344.89 1.094.89 1.954v1.625c0 .468.391.734.86.547C13.781 14.359 16 11.53 16 8.03 16 3.61 12.406 0 7.984 0 3.563 0 0 3.61 0 8.031a7.88 7.88 0 0 0 5.172 7.422c.422.156.828-.125.828-.547v-1.25c-.219.094-.5.156-.75.156-1.031 0-1.64-.562-2.078-1.609-.172-.422-.36-.672-.719-.719-.187-.015-.25-.093-.25-.187 0-.188.313-.328.625-.328.453 0 .844.281 1.25.86.313.452.64.655 1.031.655s.641-.14 1-.5c.266-.265.47-.5.657-.656"/>
     </svg>
-    Argonaut-Cache ↗
-  </a>;
+  </>;
+  if (onOpen) return <button type="button" className="btn ghost small row gap-xs" aria-haspopup="dialog"
+    title="Repository and contributor access" onClick={onOpen}>{icon} Argonaut-Cache ▾</button>;
+  return <a className="btn ghost small row gap-xs" href={url} target="_blank" rel="noreferrer"
+    title="Open the public cache repository on GitHub" onClick={(e) => {
+      e.preventDefault();
+      void openUrl(url).catch(() => notify("Could not open the cache repository.", "err"));
+    }}>{icon} Argonaut-Cache ↗</a>;
+}
+
+function SiteCoverage({ summary }: { summary?: BooruCoverageSummary }) {
+  return summary ? <CoverageBar cached={BigInt(summary.cachedCount)} missing={BigInt(summary.missingCount)} />
+    : <span className="muted" title="No measured numeric ID span">—</span>;
 }
 
 // These are net count differences, not a set comparison or upload estimate.
@@ -201,8 +210,8 @@ function queueCounts(queue: ContributionQueueStatus) {
   ].filter(Boolean).join(" · ");
 }
 
-function ContributionRows({ queue, local, label, onRetry, retryDisabled, retryPending }: {
-  queue: ContributionQueueStatus; local?: BooruCacheSnapshot | null; label: (site: string) => string;
+function ContributionRows({ queue, local, coverage, label, onRetry, retryDisabled, retryPending }: {
+  queue: ContributionQueueStatus; local?: BooruCacheSnapshot | null; coverage?: BooruCoverageOverview; label: (site: string) => string;
   onRetry: (site: string) => void; retryDisabled: boolean; retryPending: string[];
 }) {
   const waiting = queue.awaiting ?? {};
@@ -210,7 +219,7 @@ function ContributionRows({ queue, local, label, onRetry, retryDisabled, retryPe
   const sites = [...new Set([...(current ? [current] : []), ...Object.keys(waiting), ...queue.remaining, ...Object.keys(queue.results)])];
   return <div className="booru-cache-table-scroll">
     <table className="table small cache-contribution-table">
-      <thead><tr><th scope="col">Site</th><th scope="col">Status</th><th scope="col">Posts / checked</th><th scope="col">Since last upload</th><th scope="col">PR</th></tr></thead>
+      <thead><tr><th scope="col">Site</th><th scope="col">Status</th><th scope="col">Posts / checked</th><th scope="col">Since last upload</th><th scope="col">Coverage</th><th scope="col">PR</th></tr></thead>
       <tbody>{sites.map((site) => {
         const receipt = waiting[site];
         const result = queue.results[site];
@@ -225,6 +234,7 @@ function ContributionRows({ queue, local, label, onRetry, retryDisabled, retryPe
           <td className="muted">{!receipt && !active && result ? <>{number(result.posts)} · {formatRelative(result.checkedAt)}</> : "—"}</td>
           <td className="small"><GrowthCounts current={local?.live ? local.sites[site] ?? emptyCounts : undefined}
             previous={queue.growthBaselines?.[site]?.site} /></td>
+          <td><SiteCoverage summary={coverage?.sites[site]} /></td>
           <td>
             {url && <button type="button" className="btn ghost small" onClick={() => void openUrl(url).catch(() => notify("Could not open the contribution pull request.", "err"))}>Open ↗</button>}
             {!receipt && !active && result?.failed && <button type="button" className="btn small" disabled={retryDisabled || retryPending.includes(site)}
@@ -336,6 +346,18 @@ export function BooruShare({ label, contributorAccess, backgroundFill, creatorPr
     queryKey: statsKey, queryFn: api.booruCacheStats, staleTime: Infinity,
     refetchInterval: (query) => query.state.data?.live ? 10_000 : false,
   });
+  const coverage = useQuery({
+    queryKey: coverageKey, queryFn: () => api.booruCoverageOverview(), staleTime: Infinity,
+    refetchOnWindowFocus: false, refetchOnReconnect: false, retry: false,
+  });
+  const recountCoverage = useMutation({
+    mutationFn: () => api.booruCoverageOverview(true),
+    onSuccess: (value) => qc.setQueryData(coverageKey, value),
+  });
+  const coverageTotals = Object.values(coverage.data?.sites ?? {}).reduce(
+    (sum, site) => ({ cached: sum.cached + BigInt(site.cachedCount), missing: sum.missing + BigInt(site.missingCount) }),
+    { cached: 0n, missing: 0n },
+  );
   const recount = useMutation({
     mutationFn: api.recountBooruCacheStats,
     onSuccess: async (counts) => {
@@ -577,8 +599,19 @@ export function BooruShare({ label, contributorAccess, backgroundFill, creatorPr
         </>}
       </dialog>
       <section className="card booru-share">
-        <div className="row between gap wrap"><h2>Shared repository overview</h2><CacheRepositoryLink /></div>
+        <div className="row between gap wrap"><h2>Shared repository overview</h2>{contributorAccess}</div>
         <p className="small muted">Published repository totals, with your local count difference underneath. Counts can differ without indicating which entries are missing.</p>
+        <div className="row gap wrap small" aria-label="Local cache coverage overview">
+          <strong>Local numeric ID coverage</strong>
+          {coverageTotals.cached > 0n && <CoverageBar cached={coverageTotals.cached} missing={coverageTotals.missing} />}
+          <span className="muted">{coverage.isPending ? "Measuring local cache…" : coverage.data
+            ? `${Object.keys(coverage.data.sites).length} measured sites · ${formatRelative(coverage.data.countedAt)}`
+            : "Coverage unavailable"}</span>
+          <button type="button" className="btn small" disabled={coverage.isFetching || recountCoverage.isPending || busy || recount.isPending}
+            onClick={() => recountCoverage.mutate()}>{recountCoverage.isPending ? "Measuring…" : "Refresh coverage"}</button>
+          {(coverage.isError && !coverage.data || recountCoverage.isError) && <span className="err-text" role="alert">{String(recountCoverage.error ?? coverage.error)}</span>}
+        </div>
+        <p className="small muted">Coverage uses total cached numeric IDs divided by their observed spans, not an average of site percentages or a site's entire library. Missing IDs can be deleted, hidden or unassigned; Only sites supporting numeric gap review are measured. Counts are saved snapshots.</p>
         <div className="booru-cache-stat-grid">
           <article className="booru-cache-stat">
             <h3>Booru cache</h3>
@@ -650,7 +683,6 @@ export function BooruShare({ label, contributorAccess, backgroundFill, creatorPr
           <span className="small muted">Creator profiles first, then every eligible Booru site once. Leaves automatic sharing settings unchanged.</span>
         </div>
         {combinedReceipt && <p className="small" role="status">Creator profile proposal: {combinedReceipt.detail} <a href={combinedReceipt.prUrl} onClick={e => {e.preventDefault();void openUrl(combinedReceipt.prUrl).catch(e => notify(String(e),"err"));}}>Open PR ↗</a></p>}
-        {contributorAccess}
       </section>
       {creatorProfiles(!!combinedBusy || syncProfiles.isPending, setProfileBusy)}
       <section className="card cache-sharing-card">
@@ -719,7 +751,7 @@ export function BooruShare({ label, contributorAccess, backgroundFill, creatorPr
               <details className="cache-contribution-details" open={shareOpen} onToggle={(e) => setShareOpen(e.currentTarget.open)}>
                 <summary>Site-by-site contribution status</summary>
                 <p className="small muted">Growth is measured from the start of each site’s last verified upload. Unknown until a new upload is verified.</p>
-                <ContributionRows queue={queued} local={local} label={(site) => published.get(site)?.label ?? label(site)}
+                <ContributionRows queue={queued} local={local} coverage={coverage.data} label={(site) => published.get(site)?.label ?? label(site)}
                   retryDisabled={!submissionToken.data} retryPending={retryPending}
                   onRetry={async (site) => {
                     if (await ask(`Queue ${published.get(site)?.label ?? label(site)} for retry? The current selection and other submissions stay unchanged.`)) void requestRetry(site);
@@ -744,7 +776,7 @@ export function BooruShare({ label, contributorAccess, backgroundFill, creatorPr
               <table className="table small booru-share-table booru-cache-table">
                 <thead>
                   <tr><th scope="col" rowSpan={2}>Site</th><th scope="colgroup" colSpan={2}>Your cache</th>
-                    <th scope="colgroup" colSpan={2}>Published cache</th><th scope="col" rowSpan={2}>Pack</th><th scope="col" rowSpan={2}>Follow</th></tr>
+                    <th scope="colgroup" colSpan={2}>Published cache</th><th scope="col" rowSpan={2}>Local coverage</th><th scope="col" rowSpan={2}>Pack</th><th scope="col" rowSpan={2}>Follow</th></tr>
                   <tr><th scope="col">Posts</th><th scope="col">Unique files</th><th scope="col">Posts</th><th scope="col">Unique files</th></tr>
                 </thead>
                 <tbody>
@@ -760,6 +792,7 @@ export function BooruShare({ label, contributorAccess, backgroundFill, creatorPr
                       {number(all?.hashCounts?.uniqueFiles)}
                       <div className="small muted">Without usable MD5: {number(all?.hashCounts?.postsWithoutMd5)}</div>
                     </td>
+                    <td>{coverageTotals.cached > 0n ? <CoverageBar cached={coverageTotals.cached} missing={coverageTotals.missing} /> : "—"}</td>
                     <td className="muted">{all ? formatBytes(size(all)) : "—"}</td>
                     <td className="muted">—</td>
                   </tr>
@@ -788,6 +821,7 @@ export function BooruShare({ label, contributorAccess, backgroundFill, creatorPr
                           {number(p?.hashCounts?.uniqueFiles)}
                           <div className="small muted">Without usable MD5: {number(p?.hashCounts?.postsWithoutMd5)}</div>
                         </td>
+                        <td><SiteCoverage summary={coverage.data?.sites[key]} /></td>
                         <td>
                           {!p ? <span className="muted">—</span>
                             : showing === key ? <PackProgress label={name} progress={progress ?? undefined} />
