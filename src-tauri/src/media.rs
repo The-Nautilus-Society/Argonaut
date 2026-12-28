@@ -797,7 +797,7 @@ mod tests {
             .unwrap()
             .get(&url)
             .header("Range", "bytes=2-4")
-            .tracked_send()
+            .send()
             .await
             .unwrap();
         assert_eq!(r.status().as_u16(), 206);
@@ -815,7 +815,7 @@ mod tests {
             .build()
             .unwrap()
             .get(&no_token)
-            .tracked_send()
+            .send()
             .await
             .unwrap();
         assert_eq!(r.status().as_u16(), 404);
