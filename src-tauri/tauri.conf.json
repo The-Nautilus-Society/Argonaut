@@ -32,8 +32,15 @@
     }
   },
   "bundle": {
-    "copyright": "Copyright (c) 2026 CuddleBear92. MIT License.",
-    "license": "MIT",
+    "copyright": "Copyright (c) 2026 CuddleBear92. GNU GPL v3 only.",
+    "license": "GPL-3.0-only",
+    "licenseFile": "../LICENSE",
+    "resources": {
+      "../LICENSE": "licenses/LICENSE",
+      "../LICENSE-MIT-legacy": "licenses/LICENSE-MIT-legacy",
+      "../THIRD_PARTY_NOTICES.txt": "licenses/THIRD_PARTY_NOTICES.txt",
+      "../docs/SOURCE.md": "licenses/SOURCE.md"
+    },
     "active": true,
     "targets": "all",
     "icon": [
