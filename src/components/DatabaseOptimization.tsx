@@ -6,7 +6,7 @@ import type { ActivityJob } from "../lib/api";
 import { StashMascot } from "./StashMascot";
 
 type Layout = { bytes: number; optimized: boolean };
-export type OptimizationProgress = { job: ActivityJob | null; error: string | null; mode?: "optimize" | "backup"; sanitize?: boolean; canChoose?: boolean };
+export type OptimizationProgress = { job: ActivityJob | null; error: string | null; mode?: "optimize" | "backup"; sanitize?: boolean; canChoose?: boolean; backupElapsedSeconds?: number | null; backupAverageSeconds?: number | null; backupSampleCount?: number | null };
 
 const notice = "stashddl.databaseOptimizationNotice.v1";
 const day = 24 * 60 * 60 * 1000;
@@ -147,6 +147,9 @@ export function DatabaseOptimizationScreen({ initial }: { initial: OptimizationP
     catch { setChoice(null); }
   };
   const job = status.job;
+  const elapsed = backup ? status.backupElapsedSeconds ?? (Date.now() - started) / 1000 : (Date.now() - started) / 1000;
+  const average = status.backupAverageSeconds;
+  const samples = status.backupSampleCount ?? 0;
   const phase = job?.detail || "Preparing maintenance";
   const done = job?.done ?? 0;
   useEffect(() => { setSample({ phase, at: Date.now(), done }); }, [phase]);
@@ -173,7 +176,13 @@ export function DatabaseOptimizationScreen({ initial }: { initial: OptimizationP
           : "The Argonaut is locked and offline until this finishes. Your original database is backed up before a verified copy replaces it."}</p>
         <p aria-live="polite">{step ? `Step ${step} of 5 · ` : ""}{phase}</p>
         <progress aria-label={backup ? "Database backup and verification" : "Current optimization step"} max={total || 1} value={total > 0 ? done : undefined} />
-        <p className="muted small">{total > 0 ? `${Math.min(100, Math.floor(done / total * 100))}% ${backup ? "of backup" : "of this step"} · ` : ""}Elapsed: {time((Date.now() - started) / 1000)}{eta != null ? ` · About ${time(eta)} left in this step` : ""}</p>
+        <p className="muted small">{total > 0 ? `${Math.min(100, Math.floor(done / total * 100))}% ${backup ? "of backup" : "of this step"} · ` : ""}Elapsed: {time(elapsed)}{eta != null ? ` · About ${time(eta)} left in this step` : ""}</p>
+        {backup && phase !== "Installing update" && <p className="muted small">
+          {average == null ? "Whole backup ETA: learning from completed backups" : <>
+            {elapsed < average ? `About ${time(average - elapsed)} left for the whole backup` : "Whole backup is taking longer than usual"}
+            {` · Average ${time(average)} (${samples} recent ${samples === 1 ? "backup" : "backups"})`}
+          </>}
+        </p>}
         {backup && status.canChoose && <div className="row gap wrap" style={{ justifyContent: "center" }}>
           <button className="btn" disabled={choice === "cancel"} onClick={() => void choose("cancel")}>
             {choice === "cancel" ? "Cancelling…" : "Cancel update"}

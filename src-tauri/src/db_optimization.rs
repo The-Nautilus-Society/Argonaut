@@ -38,6 +38,9 @@ pub struct Progress {
     mode: &'static str,
     sanitize: bool,
     can_choose: bool,
+    backup_elapsed_seconds: Option<u64>,
+    backup_average_seconds: Option<u64>,
+    backup_sample_count: Option<usize>,
 }
 
 pub(crate) fn optimized(conn: &rusqlite::Connection) -> Result<bool> {
@@ -107,6 +110,9 @@ pub fn database_optimization_progress(app: AppHandle<Rt>) -> Option<Progress> {
             job: activity::jobs().into_iter().find(|j| j.kind == "db-backup"),
             error,
             mode: "backup", sanitize: session.sanitize, can_choose: session.can_choose(),
+            backup_elapsed_seconds: Some(session.elapsed_seconds()),
+            backup_average_seconds: session.average.map(|(seconds, _)| seconds),
+            backup_sample_count: session.average.map(|(_, count)| count),
         });
     }
     let session = app.try_state::<Session>()?;
@@ -116,6 +122,7 @@ pub fn database_optimization_progress(app: AppHandle<Rt>) -> Option<Progress> {
             .into_iter()
             .find(|j| matches!(j.kind.as_str(), "db-optimize" | "booru-export")),
         error, mode: "optimize", sanitize: false, can_choose: false,
+        backup_elapsed_seconds: None, backup_average_seconds: None, backup_sample_count: None,
     })
 }
 

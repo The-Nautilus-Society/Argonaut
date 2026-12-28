@@ -4,6 +4,7 @@ use std::{
     fs,
     io::Write,
     path::Path,
+    time::Instant,
     sync::{
         atomic::{AtomicBool, Ordering::SeqCst},
         Arc,
@@ -24,6 +25,38 @@ use crate::{
 const REQUEST: &str = ".update-backup-request.json";
 const PAYLOAD: &str = ".update-backup-payload";
 const DEFERRED: &str = ".update-backup-deferred";
+const TIMINGS: &str = "update-backup-timings.json";
+
+#[derive(Serialize, Deserialize)]
+struct BackupTiming {
+    archive: String,
+    sanitize: bool,
+    seconds: u64,
+}
+
+fn load_timings(data: &Path) -> Vec<BackupTiming> {
+    fs::read(backup::dir(data).join(TIMINGS))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn recent_average(timings: &[BackupTiming], sanitize: bool) -> Option<(u64, usize)> {
+    let (sum, count) = timings.iter().rev().filter(|t| t.sanitize == sanitize && t.seconds > 0)
+        .take(5).fold((0u128, 0usize), |(sum, count), t| (sum + u128::from(t.seconds), count + 1));
+    (count > 0).then(|| ((sum / count as u128) as u64, count))
+}
+
+fn save_timing(data: &Path, timing: BackupTiming) -> Result<()> {
+    let mut timings = load_timings(data);
+    timings.push(timing);
+    let dir = backup::dir(data);
+    let mut file = tempfile::NamedTempFile::new_in(&dir)?;
+    serde_json::to_writer(file.as_file_mut(), &timings)?;
+    file.as_file().sync_all()?;
+    file.persist(dir.join(TIMINGS)).map_err(|e| e.error)?;
+    Ok(())
+}
 
 #[derive(Serialize, Deserialize)]
 struct Request {
@@ -132,16 +165,24 @@ pub(crate) struct Session {
     stop: Arc<AtomicBool>,
     pub(crate) error: parking_lot::Mutex<Option<String>>,
     pub(crate) sanitize: bool,
+    started: Instant,
+    pub(crate) average: Option<(u64, usize)>,
 }
 
 impl Session {
-    fn new(sanitize: bool) -> Self {
+    fn new(sanitize: bool, average: Option<(u64, usize)>) -> Self {
         Self {
             choice: parking_lot::Mutex::new(Choice::Backup),
             stop: Arc::new(AtomicBool::new(false)),
             error: parking_lot::Mutex::new(None),
             sanitize,
+            started: Instant::now(),
+            average,
         }
+    }
+
+    pub(crate) fn elapsed_seconds(&self) -> u64 {
+        self.started.elapsed().as_secs()
     }
 
     pub(crate) fn can_choose(&self) -> bool {
@@ -198,7 +239,8 @@ pub(crate) fn start(app: &AppHandle<Rt>, data: &Path, portable: bool) -> Result<
     fs::remove_file(&path)?;
     let req: Result<Request> =
         serde_json::from_slice(&file).map_err(|_| Error::other("Invalid staged update request."));
-    app.manage(Session::new(req.as_ref().is_ok_and(|r| r.sanitize)));
+    let sanitize = req.as_ref().is_ok_and(|r| r.sanitize);
+    app.manage(Session::new(sanitize, recent_average(&load_timings(data), sanitize)));
     if !req.as_ref().is_ok_and(|r| r.quiet) {
         crate::tray::show_main(app);
     }
@@ -307,7 +349,7 @@ async fn perform(app: &AppHandle<Rt>, data: &Path, portable: bool, req: Request)
     fs::remove_file(&payload)?;
     let session = app.state::<Session>();
     let stop = session.stop.clone();
-    let data = data.to_owned();
+    let backup_data = data.to_owned();
     let from = req.from.clone();
     let keep = req.keep as usize;
     let threads = req.threads;
@@ -320,7 +362,7 @@ async fn perform(app: &AppHandle<Rt>, data: &Path, portable: bool, req: Request)
         });
         job.progress(0, 100);
         backup::create_cold(
-            &data,
+            &backup_data,
             &from,
             keep,
             threads,
@@ -335,11 +377,23 @@ async fn perform(app: &AppHandle<Rt>, data: &Path, portable: bool, req: Request)
             },
             stop,
         )
-        .map(|_| ())
     })
     .await
     .map_err(|e| Error::other(e.to_string()))?;
-    if !session.finish_backup(result, req.force)? {
+    if let Ok(path) = &result {
+        // Only successful, verified archives contribute to the estimate. Keep
+        // history independently of archive retention; never reopen the live DB.
+        let timing = BackupTiming {
+            archive: path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+            sanitize: req.sanitize,
+            seconds: session.elapsed_seconds().max(1),
+        };
+        log::info!("Offline backup {} completed in {} seconds", timing.archive, timing.seconds);
+        if let Err(e) = save_timing(data, timing) {
+            log::warn!("Could not save backup timing: {e}");
+        }
+    }
+    if !session.finish_backup(result.map(|_| ()), req.force)? {
         app.request_restart();
         return Ok(());
     }
@@ -392,18 +446,36 @@ mod tests {
     }
 
     #[test]
+    fn backup_estimates_use_last_five_successful_timings_of_the_same_mode() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path();
+        fs::create_dir_all(backup::dir(data)).unwrap();
+        assert_eq!(recent_average(&load_timings(data), false), None);
+        for seconds in [100, 10, 20, 30, 40, 50] {
+            save_timing(data, BackupTiming { archive: format!("{seconds}.7z"), sanitize: false, seconds }).unwrap();
+        }
+        save_timing(data, BackupTiming { archive: "sanitized.7z".into(), sanitize: true, seconds: 120 }).unwrap();
+        let timings = load_timings(data);
+        assert_eq!(timings.len(), 7);
+        assert_eq!(recent_average(&timings, false), Some((30, 5)));
+        assert_eq!(recent_average(&timings, true), Some((120, 1)));
+        fs::write(backup::dir(data).join(TIMINGS), "invalid").unwrap();
+        assert_eq!(recent_average(&load_timings(data), false), None);
+    }
+
+    #[test]
     fn maintenance_choices_stop_only_the_current_backup() {
-        let s = Session::new(false);
+        let s = Session::new(false, None);
         assert!(s.choose(true));
         assert!(s.stop.load(SeqCst));
         assert!(s
             .finish_backup(Err(Error::other("skipped")), false)
             .unwrap());
         assert!(!s.choose(false));
-        let next = Session::new(false);
+        let next = Session::new(false, None);
         assert!(next.choose(false));
         assert!(!next.finish_backup(Ok(()), true).unwrap());
-        assert!(Session::new(false)
+        assert!(Session::new(false, None)
             .finish_backup(Err(Error::other("disk full")), false)
             .is_err());
     }
