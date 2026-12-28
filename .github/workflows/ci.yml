@@ -102,7 +102,7 @@ jobs:
           echo "ARGONAUT_7ZIP=$(command -v 7zz)" >> "$GITHUB_ENV"
       - name: Download independent RAR fixtures
         run: python scripts/rar-cli-fixtures.py "${{ runner.temp }}/argonaut-rar-fixtures"
-      - run: cargo test extract::tests:: --locked
+      - run: 'cargo test extract::tests:: --locked'
         env:
           ARGONAUT_RAR_FIXTURES: ${{ runner.temp }}/argonaut-rar-fixtures
         working-directory: src-tauri
