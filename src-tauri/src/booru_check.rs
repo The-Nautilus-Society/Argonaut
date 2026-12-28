@@ -37,6 +37,43 @@ static APP: OnceLock<tauri::AppHandle<Rt>> = OnceLock::new();
 static FILE: OnceLock<PathBuf> = OnceLock::new();
 /// When each booru's window was last opened on its own.
 static REOPENED: LazyLock<Mutex<HashMap<Booru, Instant>>> = LazyLock::new(Default::default);
+/// Manual checks remain actionable after the notice or window is dismissed.
+static NEEDED: LazyLock<Mutex<HashMap<Booru, bool>>> = LazyLock::new(Default::default);
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckNeeded {
+    pub key: String,
+    pub legacy: bool,
+    pub needs_check: bool,
+    pub origin_status: Option<u16>,
+}
+
+pub(crate) fn mark_needed(b: Booru, legacy: bool) {
+    if NEEDED.lock().insert(b, legacy) != Some(legacy) {
+        if let Some(app) = APP.get() { let _ = app.emit("booru-check-needed", b.key()); }
+    }
+}
+
+pub(crate) fn needed() -> Vec<CheckNeeded> {
+    let mut rows: HashMap<_,_> = NEEDED.lock().iter().map(|(b, legacy)| (*b,CheckNeeded { key:b.key().to_owned(), legacy:*legacy, needs_check:true, origin_status:None })).collect();
+    for (b,status) in crate::boorus::origin_statuses() {
+        rows.entry(b).or_insert(CheckNeeded {key:b.key().to_owned(),legacy:false,needs_check:false,origin_status:None}).origin_status=Some(status);
+    }
+    let mut rows:Vec<_> = rows.into_values().collect();
+    rows.sort_by(|a,b| a.key.cmp(&b.key));
+    rows
+}
+
+pub(crate) fn origin_changed(b:Booru) {
+    if let Some(app)=APP.get() {let _=app.emit("booru-check-status",b.key());}
+}
+
+fn clear_needed(b: Booru, legacy: bool) {
+    let mut rows = NEEDED.lock();
+    if rows.get(&b) == Some(&legacy) { rows.remove(&b); }
+}
+
 
 #[derive(Serialize, Deserialize)]
 struct Saved {
@@ -165,6 +202,7 @@ fn merge_cookies(cookies: &mut String, headers: &reqwest::header::HeaderMap) -> 
 /// The booru's browser check came back after the user had passed it: open
 /// its window again on its own (at most every 10 minutes per booru).
 pub fn reopen(b: Booru) {
+    mark_needed(b, false);
     {
         let mut r = REOPENED.lock();
         if r.get(&b).is_some_and(|t| t.elapsed() < Duration::from_secs(10 * 60)) {
@@ -252,28 +290,30 @@ pub fn open(app: &tauri::AppHandle<Rt>, b: Booru, quiet: bool) -> Result<()> {
         std::thread::spawn(move || {
             std::thread::sleep(QUIET_FOR);
             if !fin.load(Ordering::SeqCst) {
-                log::info!("{}: browser check didn't pass by itself; waiting for the user", b.host());
-                crate::boorus::wait_for_check(b);
-                let _ = win.emit("booru-check-waiting", b.key());
+                if crate::boorus::wait_for_check(b) {
+                    log::info!("{}: browser check didn't pass by itself; waiting for the user", b.host());
+                    mark_needed(b, false);
+                    let _ = win.emit("booru-check-waiting", b.key());
+                } else if !fin.swap(true, Ordering::SeqCst) {
+                    // The origin is down; a hidden check cannot fix that.
+                    win.gone();
+                }
             }
         });
     }
     let win = w.clone();
-    let app = app.clone();
     w.on_window_event(move |e| {
         if let WindowEvent::CloseRequested { api, .. } = e {
             if finished.load(Ordering::SeqCst) {
                 return;
             }
-            // Read the cookies before the window goes (off this thread:
-            // reading them here can deadlock on Windows).
+            // Closing is not proof of a successful check. The shared
+            // WebView cookie jar remains available when the user reopens.
             api.prevent_close();
-            let (win, app, url, fin) = (win.clone(), app.clone(), url.clone(), finished.clone());
-            std::thread::spawn(move || {
-                if !fin.swap(true, Ordering::SeqCst) {
-                    finish(&app, &win, &url, b);
-                }
-            });
+            if !finished.swap(true, Ordering::SeqCst) {
+                mark_needed(b, false);
+                win.gone();
+            }
         }
     });
     Ok(())
@@ -327,6 +367,7 @@ pub(crate) fn open_legacy_overlay(app: &tauri::AppHandle<Rt>, b: Booru) -> Resul
 }
 
 fn open_overlay(app: &tauri::AppHandle<Rt>, b: Booru, legacy: bool) -> Result<()> {
+    mark_needed(b, legacy);
     let shown = OverlayShown { key: b.key().to_string(), label: b.def().label.to_string(), legacy };
     if let Some((open_b, _, open_legacy)) = *OVERLAY.lock() {
         if open_b == b && open_legacy == legacy && app.get_webview(OVERLAY_LABEL).is_some() {
@@ -433,6 +474,7 @@ pub(crate) async fn verify_legacy_overlay(app: &tauri::AppHandle<Rt>) -> Result<
     *LEGACY_SESSION.lock() = Some((header, window_user_agent()));
     save(&SESSIONS.lock());
     crate::boorus::stop_resting(b);
+    clear_needed(b, true);
     let _ = app.emit("booru-check-done", b.key());
     view.gone();
     Ok(())
@@ -469,29 +511,14 @@ pub fn overlay_bounds(app: &tauri::AppHandle<Rt>, x: f64, y: f64, w: f64, h: f64
     Ok(())
 }
 
-/// Close the check view, keeping its cookies (off the calling thread:
-/// reading them on the main thread can deadlock on Windows).
-pub fn close_overlay(app: &tauri::AppHandle<Rt>, wait: bool) {
+/// Dismissing a manual check does not authenticate the API or end a cooldown.
+/// The webview's shared browser cookie jar is left alone for reopening.
+pub fn close_overlay(app: &tauri::AppHandle<Rt>, _wait: bool) {
     let Some((b, fin, legacy)) = OVERLAY.lock().take() else { return };
-    let Some(view) = app.get_webview(OVERLAY_LABEL) else { return };
-    if fin.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    if legacy {
-        // Closing without a verified response is cancel, not verification.
-        view.gone();
-        let _ = app.emit("booru-check-overlay-closed", ());
-        return;
-    }
-    let url: tauri::Url = match format!("https://{}/", b.host()).parse() {
-        Ok(u) => u,
-        Err(_) => return view.gone(),
-    };
-    let app = app.clone();
-    let job = std::thread::spawn(move || finish(&app, &view, &url, b));
-    if wait {
-        let _ = job.join();
-    }
+    if fin.swap(true, Ordering::SeqCst) { return; }
+    mark_needed(b, legacy);
+    if let Some(view) = app.get_webview(OVERLAY_LABEL) { view.gone(); }
+    let _ = app.emit("booru-check-overlay-closed", ());
 }
 
 /// Close remote browser views before the paused indicator is final.
@@ -550,7 +577,29 @@ async fn passes(app: &tauri::AppHandle<Rt>, b: Booru, cookies: &str) -> bool {
     };
     let status = res.status().as_u16();
     let body = res.text().await.unwrap_or_default();
-    !matches!(status, 403 | 429 | 503) && !crate::boorus::bot_check(&body)
+    if crate::boorus::note_origin_failure(b, status).is_some() {
+        let _ = app.emit("booru-check-status", b.key());
+        return false;
+    }
+    check_passed(status, b.family() == crate::boorus::Family::Danbooru, &body)
+}
+
+fn check_passed(status: u16, json_api: bool, body: &str) -> bool {
+    (200..300).contains(&status) && !crate::boorus::bot_check(body)
+        && (!json_api || serde_json::from_str::<serde_json::Value>(body).is_ok_and(|v| v.is_array() || v.is_object()))
+}
+
+#[cfg(test)]
+#[test]
+fn origin_timeout_is_not_a_passed_browser_check() {
+    assert!(!check_passed(522, false, "<html>Connection timed out</html>"));
+    assert!(!check_passed(500, false, "<html>Server error</html>"));
+    assert!(!check_passed(200, true, "<html>Maintenance</html>"));
+    assert!(!check_passed(200, false, "<title>Just a moment...</title>"));
+    assert!(check_passed(200, true, "[]"));
+    assert!(check_passed(200, false, "<html>Site</html>"));
+    assert_eq!(crate::boorus::origin_failure_message(522).as_deref(), Some("Origin server connection timed out (HTTP 522)"));
+    assert!(crate::boorus::origin_failure_message(403).is_none());
 }
 
 fn keep_session(b: Booru, header: String) {
@@ -566,11 +615,18 @@ fn keep_session(b: Booru, header: String) {
 /// Keep the window's cookies for the booru, tell the app, close the window.
 fn finish(app: &tauri::AppHandle<Rt>, win: &impl CheckView, url: &tauri::Url, b: Booru) {
     match cookie_header(win, url) {
-        Some(header) => keep_session(b, header),
-        None => log::info!("{}: browser check window closed without cookies", b.host()),
+        Some(header) => {
+            keep_session(b, header);
+            clear_needed(b, false);
+            retry_downloads(app, b);
+            let _ = app.emit("booru-check-done", b.key());
+        }
+        None => {
+            mark_needed(b, false);
+            log::info!("{}: browser check window closed without cookies", b.host());
+            let _ = app.emit("booru-check-overlay-closed", ());
+        }
     }
-    retry_downloads(app, b);
-    let _ = app.emit("booru-check-done", b.key());
     win.gone();
 }
 

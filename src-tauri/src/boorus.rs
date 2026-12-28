@@ -1288,17 +1288,159 @@ static WHY: Lazy<Mutex<HashMap<Booru, String>>> = Lazy::new(Default::default);
 
 /// A booru whose browser check needs the user (a captcha): it rests until
 /// they pass it (the window's end lifts the rest).
-pub fn wait_for_check(b: Booru) {
+pub fn wait_for_check(b: Booru) -> bool {
+    // An outage is not a manual authentication problem. Do not replace the
+    // origin cooldown with the much longer browser-check wait.
+    if origin_wait(b).is_some() {
+        return false;
+    }
     rest(
         b,
         Duration::from_secs(24 * 60 * 60),
         &format!("{} needs you to pass its browser check (e.g. a captcha): use Open browser check when you have a moment", b.host()),
     );
+    true
 }
 
 pub(crate) fn rest(b: Booru, d: Duration, why: &str) {
     NEXT.lock().insert(b, Instant::now() + d);
     WHY.lock().insert(b, why.to_string());
+}
+
+/// Cloudflare origin failures must never be classified as verification pages.
+pub(crate) fn origin_failure_message(status: u16) -> Option<String> {
+    match status {
+        522 => Some("Origin server connection timed out (HTTP 522)".into()),
+        520..=526 => Some(format!("Origin server unavailable (HTTP {status})")),
+        _ => None,
+    }
+}
+
+/// Shared origin outage state for API, downloads and remote media. Cached
+/// data never enters this gate. After the cooldown only one request probes
+/// the origin; success resumes traffic, repeated failure backs off.
+#[derive(Clone)]
+struct OriginOutage {
+    until: Instant,
+    failures: u32,
+    status: u16,
+    probing: Option<Instant>,
+}
+impl OriginOutage {
+    fn probing(&self, now: Instant) -> bool {
+        self.probing.is_some_and(|p|now.saturating_duration_since(p)<Duration::from_secs(60))
+    }
+    fn held(&self,now:Instant) -> bool { self.until>now || self.probing(now) }
+}
+static ORIGIN_OUTAGES: Lazy<Mutex<HashMap<Booru, OriginOutage>>> = Lazy::new(Default::default);
+
+fn origin_delay(failures: u32) -> Duration {
+    Duration::from_secs((600 * (1u64 << failures.saturating_sub(1).min(3))).min(3600))
+}
+
+#[cfg(test)]
+#[test]
+fn origin_backoff_allows_only_one_half_open_request() {
+    let now=Instant::now();
+    let until=now+origin_delay(1);
+    let mut state=OriginOutage{until,failures:1,status:522,probing:None};
+    assert!(state.held(now));
+    assert!(!state.held(until));
+    state.probing=Some(until);
+    assert!(state.held(until));
+    assert!(!state.held(until+Duration::from_secs(60)));
+    assert_eq!(origin_delay(2),Duration::from_secs(1200));
+    assert_eq!(origin_delay(100),Duration::from_secs(3600));
+}
+
+pub(crate) fn origin_wait(b: Booru) -> Option<Duration> {
+    ORIGIN_OUTAGES.lock().get(&b).and_then(|state| {
+        if state.probing(Instant::now()) { Some(Duration::from_secs(30)) }
+        else { let remaining=state.until.saturating_duration_since(Instant::now()); (!remaining.is_zero()).then_some(remaining) }
+    })
+}
+
+pub(crate) fn origin_held_sources() -> Vec<String> {
+    let now=Instant::now();
+    ORIGIN_OUTAGES.lock().iter().filter(|(_,s)| s.held(now)).map(|(b,_)|b.source_key()).collect()
+}
+
+pub(crate) fn origin_statuses() -> Vec<(Booru,u16)> {
+    ORIGIN_OUTAGES.lock().iter().map(|(b,s)|(*b,s.status)).collect()
+}
+
+pub(crate) fn note_origin_failure(b: Booru, status: u16) -> Option<String> {
+    let msg = format!("{}: {}; retrying later", b.host(), origin_failure_message(status)?);
+    let now = Instant::now();
+    let (wait,changed) = {
+        let mut map=ORIGIN_OUTAGES.lock();
+        let state=map.entry(b).or_insert(OriginOutage {until:now,failures:0,status,probing:None});
+        // Responses already in flight during an outage do not each double the cooldown.
+        let changed = state.until<=now || state.probing.is_some() || state.status!=status;
+        if state.until<=now || state.probing.is_some() {
+            state.failures=state.failures.saturating_add(1);
+            state.until=now+origin_delay(state.failures);
+            state.probing=None;
+        }
+        state.status=status;
+        (state.until.saturating_duration_since(now),changed)
+    };
+    rest(b, wait, &msg);
+    if changed {crate::booru_check::origin_changed(b);}
+    Some(msg)
+}
+
+/// A single half-open request, with automatic recovery if cancelled.
+pub(crate) struct OriginRequest { booru: Option<Booru>, probe: Option<Instant> }
+
+pub(crate) fn origin_request(url: &str) -> Result<OriginRequest> {
+    let booru=Booru::for_url(url);
+    let mut probe=None;
+    if let Some(b)=booru {
+        let now=Instant::now();
+        let mut map=ORIGIN_OUTAGES.lock();
+        if let Some(state)=map.get_mut(&b) {
+            if state.held(now) {
+                let secs=state.until.saturating_duration_since(now).as_secs().max(30);
+                return Err(Error::source_limit(Some(secs),format!("{}: {} — waiting before retrying",b.host(),
+                    origin_failure_message(state.status).unwrap_or_else(||"Origin server unavailable".into()))));
+            }
+            state.probing=Some(now);
+            probe=Some(now);
+        }
+    }
+    Ok(OriginRequest{booru,probe})
+}
+
+impl OriginRequest {
+    pub(crate) fn observe(&mut self,status:u16) {
+        let Some(b)=self.booru else {return};
+        if note_origin_failure(b,status).is_some() {self.probe=None;return;}
+        if status<500 {
+            if let Some(probe)=self.probe.take() {
+                let cleared = {
+                    let mut map=ORIGIN_OUTAGES.lock();
+                    if map.get(&b).is_some_and(|s|s.probing==Some(probe)) {map.remove(&b);true} else {false}
+                };
+                if cleared {
+                    // Keep the ordinary request pacing reservation, not the stale reason.
+                    let mut why=WHY.lock();
+                    if why.get(&b).is_some_and(|v|v.contains("Origin server")) {why.remove(&b);}
+                    drop(why);
+                    crate::booru_check::origin_changed(b);
+                }
+            }
+        }
+        // A non-origin 5xx on the trial still did not demonstrate recovery;
+        // the Drop path below keeps the outage in place.
+    }
+}
+impl Drop for OriginRequest {
+    fn drop(&mut self) {
+        let (Some(b),Some(probe))=(self.booru,self.probe) else {return};
+        let status=ORIGIN_OUTAGES.lock().get(&b).filter(|s|s.probing==Some(probe)).map(|s|s.status);
+        if let Some(status)=status {let _=note_origin_failure(b,status);}
+    }
 }
 
 /// "{host} is resting (N more minutes): {why}".
@@ -2009,7 +2151,9 @@ async fn send_with_policy(http: &crate::http::Http, b: Booru, req: reqwest::Requ
     }
     let body = res.text().await?;
     crate::activity::received(body.len());
+    if let Some(msg) = note_origin_failure(b, status) { return Err(Error::other(msg)); }
     if bot_check(&body) {
+        crate::booru_check::mark_needed(b, legacy);
         let had = if legacy {
             let had = crate::booru_check::legacy_session().is_some();
             crate::booru_check::forget_legacy();

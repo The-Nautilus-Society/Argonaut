@@ -3129,6 +3129,12 @@ pub async fn open_booru_check(app: tauri::AppHandle<crate::core::Rt>, host: Stri
     }
 }
 
+/// Manual browser checks still needing the user, including dismissed notices.
+#[tauri::command]
+pub fn pending_booru_checks() -> Vec<crate::booru_check::CheckNeeded> {
+    crate::booru_check::needed()
+}
+
 /// Confirm the legacy JSON listing after the user signs in.
 #[tauri::command]
 pub async fn booru_check_verify_legacy(app: tauri::AppHandle<crate::core::Rt>) -> Result<()> {

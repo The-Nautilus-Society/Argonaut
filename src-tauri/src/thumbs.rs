@@ -137,10 +137,12 @@ async fn fetch(core: &Core, url: &str) -> Result<Vec<u8>, StatusCode> {
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?),
         None => None,
     };
+    let mut origin=crate::boorus::origin_request(url).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let req = crate::boorus::Booru::file_request(core.http.client().get(url), url);
     let r = network.run(req.send()).await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    origin.observe(r.status().as_u16());
     if !r.status().is_success() {
         log::debug!("thumbnail {url}: {}", r.status());
         return Err(StatusCode::from_u16(r.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY));

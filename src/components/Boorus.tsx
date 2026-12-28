@@ -44,6 +44,7 @@ import { BooruGapCheck } from "./BooruGapCheck";
 import { BooruGapRanges } from "./BooruGapRanges";
 import { MediaViewer, removeSavedFile, type ViewerItem } from "./MediaViewer";
 import { SavedCredentialField } from "./SavedCredential";
+import { openBooruBrowserCheck, usePendingBooruChecks } from "../lib/booruBrowserCheck";
 
 export { booruIcon };
 
@@ -392,6 +393,7 @@ export function BooruLoginCard({ site: x, account: a, saved, highlighted, set }:
   set: (v: Partial<BooruAccount>) => void;
 }) {
   const row = useRef<HTMLElement>(null);
+  const check = usePendingBooruChecks().data?.find((c) => c.key === x.key);
   useEffect(() => {
     if (!highlighted || !row.current) return;
     row.current.focus({ preventScroll: true });
@@ -445,6 +447,12 @@ export function BooruLoginCard({ site: x, account: a, saved, highlighted, set }:
           </div>
         )}
         {persisted && x.family === "danbooru" && <BooruAccountLine booru={x.key} a={a} />}
+        {a.enabled && (x.browserCheck || check?.needsCheck || check?.originStatus) && (
+          <div className="row gap wrap small">
+            <button className="btn small" type="button" disabled={!!check?.originStatus} title={check?.originStatus ? "Origin unavailable; wait for the automatic retry" : "Open the manual verification window"} onClick={() => openBooruBrowserCheck(x.key, check?.legacy).catch(e => notify(String(e), "err"))}>Open browser check</button>
+            {check?.originStatus ? <><span className="warn-text">Origin unavailable · HTTP {check.originStatus} · Traffic paused</span><button type="button" className="link small" title="Open an independent status checker; only the public site hostname is sent" onClick={() => void openUrl(`https://downforeveryoneorjustme.com/${encodeURIComponent(x.host)}?proto=https`).catch(e => notify(String(e), "err"))}>Check external status ↗</button></> : check?.needsCheck && <span className="warn-text">Manual browser check pending</span>}
+          </div>
+        )}
       </div>
     </section>
   );

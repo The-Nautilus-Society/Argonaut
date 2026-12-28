@@ -6,9 +6,11 @@ import { api, type BooruSite, type HostAccountInfo, type Settings, type SiteInfo
 import { useSites } from "../lib/site";
 import { PASSWORD_LOGIN, useBoorus } from "./Boorus";
 import { useNetworkPause } from "./NetworkPause";
+import { browserCheckError, openBooruBrowserCheck, usePendingBooruChecks, type PendingBooruCheck } from "../lib/booruBrowserCheck";
+import { notify } from "./Toasts";
 
 const CHECK_MS = 30 * 60_000;
-type LoginStatus = { key: string; label: string; tone: RingTone; text: string };
+type LoginStatus = { key: string; label: string; tone: RingTone; text: string; check?: PendingBooruCheck };
 export type LoginStatuses = ReturnType<typeof useLoginStatuses>;
 const byLabel = (a: { label: string }, b: { label: string }) => a.label.localeCompare(b.label);
 
@@ -44,7 +46,9 @@ export async function refreshHostAccount(qc: QueryClient, host: string) {
 function booruCheckMessage(error: unknown) {
   const message = String(error);
   const coolingDown = / is resting for \d+ more minute|: resting \d+ minutes/.test(message);
-  if (message.includes("answered with a browser check (bot protection)")) {
+  const origin = /HTTP (52[0-6])\b/.exec(message)?.[1];
+  if (origin) return `${origin === "522" ? "Origin server timed out" : "Origin server unavailable"} · HTTP ${origin}${coolingDown ? " · Cooling down" : ""}`;
+  if (browserCheckError(error)) {
     return coolingDown ? "Browser check needed · Cooling down" : "Browser check needed";
   }
   return coolingDown ? "Cooling down before retry" : "Couldn’t check sign-in";
@@ -62,6 +66,7 @@ export function useLoginStatuses(settings?: Settings) {
   const accounts = useQuery({ queryKey: ["accounts"], queryFn: api.accounts, staleTime: 60_000 });
   const hosts = useHostAccounts(settings);
   const { sites: boorus } = useBoorus();
+  const pending = usePendingBooruChecks();
   const mirror = settings ? loginSites(sites.data ?? [], settings) : [];
   const enabledBoorus = settings ? loginBoorus(boorus, settings) : [];
   const signedInUser = (id: string) => accounts.data?.find((a) => a.site === id)?.username;
@@ -90,7 +95,7 @@ export function useLoginStatuses(settings?: Settings) {
   const rows: LoginStatus[] = [];
   const retryChecks: (() => Promise<unknown>)[] = [];
   if (accounts.isError && !accounts.isFetching) retryChecks.push(() => accounts.refetch());
-  const add = (key: string, label: string, tone: RingTone, text: string) => rows.push({ key, label, tone, text });
+  const add = (key: string, label: string, tone: RingTone, text: string, check?: PendingBooruCheck) => rows.push({ key, label, tone, text, check });
   mirror.forEach((s, i) => {
     const key = `site:${s.id}`;
     if (accounts.isError) add(key, s.label, "err", "Couldn’t check sign-in");
@@ -106,7 +111,17 @@ export function useLoginStatuses(settings?: Settings) {
   enabledBoorus.forEach((b, i) => {
     const a = settings!.boorus.sites[b.key]!;
     const key = `booru:${b.key}`;
-    if (!a.user || !a.apiKey) {
+    const need = pending.data?.find((c) => c.key === b.key);
+    const errorCheck = browserCheckError(booruChecks[i].error);
+    if (need?.originStatus) {
+      add(key,b.label,"err",booruCheckMessage(`Origin server unavailable (HTTP ${need.originStatus})`) + " · Traffic paused");
+      if (!booruChecks[i].isFetching) retryChecks.push(() => booruChecks[i].refetch());
+    } else if (/HTTP 52[0-6]\b/.test(String(booruChecks[i].error ?? ""))) {
+      add(key, b.label, "err", booruCheckMessage(booruChecks[i].error));
+      if (!booruChecks[i].isFetching) retryChecks.push(() => booruChecks[i].refetch());
+    } else if (need?.needsCheck || errorCheck) {
+      add(key, b.label, "err", errorCheck ? booruCheckMessage(booruChecks[i].error) : "Browser check needed", need ?? { key: b.key, legacy: !!errorCheck?.legacy });
+    } else if (!a.user || !a.apiKey) {
       if (b.needsAccount) add(key, b.label, "err", "Sign-in required");
       else add(key, b.label, "warn", "Not signed in");
     } else if (booruChecks[i].isError) {
@@ -117,6 +132,14 @@ export function useLoginStatuses(settings?: Settings) {
     else add(key, b.label, "ok", "");
   });
   if (settings) {
+    // No-account boorus may still need browser verification.
+    for (const b of boorus) {
+      const need = pending.data?.find((c) => c.key === b.key);
+      if (need && b.noAccount && settings.boorus.sites[b.key]?.enabled) {
+        if (need.originStatus) add(`booru:${b.key}`,b.label,"err",booruCheckMessage(`Origin server unavailable (HTTP ${need.originStatus})`) + " · Traffic paused");
+        else if (need.needsCheck) add(`booru:${b.key}`,b.label,"err","Browser check needed",need);
+      }
+    }
     for (const h of loginHosts(hosts.data ?? [], settings)) {
       if (!h.username) add(`host:${h.host}`, h.label, "warn", h.apiKey ? "No API key" : "Not signed in");
       else if (h.quotaError) {
@@ -146,12 +169,18 @@ export function useLoginStatuses(settings?: Settings) {
     const timer = window.setTimeout(() => retryAfterStartup(), 60_000);
     return () => window.clearTimeout(timer);
   }, []);
-  return { rows: rows.sort(byLabel), retry, retrying, paused, canRetry: retryChecks.length > 0 };
+  const checks = rows.flatMap((row) => row.check ? [row.check] : []);
+  const openCheck = (check: PendingBooruCheck) => {
+    if (!paused) void openBooruBrowserCheck(check.key, check.legacy).catch((e) => notify(String(e), "err"));
+  };
+  // Only a deliberate click opens a remote browser view; never the startup retry.
+  const manualRetry = () => checks.length ? openCheck(checks[0]) : void retry();
+  return { rows: rows.sort(byLabel), manualRetry, openCheck, hasChecks: checks.length > 0, retrying, paused, canRetry: retryChecks.length > 0 };
 }
 
 /** One segment per enabled sign-in, the same status on Home and in the sidebar. */
 export function LoginStatusRing({ status, compact }: { status: LoginStatuses; compact?: boolean }) {
-  const { rows, retry, retrying, paused, canRetry } = status;
+  const { rows, manualRetry, openCheck, hasChecks, retrying, paused, canRetry } = status;
   const id = useId();
   const [anchor, setAnchor] = useState<CSSProperties | null>(null);
   const hideTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -182,25 +211,25 @@ export function LoginStatusRing({ status, compact }: { status: LoginStatuses; co
       <button
         className={`login-ring${compact ? " compact" : ""}`}
         type="button"
-        aria-label={`Sign-ins: ${summary}${canRetry && !paused ? ". Retry failed sign-in checks" : ""}`}
+        aria-label={`Sign-ins: ${summary}${!paused && hasChecks ? ". Open pending browser check" : canRetry && !paused ? ". Retry failed sign-in checks" : ""}`}
         aria-expanded={!!anchor}
         aria-controls={anchor ? id : undefined}
         onMouseEnter={(e) => show(e.currentTarget)}
         onMouseLeave={(e) => { if (!e.currentTarget.matches(":focus-visible")) hideSoon(); }}
         onFocus={(e) => { if (e.currentTarget.matches(":focus-visible")) show(e.currentTarget); }}
-        onBlur={() => setAnchor(null)}
-        onClick={(e) => { show(e.currentTarget); void retry(); }}
+        onBlur={(e) => { if (!document.getElementById(id)?.contains(e.relatedTarget as Node | null)) setAnchor(null); }}
+        onClick={(e) => { show(e.currentTarget); manualRetry(); }}
         onKeyDown={(e) => { if (e.key === "Escape" && anchor) { e.stopPropagation(); setAnchor(null); } }}
       >
         <Ring segments={segments} size={compact ? 16 : 28} />
         <span>Sign-ins</span>
       </button>
       {anchor && createPortal(
-        <section id={id} aria-label="Sign-in details" className="login-ring-pop" style={anchor} onMouseEnter={stopHiding} onMouseLeave={hideSoon}>
+        <section id={id} aria-label="Sign-in details" className="login-ring-pop" style={anchor} onMouseEnter={stopHiding} onFocus={stopHiding} onMouseLeave={hideSoon}>
           <strong>Sign-in status</strong>
           <div className="muted small" aria-live="polite">{summary}
             {retrying ? " · Retrying failed checks…" : paused && exceptions.length ? " · Network paused"
-              : canRetry ? " · Click Sign-ins to retry" : ""}
+              : hasChecks ? " · Click Sign-ins to open browser check" : canRetry ? " · Click Sign-ins to retry" : ""}
           </div>
           {!!exceptions.length && (
             <ul>
@@ -209,6 +238,7 @@ export function LoginStatusRing({ status, compact }: { status: LoginStatuses; co
                   <span className={`login-dot ${r.tone}`} aria-hidden="true" />
                   <b>{r.label}</b>
                   <span className="muted small">{r.text}</span>
+                  {r.check && <button type="button" className="btn small" disabled={paused} onClick={() => { openCheck(r.check!); setAnchor(null); }}>Open browser check</button>}
                 </li>
               ))}
             </ul>

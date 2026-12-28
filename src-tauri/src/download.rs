@@ -316,6 +316,7 @@ fn fill_slots(core: &Arc<Core>) -> Result<Option<Duration>> {
         wait = w;
         // Sources on hold, or switched off in the settings.
         let mut skip = core.holds.held();
+        skip.extend(crate::boorus::origin_held_sources());
         skip.extend(s.disabled_sources.iter().cloned());
         // Synchronize with the UI pause action: once it returns, no fresh
         // claim can start on the paused source. Running downloads drain.
@@ -1392,15 +1393,23 @@ async fn open_stream(core: &Core, url: &str, start: u64) -> Result<reqwest::Resp
     let mut last = String::new();
     let candidates = candidate_urls(core, url);
     for (i, u) in candidates.iter().enumerate() {
+        let mut origin=crate::boorus::origin_request(u)?;
         let mut req = crate::boorus::Booru::file_request(core.http.dl_client().get(u), u);
         if start > 0 {
             req = req.header(RANGE, format!("bytes={start}-"));
         }
         match req.send().await {
+            Ok(r) if crate::boorus::origin_failure_message(r.status().as_u16()).is_some() && crate::boorus::Booru::for_url(u).is_some() => {
+                origin.observe(r.status().as_u16());
+                let wait=crate::boorus::Booru::for_url(u).and_then(crate::boorus::origin_wait).map(|d|d.as_secs().max(1));
+                return Err(Error::source_limit(wait,format!("{}: {}", host_of(u), crate::boorus::origin_failure_message(r.status().as_u16()).unwrap_or_default())));
+            }
             Ok(r) if is_outage_status(r.status().as_u16()) => {
+                origin.observe(r.status().as_u16());
                 last = format!("{} answered {}", host_of(u), r.status());
             }
             Ok(r) => {
+                origin.observe(r.status().as_u16());
                 if i > 0 {
                     log::info!("download fell back to {}", host_of(u));
                 }

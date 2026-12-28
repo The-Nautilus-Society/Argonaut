@@ -496,6 +496,7 @@ pub fn run() {
             commands::queue_booru_browse,
             commands::booru_tag_suggestions,
             commands::open_booru_check,
+            commands::pending_booru_checks,
             commands::booru_check_verify_legacy,
             commands::open_gofile_window,
             commands::gofile_post_links,

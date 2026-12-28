@@ -627,6 +627,9 @@ async fn relay_request(
     if let Some(range) = &req.range {
         r = r.header(reqwest::header::RANGE, range);
     }
+    let Ok(mut origin)=crate::boorus::origin_request(url) else {
+        return simple(w, "503 Origin server temporarily unavailable", "").await;
+    };
     let resp = match r.send().await {
         Ok(resp) => resp,
         Err(e) => {
@@ -635,6 +638,7 @@ async fn relay_request(
         }
     };
     let status = resp.status();
+    origin.observe(status.as_u16());
     let mut headers = format!(
         "HTTP/1.1 {} {}\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\n",
         status.as_u16(),

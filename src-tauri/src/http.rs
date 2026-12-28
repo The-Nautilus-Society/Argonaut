@@ -271,8 +271,10 @@ impl Http {
 
     /// For callers that do not use the site API's retry policy.
     pub(crate) async fn send(&self, req: RequestBuilder) -> Result<ApiResponse<'_>> {
+        let mut origin = crate::boorus::origin_request(&req.try_clone().and_then(|r|r.build().ok()).map(|r|r.url().to_string()).unwrap_or_default())?;
         let mut lease = self.network.enter()?;
         let response = lease.run(req.send()).await??;
+        origin.observe(response.status().as_u16());
         Ok(ApiResponse { lease, response })
     }
 

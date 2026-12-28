@@ -165,6 +165,8 @@ export interface BooruSite {
   needsAccount: boolean;
   /** No account fields (the API takes none). */
   noAccount: boolean;
+  /** Browser verification is known to be required on this site. */
+  browserCheck?: boolean;
   /** Tiny thumbnails: cards can show its samples instead (setting). */
   smallThumbs?: boolean;
   userLabel: string | null;

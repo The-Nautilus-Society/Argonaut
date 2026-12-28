@@ -3,6 +3,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { useTauriEvent } from "../lib/events";
 import { useBoorus } from "./Boorus";
 import { notify } from "./Toasts";
+import { useQueryClient } from "@tanstack/react-query";
+import { openBooruBrowserCheck, usePendingBooruChecks } from "../lib/booruBrowserCheck";
 
 /**
  * Boorus whose browser check didn't pass by itself (a captcha): a quiet
@@ -11,18 +13,30 @@ import { notify } from "./Toasts";
  */
 export function BooruCheckWaiting() {
   const { label } = useBoorus();
+  const qc = useQueryClient();
+  const checks = usePendingBooruChecks();
   const [waiting, setWaiting] = useState<string[]>([]);
   useTauriEvent<string>("booru-check-waiting", (k) => setWaiting((w) => (w.includes(k) ? w : [...w, k])));
-  useTauriEvent<string>("booru-check-done", (k) => setWaiting((w) => w.filter((x) => x !== k)));
-  if (!waiting.length) return null;
+  useTauriEvent<string>("booru-check-needed", () => void qc.invalidateQueries({ queryKey: ["pendingBooruChecks"] }));
+  useTauriEvent<string>("booru-check-status", (k) => {
+    void qc.invalidateQueries({ queryKey: ["pendingBooruChecks"] });
+    void qc.invalidateQueries({ queryKey: ["booruAccount", k] });
+  });
+  useTauriEvent<string>("booru-check-done", (k) => {
+    setWaiting((w) => w.filter((x) => x !== k));
+    void qc.invalidateQueries({ queryKey: ["pendingBooruChecks"] });
+    void qc.invalidateQueries({ queryKey: ["booruAccount", k] });
+  });
+  const visible = waiting.filter((k) => !checks.data?.some((c) => c.key === k && c.originStatus));
+  if (!visible.length) return null;
   return (
     <div className="booru-check-waiting">
-      {waiting.map((k) => (
+      {visible.map((k) => (
         <div key={k} className="row gap">
           <span className="small">{label(k)} needs you to pass its browser check</span>
           <button
             className="btn small"
-            onClick={() => invoke("open_booru_check", { host: k }).catch((e) => notify(String(e), "err"))}
+            onClick={() => openBooruBrowserCheck(k, checks.data?.find((c) => c.key === k)?.legacy ?? false).catch((e) => notify(String(e), "err"))}
           >
             Open
           </button>
