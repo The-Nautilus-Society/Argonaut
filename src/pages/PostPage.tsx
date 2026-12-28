@@ -1,6 +1,7 @@
 import { groupSplitParts, splitPart } from "../lib/multipart";
 import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { usePersistent } from "../lib/usePersistent";
+import { useDismissiblePopover } from "../lib/useDismissiblePopover";
 import { ask } from "../lib/ask";
 import { ArchiveGlyph, FileIcon, FolderGlyph } from "../components/FileIcon";
 import { SITE_LABELS } from "../lib/site";
@@ -390,6 +391,8 @@ export function PostPage() {
   // A creator on several sites: the post as all of them have it, unless
   // opened from one site's list (or that site's icon here).
   const location = useLocation();
+  const { open: splitOpen, setOpen: setSplitOpen, box: splitBox } = useDismissiblePopover(true);
+  useEffect(() => setSplitOpen(false), [location.key, setSplitOpen]);
   const opened = location.state as {
     only?: boolean;
     postNav?: PostNav;
@@ -1222,11 +1225,12 @@ export function PostPage() {
             })
           }
         />
-        {linked && siteRow.length > 1 && <details className="small">
-          <summary className="btn ghost">Split post…</summary>
-          <div className="card" style={{position:"absolute",zIndex:20,maxWidth:"min(460px, 85vw)"}}>
+        {linked && siteRow.length > 1 && <div ref={splitBox} className="small" style={{position:"relative"}}>
+          <button type="button" className="btn ghost" aria-expanded={splitOpen} onClick={() => setSplitOpen(!splitOpen)}>▾ Split post…</button>
+          {splitOpen && <div className="card" style={{position:"absolute",zIndex:20,width:"min(460px, 85vw)",maxHeight:"60vh",overflowY:"auto"}}>
             <p className="muted">Keep an individual source as a separate post. Its files and creator links are preserved.</p>
             {siteRow.map((c) => <button key={postCopyKey(c)} className="btn ghost row gap wrap" style={{width:"100%",textAlign:"left"}} onClick={async () => {
+              setSplitOpen(false);
               if (!(await ask("Keep " + (c.title || c.postId) + " (" + c.service + " · " + SITE_LABELS[c.site] + ") as a separate post?"))) return;
               try {
                 await api.separateLinkedPost(c);
@@ -1235,8 +1239,8 @@ export function PostPage() {
                 notify("Post copy separated");
               } catch(e) {notify(String(e),"err");}
             }}><span>{SITE_LABELS[c.site]} · {c.service}<br/>{c.title || "Untitled post"}<br/><span className="muted">{c.published ? formatDateTime(c.published) : "Date unknown"} · ID {c.postId}</span></span></button>)}
-          </div>
-        </details>}
+          </div>}
+        </div>}
         <span className="grow" />
         <div className="row gap">
           {/* The API's "prev" is the newer post. */}
