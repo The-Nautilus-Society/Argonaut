@@ -141,6 +141,7 @@ CREATE TABLE IF NOT EXISTS downloads (
     updated_at      INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS downloads_queue ON downloads (status, priority DESC, id);
+CREATE INDEX IF NOT EXISTS downloads_active_sha ON downloads (sha256 COLLATE NOCASE) WHERE status='active' AND sha256 IS NOT NULL;
 CREATE TABLE IF NOT EXISTS archive_download_requests (
     download_id INTEGER PRIMARY KEY REFERENCES downloads(id) ON DELETE CASCADE,
     staging TEXT

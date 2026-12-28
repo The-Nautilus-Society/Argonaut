@@ -8,7 +8,7 @@ import { api, hasTag, isDm, isTextOnly, ref, uniquePages, postCopy, postCopyKey,
 import { usePersistent } from "../lib/usePersistent";
 import { creatorPath, isSiteId, SITE_LABELS, siteUrl, useSite } from "../lib/site";
 import { ask } from "../lib/ask";
-import { formatBytes, formatDate, formatRelative } from "../lib/media";
+import { formatBytes, formatDate, formatDateTime, formatRelative } from "../lib/media";
 import { Thumb } from "../components/Thumb";
 import { PostCard } from "../components/PostCard";
 import { InfiniteSentinel } from "../components/InfiniteSentinel";
@@ -21,6 +21,7 @@ import { BooruFollowButton, BooruGallery, BooruLibraryCard, CreatorBooruCircles,
 import { appPageLink, usePageLink } from "../lib/clipboard";
 import { notify } from "../components/Toasts";
 import { usePostStates } from "./usePostStates";
+import { linkedOverlap } from "../lib/linkedOverlap";
 import { refreshCreatorState, useCreatorMenu } from "../components/CreatorMenu";
 import { useQueryClient } from "@tanstack/react-query";
 import { HideMenu } from "../components/HideMenu";
@@ -230,6 +231,9 @@ export function CreatorPage() {
     }
     return items;
   })() : uniquePages<Post>(matchingPages, (p) => p.id);
+  const overlap = linked && !downloadedOnly
+    ? linkedOverlap(onlineItems.map((p) => (p as MergedPost).copies ?? [postCopy(p)]))
+    : [];
   // Which sites a listed post is on (merged list): the shown copy first.
   // A post met again on a later page (its dates differ by site) adds its
   // sites to the first listing.
@@ -648,6 +652,14 @@ export function CreatorPage() {
           {mergedErrors.length > 0 && <span className="err-text"> · Not reached: {mergedErrors.join("; ")}</span>}
         </div>
       )}
+      {overlap.length > 0 && <div className="muted small pad-s" title="Unique platform post IDs in the loaded gallery and its matched cached copies. Search and tag filters affect the sample. More matches may appear as pages load.">
+        <div>Linked overlap · Loaded/cached sample, not the whole library · Updated {formatDateTime(mergedPosts.dataUpdatedAt / 1000)}</div>
+        <div className="row gap wrap">
+          {overlap.map(({a,b}) => <span key={a.service + ":" + b.service} className="badge">
+            {a.service} {a.matched.toLocaleString()}/{a.sampled.toLocaleString()} ({Math.round(a.matched / a.sampled * 100)}%) ↔ {b.service} {b.matched.toLocaleString()}/{b.sampled.toLocaleString()} ({Math.round(b.matched / b.sampled * 100)}%)
+          </span>)}
+        </div>
+      </div>}
       {active.isLoading && <div className="muted pad"><span className="spinner" /> Loading posts…</div>}
       {downloadedOnly && libPosts.data && (
         <div className="muted small pad-s">{(libPosts.data.pages[0]?.total ?? 0).toLocaleString()} posts with files on disk</div>

@@ -24,6 +24,7 @@ use crate::sites::SiteId;
 use parking_lot::Mutex;
 
 const MAX_ATTEMPTS: i64 = 6;
+const CROSS_FALLBACK: &str = "Exact linked-post fallback:";
 /// Outages (servers unreachable) are retried for about a day before failing.
 const MAX_OUTAGE_ATTEMPTS: i64 = 60;
 /// Kemono-family file mirrors, tried in turn when a server doesn't answer.
@@ -49,6 +50,8 @@ struct Job {
     /// The site whose copy of the post this file comes from, when not the
     /// post's own (load sharing); `url` is that copy's then.
     via: Option<String>,
+    via_post: Option<crate::cross_posts::PostRef>,
+    prefer_cross: bool,
 }
 
 impl Job {
@@ -480,7 +483,17 @@ fn claim_next(
                  WHERE l.site = d.site AND l.service = d.service AND l.creator_id = d.creator_id
                    AND m.service = d.service AND m.post_id = d.post_id
                    AND m.file_key IN (COALESCE(lower(d.sha256), 'name:' || lower(trim(d.name))), unhex(lower(d.sha256)))
-                   AND m.site IN ({o})))",
+                   AND m.site IN ({o})) OR EXISTS (
+                 SELECT 1 FROM cross_post_matches g JOIN json_each(g.members) r
+                 JOIN file_mirrors m ON m.site=json_extract(r.value,'$.site')
+                   AND m.service=json_extract(r.value,'$.service')
+                   AND m.creator_id=json_extract(r.value,'$.creatorId')
+                   AND m.post_id=json_extract(r.value,'$.postId')
+                 WHERE g.source=json_object('site',d.site,'service',d.service,'creatorId',d.creator_id,'postId',d.post_id)
+                   AND m.site<>d.site AND m.site IN ({o})
+                   AND m.file_key IN (CASE WHEN length(d.sha256)=64 THEN lower(d.sha256)
+                                             WHEN length(d.md5)=32 THEN 'md5:' || lower(d.md5) END,
+                                      unhex(lower(d.sha256)))))",
             b = quoted(&mut shut.iter().copied()),
             o = list(&mut open.iter().copied())
         )
@@ -500,7 +513,8 @@ fn claim_next(
     let (id, via) = 'found: loop {
         let mut stmt = conn.prepare_cached(&format!(
             "SELECT d.id, d.url, d.site, d.service, d.creator_id, d.post_id, d.sha256, d.name, d.md5,
-                    EXISTS(SELECT 1 FROM archive_download_requests ar WHERE ar.download_id = d.id)
+                    EXISTS(SELECT 1 FROM archive_download_requests ar WHERE ar.download_id = d.id),
+                    COALESCE(d.error LIKE 'Exact linked-post fallback:%',0)
              FROM downloads d
              WHERE d.status = 'queued' AND d.next_attempt_at <= ?1{cond}{exclude_paused}
                AND (d.quality IS NOT 'preview' OR NOT EXISTS (
@@ -524,6 +538,7 @@ fn claim_next(
             String,
             Option<String>,
             bool,
+            bool,
         );
         let rows: Vec<Cand> = stmt
             .query_map(params![now(), page, offset], |r| {
@@ -538,10 +553,11 @@ fn claim_next(
                     r.get(7)?,
                     r.get(8)?,
                     r.get(9)?,
+                    r.get(10)?,
                 ))
             })?
             .collect::<std::result::Result<_, _>>()?;
-        for (id, url, site, service, creator_id, post_id, sha, name, md5, extract_after) in &rows {
+        for (id, url, site, service, creator_id, post_id, sha, name, md5, extract_after, prefer_cross) in &rows {
             // Resume queues the row before its cancelled worker has exited.
             if core.active.lock().contains_key(id) {
                 continue;
@@ -567,7 +583,7 @@ fn claim_next(
                 }
                 let own_full = full.contains(&own);
                 if let Some(alt) = md5.as_deref().and_then(|m| other_booru_copy(core, &conn, &own, m, skip, own_full)) {
-                    break 'found (*id, Some(alt));
+                    break 'found (*id, Some((alt.0,alt.1,None)));
                 }
             }
             // A linked file (MEGA, ...) is the same link whichever post has it.
@@ -581,10 +597,11 @@ fn claim_next(
             let own_ok = usable(own);
             // The post's own site when it's idle and working.
             let own_bad = core.mirrors.is_bad(own);
-            if own_ok && !own_bad && (!share || load(own) == 0.0) {
+            if own_ok && !own_bad && !(*prefer_cross && share) && (!share || load(own) == 0.0) {
                 break 'found (*id, None);
             }
-            let mut options: Vec<(SiteId, Option<String>)> = Vec::new();
+            type Alternate = (String,Option<crate::cross_posts::PostRef>);
+            let mut options: Vec<(SiteId, Option<Alternate>)> = Vec::new();
             if own_ok {
                 options.push((own, None));
             }
@@ -599,9 +616,19 @@ fn claim_next(
                     name,
                 )? {
                     if usable(m) && !core.mirrors.is_bad(m) {
-                        options.push((m, Some(murl)));
+                        options.push((m, Some((murl,None))));
                     }
                 }
+                for alt in usable_cross_mirrors(core,&conn,site,service,creator_id,post_id,sha.as_deref(),md5.as_deref()) {
+                    if usable(alt.origin.site) && !paused.contains(alt.origin.site.as_str()) {
+                        options.push((alt.origin.site,Some((alt.url,Some(alt.origin)))));
+                    }
+                }
+            }
+            // If this job's original URL failed permanently, prefer another
+            // exact cross-post copy even when the original site has capacity.
+            if *prefer_cross && options.iter().any(|(_,u)|u.as_ref().is_some_and(|(_,r)|r.is_some())) {
+                options.retain(|(_,u)|u.as_ref().is_some_and(|(_,r)|r.is_some()));
             }
             // A working mirror rather than the own site's failing servers.
             if own_bad && options.len() > 1 {
@@ -610,7 +637,7 @@ fn claim_next(
             // The least busy; the own site wins ties.
             let best = options.into_iter().fold(
                 None,
-                |best: Option<(SiteId, Option<String>, f64)>, (x, u)| {
+                |best: Option<(SiteId, Option<Alternate>, f64)>, (x, u)| {
                     let l = load(x);
                     match best {
                         Some(b) if b.2 <= l => Some(b),
@@ -619,7 +646,7 @@ fn claim_next(
                 },
             );
             if let Some((x, u, _)) = best {
-                break 'found (*id, u.map(|u| (x.as_str().to_string(), u)));
+                break 'found (*id, u.map(|(u,origin)| (x.as_str().to_string(), u, origin)));
             }
         }
         if (rows.len() as i64) < page {
@@ -627,14 +654,15 @@ fn claim_next(
         }
         offset += page;
     };
-    let via_site = via.as_ref().map(|(x, _)| x.as_str());
+    let via_site = via.as_ref().map(|(x, _, _)| x.as_str());
     let job = conn
         .query_row(
             "UPDATE downloads SET status = 'active', updated_at = ?1, via = ?3
              WHERE id = ?2 AND status = 'queued'
              RETURNING id, url, dest, sha256, attempts, site, service, creator_id, post_id, name, md5, preserve_existing,
                 EXISTS(SELECT 1 FROM archive_download_requests ar WHERE ar.download_id = downloads.id),
-                (SELECT staging FROM archive_download_requests WHERE download_id = downloads.id)",
+                (SELECT staging FROM archive_download_requests WHERE download_id = downloads.id),
+                COALESCE(error LIKE 'Exact linked-post fallback:%',0)",
             params![now(), id, via_site],
             |r| {
                 Ok(Job {
@@ -653,14 +681,17 @@ fn claim_next(
                     extract_after: r.get(12)?,
                     archive_stage: r.get::<_, Option<String>>(13)?.map(PathBuf::from),
                     via: None,
+                    via_post: None,
+                    prefer_cross:r.get(14)?,
                 })
             },
         )
         .optional()?;
     let job = job.map(|mut j| {
-        if let Some((x, u)) = via {
+        if let Some((x, u, origin)) = via {
             log::info!("download {}: from {} (load sharing)", j.id, source_label(&x));
             j.via = Some(x);
+            j.via_post = origin;
             j.url = u;
         }
         j
@@ -669,6 +700,15 @@ fn claim_next(
         emit_status(core, j.id);
     }
     Ok(job)
+}
+
+fn usable_cross_mirrors(core:&Core,conn:&crate::db::Conn,site:&str,service:&str,creator_id:&str,post_id:&str,
+    sha:Option<&str>,md5:Option<&str>) -> Vec<crate::mirrors::CrossMirror> {
+    let settings=core.settings();
+    crate::mirrors::cross_mirrors_of(conn,site,service,creator_id,post_id,sha,md5)
+        .unwrap_or_default().into_iter().filter(|m|settings.service_enabled(m.origin.site,&m.origin.service)
+            && !core.is_blacklisted(m.origin.site,&m.origin.service,&m.origin.creator_id)
+            && !core.mirrors.is_bad(m.origin.site)).collect()
 }
 
 /// A site's or booru's name, from its key ("kemono", "booru-gelbooru").
@@ -946,7 +986,10 @@ fn finish(core: &Arc<Core>, job: &Job, result: Result<bool>, cancelled: bool) ->
                     core.mirrors.set_health(site, false, e.to_string(), false);
                     core.emit_health();
                 }
-                (_, Ok(_)) => crate::mirrors::forget(&conn, &job.url, via, &job.service, &job.post_id, job.sha256.as_deref(), &job.name),
+                (_, Ok(_)) => {
+                    if let Some(origin)=&job.via_post { crate::mirrors::forget_cross_copy(&conn,origin,&job.url); }
+                    else {crate::mirrors::forget(&conn, &job.url, via, &job.service, &job.post_id, job.sha256.as_deref(), &job.name);}
+                }
                 _ => {} // Booru alternates are not file_mirrors rows.
             }
             log::info!(
@@ -955,7 +998,7 @@ fn finish(core: &Arc<Core>, job: &Job, result: Result<bool>, cancelled: bool) ->
             );
             conn.execute(
                 "UPDATE downloads SET status = 'queued', error = ?2, via = NULL, next_attempt_at = 0, updated_at = ?3 WHERE id = ?1 AND status = 'active'",
-                params![job.id, format!("{label}'s copy failed ({e}); trying elsewhere."), now()],
+                params![job.id, format!("{}{label}'s copy failed ({e}); trying elsewhere.",if job.via_post.is_some() {"Exact linked-post fallback: "} else {""}), now()],
             )?;
         }
         Err(e) => {
@@ -996,6 +1039,14 @@ fn finish(core: &Arc<Core>, job: &Job, result: Result<bool>, cancelled: bool) ->
                         now()
                     ],
                 )?;
+            } else if !job.extract_after && !job.prefer_cross && core.settings().share_download_load
+                && (outage || permanent || e.to_string().starts_with("checksum mismatch"))
+                && !usable_cross_mirrors(core,&conn,&job.site,&job.service,&job.creator_id,&job.post_id,job.sha256.as_deref(),job.md5.as_deref()).is_empty()
+            {
+                conn.execute(
+                    "UPDATE downloads SET status='queued',error=?2,attempts=?3,via=NULL,next_attempt_at=0,updated_at=?4
+                     WHERE id=?1 AND status='active'",
+                    params![job.id,format!("{CROSS_FALLBACK} {e}; trying a verified matching digest on another source."),attempts,now()])?;
             } else if outage && attempts < MAX_OUTAGE_ATTEMPTS {
                 // Keep it queued and check back every so often; it resumes by
                 // itself once the servers are back. With a copy on another
@@ -3162,6 +3213,71 @@ mod tests {
         let job = claim_next(&core, &["cumst"], &[], &empty, &full).unwrap().unwrap();
         assert!(job.via.is_none());
         assert_eq!(job.source(), "mega");
+    }
+
+    #[test]
+    fn linked_post_fallback_uses_exact_digest_and_real_source_and_respects_pauses() {
+        use super::*;
+        use crate::{sites::{Post,MediaFile,MediaKind},cross_posts::PostRef};
+        let tmp=tempfile::tempdir().unwrap();
+        let app=tauri::test::mock_app();
+        let db=crate::db::Db::open(&tmp.path().join("test.db")).unwrap();
+        let mut settings=crate::settings::Settings::default();
+        settings.share_download_load=true;
+        settings.disabled_sites.retain(|s|s!="pawchive" && s!="kemono");
+        let core=Core::new(app.handle().clone(),db.clone(),Arc::new(crate::http::Http::new(db.clone()).unwrap()),settings,crate::storage::Dirs::for_test(tmp.path()));
+        let sha="a".repeat(64);
+        let md5="b".repeat(32);
+        let post=|site:SiteId,service:&str,id:&str,url:&str| Post {
+            site,service:service.into(),creator_id:format!("{service}-creator"),creator_name:None,id:id.into(),
+            title:"Synthetic cross-post".into(),text:String::new(),html:None,published:100,added:100,edited:None,
+            files:vec![MediaFile{url:url.into(),preview_only:false,alternates:vec![],name:"different-name.png".into(),
+                kind:MediaKind::Image,thumb_url:None,thumbhash:None,sha256:Some(sha.clone()),md5:Some(md5.clone()),
+                uploaded:None,size:Some(123),width:None,height:None,duration_ms:None}],
+            tags:vec![],is_detail:true,prev_id:None,next_id:None,cover_url:None,unlisted_files:0,
+            links:vec![],passwords:vec![],skipped:vec![],versions:vec![],auto_tags:None,embed:None,revisions:vec![],preview:None,
+        };
+        let a=post(SiteId::Pawchive,"patreon","p1","https://pawchive.pw/data/one.png");
+        let b=post(SiteId::Kemono,"subscribestar","s9","https://kemono.cr/data/two.png");
+        core.store_post_data(&a).unwrap();
+        core.store_post_data(&b).unwrap();
+        let ar=PostRef::from(&a);let br=PostRef::from(&b);
+        let conn=db.conn().unwrap();
+        for r in [&ar,&br] {
+            conn.execute("INSERT INTO account_groups(service,creator_id,grp) VALUES (?1,?2,'fixture')",params![r.service,r.creator_id]).unwrap();
+            conn.execute("INSERT INTO cross_post_matches(source,members) VALUES (?1,?2)",params![r.key(),serde_json::to_string(&vec![ar.clone(),br.clone()]).unwrap()]).unwrap();
+        }
+        let candidates=|sha:Option<&str>,md5:Option<&str>|crate::mirrors::cross_mirrors_of(&conn,"pawchive",&a.service,&a.creator_id,&a.id,sha,md5).unwrap();
+        assert_eq!(candidates(Some(&sha),None).len(),1);
+        assert_eq!(candidates(None,Some(&md5)).len(),1);
+        assert!(candidates(Some(&"c".repeat(64)),Some(&md5)).is_empty());
+        assert!(candidates(None,None).is_empty());
+        conn.execute("INSERT INTO downloads(id,site,service,creator_id,creator_name,post_id,url,dest,name,sha256,md5,created_at,updated_at)
+            VALUES (1,'pawchive',?1,?2,'fixture',?3,?4,'one.png','different-name.png',?5,?6,0,0)",params![a.service,a.creator_id,a.id,a.files[0].url,sha,md5]).unwrap();
+        let empty=HashSet::new();
+        let paused=HashSet::from(["pawchive".into()]);
+        assert!(claim_next(&core,&["pawchive"],&["pawchive".into()],&paused,&[]).unwrap().is_none());
+        assert!(claim_next(&core,&["pawchive"],&["kemono".into()],&empty,&[]).unwrap().is_none());
+        let job=claim_next(&core,&["pawchive"],&[],&empty,&[]).unwrap().unwrap();
+        assert_eq!(job.via_post.as_ref(),Some(&br));
+        assert_eq!(job.via.as_deref(),Some("kemono"));
+        assert_eq!(job.service,a.service);
+        assert_eq!(job.post_id,a.id);
+        assert_eq!(job.sha256.as_deref(),Some(sha.as_str()));
+        assert_eq!(job.url,b.files[0].url);
+        conn.execute("UPDATE downloads SET status='queued',error='Exact linked-post fallback: not found' WHERE id=1",[]).unwrap();
+        let job=claim_next(&core,&[],&[],&empty,&[]).unwrap().unwrap();
+        assert_eq!(job.via_post.as_ref(),Some(&br));
+        conn.execute("UPDATE downloads SET status='queued' WHERE id=1",[]).unwrap();
+        conn.execute("INSERT INTO cross_post_separations(source,other) VALUES (?1,?2)",params![ar.key(),br.key()]).unwrap();
+        assert!(candidates(Some(&sha),None).is_empty());
+        assert!(claim_next(&core,&["pawchive"],&[],&empty,&[]).unwrap().is_none());
+        conn.execute("DELETE FROM cross_post_separations",[]).unwrap();
+        conn.execute("DELETE FROM account_groups WHERE service='subscribestar'",[]).unwrap();
+        assert!(candidates(Some(&sha),None).is_empty());
+        crate::mirrors::forget_cross_copy(&conn,&br,&b.files[0].url);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM file_mirrors WHERE service='subscribestar'",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        assert!(conn.query_row("SELECT EXISTS(SELECT 1 FROM file_mirrors WHERE service='patreon')",[],|r|r.get::<_,bool>(0)).unwrap());
     }
 
     #[test]

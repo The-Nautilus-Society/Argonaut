@@ -134,7 +134,11 @@ pub fn record(conn: &r2d2_sqlite::rusqlite::Connection, p: &Post) -> Result<()> 
             .filter(|g| g.name.eq_ignore_ascii_case(&f.name))
             .count()
             > 1;
-        for key in keys(f.sha256.as_deref(), &f.name) {
+        let mut file_keys=keys(f.sha256.as_deref(), &f.name);
+        if let Some(md5)=valid_digest(f.md5.as_deref(),32) {
+            file_keys.push(format!("md5:{}",md5.to_ascii_lowercase()));
+        }
+        for key in file_keys {
             if key.starts_with("name:") {
                 if p.is_preview_attachment(f) {
                     // A legacy name-only entry may have been stored before this
@@ -196,6 +200,90 @@ pub fn mirrors_of(
         }
     }
     Ok(out)
+}
+
+fn valid_digest(value: Option<&str>, len: usize) -> Option<&str> {
+    value.filter(|h|h.len()==len && h.bytes().all(|c|c.is_ascii_hexdigit()) && h.bytes().any(|c|c!=b'0'))
+}
+
+/// Only a strong digest qualifies for a cross-post download alternate.
+/// Prefer SHA-256 wherever the requested bytes have one; MD5-only
+/// candidates are considered only when the requested SHA-256 is unknown.
+fn cross_hash(sha: Option<&str>,md5: Option<&str>) -> Option<String> {
+    valid_digest(sha,64).map(str::to_ascii_lowercase)
+        .or_else(||valid_digest(md5,32).map(|h|format!("md5:{}",h.to_ascii_lowercase())))
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CrossMirror {
+    pub origin: crate::cross_posts::PostRef,
+    pub url: String,
+}
+
+/// Indexed, cached sources from the confirmed local post group. Never
+/// accept name-only candidates or unrelated posts with a coincidental hash.
+/// The original queue identity and its checksum stay unchanged.
+pub(crate) fn cross_mirrors_of(
+    conn: &r2d2_sqlite::rusqlite::Connection,
+    site: &str,service: &str,creator_id: &str,post_id: &str,
+    sha: Option<&str>, md5: Option<&str>,
+) -> Result<Vec<CrossMirror>> {
+    let Some(hash)=cross_hash(sha,md5) else {return Ok(vec![])};
+    let Ok(site_id)=SiteId::parse(site) else {return Ok(vec![])};
+    let origin=crate::cross_posts::PostRef {site:site_id,service:service.into(),creator_id:creator_id.into(),post_id:post_id.into()};
+    let mut stmt=conn.prepare_cached(
+        "SELECT m.site,m.service,m.creator_id,m.post_id,COALESCE(u.url,m.url),p.data
+         FROM cross_post_matches g
+         JOIN json_each(g.members) r
+         JOIN file_mirrors m ON m.site=json_extract(r.value,'$.site')
+              AND m.service=json_extract(r.value,'$.service')
+              AND m.creator_id=json_extract(r.value,'$.creatorId')
+              AND m.post_id=json_extract(r.value,'$.postId')
+         JOIN posts p ON p.site=m.site AND p.service=m.service AND p.creator_id=m.creator_id AND p.id=m.post_id
+         LEFT JOIN mirror_urls u ON typeof(m.url)='blob' AND u.id=CAST(m.url AS INTEGER)
+         WHERE g.source=?1 AND m.site<>?2
+           AND m.file_key IN (?5,unhex(?5))
+           AND NOT EXISTS(SELECT 1 FROM cross_post_separations x WHERE x.source=?1 AND x.other=json(r.value))
+           AND (
+              (m.service=?3 AND EXISTS(SELECT 1 FROM creator_links l
+                    WHERE l.site=?2 AND l.service=?3 AND l.creator_id=?4 AND l.other_site=m.site AND l.other_id=m.creator_id))
+              OR EXISTS(SELECT 1 FROM account_groups a JOIN account_groups b ON a.grp=b.grp
+                  WHERE a.service=?3 AND b.service=m.service
+                    AND (a.creator_id=?4 OR EXISTS(SELECT 1 FROM creator_links l
+                         WHERE l.site=?2 AND l.service=?3 AND l.creator_id=?4 AND l.other_id=a.creator_id))
+                    AND (b.creator_id=m.creator_id OR EXISTS(SELECT 1 FROM creator_links l
+                         WHERE l.site=m.site AND l.service=m.service AND l.creator_id=m.creator_id AND l.other_id=b.creator_id)))
+           )"
+    )?;
+    let rows=stmt.query_map(params![origin.key(),site,service,creator_id,hash],|r|Ok((
+        r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,
+        r.get::<_,String>(4)?,crate::db::json_col::<Post>(r.get(5)?)?
+    )))?;
+    let mut out=Vec::new();
+    for row in rows {
+        let (site,service,creator_id,post_id,url,post)=row?;
+        let Ok(site)=SiteId::parse(&site) else {continue};
+        // A cached index entry can outlive an edited post. Recheck the
+        // actual current file metadata and exclude preview-only copies.
+        if !post.files.iter().any(|f| f.url==url && !post.is_preview_attachment(f)
+            && cross_hash(f.sha256.as_deref(),f.md5.as_deref()).as_deref()==Some(hash.as_str())) {
+            // For MD5-only requested bytes, the other post may additionally
+            // know SHA-256. Its matching MD5 still proves the expected bytes.
+            if !hash.starts_with("md5:") || !post.files.iter().any(|f| f.url==url && !post.is_preview_attachment(f)
+                && valid_digest(f.md5.as_deref(),32).is_some_and(|h|h.eq_ignore_ascii_case(&hash[4..]))) {continue;}
+        }
+        out.push(CrossMirror {origin:crate::cross_posts::PostRef {site,service,creator_id,post_id},url});
+    }
+    Ok(out)
+}
+
+pub(crate) fn forget_cross_copy(conn: &r2d2_sqlite::rusqlite::Connection, source: &crate::cross_posts::PostRef, url: &str) {
+    if let Err(e)=conn.execute(
+        "DELETE FROM file_mirrors WHERE site=?1 AND service=?2 AND creator_id=?3 AND post_id=?4
+         AND COALESCE((SELECT u.url FROM mirror_urls u WHERE typeof(file_mirrors.url)='blob' AND u.id=CAST(file_mirrors.url AS INTEGER)),file_mirrors.url)=?5",
+        params![source.site.as_str(),source.service,source.creator_id,source.post_id,url]) {
+        log::warn!("Could not discard a failed linked-post mirror: {e}");
+    }
 }
 
 /// A copy that didn't work (removed, or not the same file after all).
