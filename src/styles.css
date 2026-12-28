@@ -1589,3 +1589,7 @@ video.kept-version {
 .social-identity-icon[data-social="social:deviantart"] { background:#137252; }
 .social-identity-icon[data-social="social:pixiv"] { background:#0077be; }
 .creator-social-links { margin-top:8px; }
+
+.network-table { width:100%; border-collapse:collapse; font-size:12px; }
+.network-table th,.network-table td { text-align:left; padding:8px; border-bottom:1px solid var(--line); white-space:nowrap; }
+.network-table th { color:var(--muted); font-weight:600; }

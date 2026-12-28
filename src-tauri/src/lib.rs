@@ -62,6 +62,7 @@ mod pdf_images;
 mod mirror_store;
 mod mirrors;
 mod network_gate;
+mod network_usage;
 mod ondisk;
 #[cfg(windows)]
 mod outbound_drag;
@@ -436,6 +437,7 @@ pub fn run() {
             pdf_images::end_pdf_image_export,
             commands::get_settings,
             commands::network_status,
+            commands::network_usage_overview,
             commands::set_network_status,
             commands::save_settings,
             commands::search_creators,

@@ -1,5 +1,5 @@
 import { appCreatorPath } from "../lib/nav";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useLocation, useNavigate } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -93,6 +93,15 @@ function TagChips({ tags, title, onTagSearch, onTagMenuOpen }: {
       window.removeEventListener("keydown", onKey);
     };
   }, [menu]);
+  useLayoutEffect(() => {
+    if (!menu || !menuBox.current) return;
+    const box = menuBox.current;
+    const { width, height } = box.getBoundingClientRect();
+    const left = menu.x + width > window.innerWidth - 8 ? menu.x - width : menu.x;
+    const top = menu.y + height > window.innerHeight - 8 ? menu.y - height : menu.y;
+    box.style.left = `${Math.max(8, Math.min(left, window.innerWidth - width - 8))}px`;
+    box.style.top = `${Math.max(8, Math.min(top, window.innerHeight - height - 8))}px`;
+  }, [menu]);
   const terms = current.split(/\s+/).filter(Boolean);
   return (
     <>
@@ -148,7 +157,7 @@ function TagChips({ tags, title, onTagSearch, onTagMenuOpen }: {
             const excluded = terms.includes(`-${term}`);
             const without = terms.filter((x) => x !== term && x !== `-${term}`);
             return (
-              <div ref={menuBox} className="context-menu" style={{ left: menu.x, top: menu.y }} onClick={(e) => e.stopPropagation()} onContextMenu={(e) => e.preventDefault()}>
+              <div ref={menuBox} className="context-menu" style={{ left: menu.x, top: menu.y, maxWidth: "calc(100vw - 16px)", maxHeight: "calc(100vh - 16px)", overflowY: "auto" }} onClick={(e) => e.stopPropagation()} onContextMenu={(e) => e.preventDefault()}>
                 <button onClick={() => (setMenu(null), searchBoorus(term))}>Search the boorus for {term}</button>
                 {current && !has && (
                   <button onClick={() => (setMenu(null), searchBoorus([...without, term].join(" ")))}>Add to this search</button>

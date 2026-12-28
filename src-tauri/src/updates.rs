@@ -11,6 +11,7 @@
 //! * .deb/.rpm installs are owned by the system package manager, so they only
 //!   get a link to the release page.
 
+use crate::network_usage::TrackedSend;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -289,7 +290,7 @@ async fn install_inner(app: &AppHandle<Rt>, core: &Arc<Core>, selected: Option<s
         }
         if !testing {
             let request = core.http.github_metadata(&format!("https://api.github.com/repos/{REPO}/releases/tags/v{v}"));
-            let response = network.run(request.send()).await??.error_for_status()?;
+            let response = network.run(request.tracked_send()).await??.error_for_status()?;
             let release: serde_json::Value = network.run(response.json()).await??;
             if release["prerelease"] != false || release["draft"] != false {
                 return Err(Error::other("this release is not on the stable channel"));
@@ -495,10 +496,10 @@ async fn portable_signature(
     version: &str,
 ) -> Result<(String, String)> {
     let mut base = format!("{release}/Argonaut_{version}_x64-portable.exe");
-    let mut response = client.get(format!("{base}.sig")).send().await?;
+    let mut response = client.get(format!("{base}.sig")).tracked_send().await?;
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         base = format!("{release}/StashDDL_{version}_x64-portable.exe");
-        response = client.get(format!("{base}.sig")).send().await?;
+        response = client.get(format!("{base}.sig")).tracked_send().await?;
     }
     Ok((base, response.error_for_status()?.text().await?))
 }
@@ -511,7 +512,7 @@ async fn download_portable(app: &AppHandle<Rt>, core: &Core, version: &str) -> R
         .user_agent("StashDDL-updater")
         .build()?;
     let (base, sig) = portable_signature(&client, &release, version).await?;
-    let resp = client.get(&base).send().await?.error_for_status()?;
+    let resp = client.get(&base).tracked_send().await?.error_for_status()?;
     let total = resp.content_length();
     let mut bytes = Vec::with_capacity(total.unwrap_or(0) as usize);
     let mut stream = resp.bytes_stream();

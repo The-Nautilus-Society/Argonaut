@@ -449,7 +449,7 @@ pub(crate) async fn verify_legacy_overlay(app: &tauri::AppHandle<Rt>) -> Result<
         .header(reqwest::header::COOKIE, header.as_str())
         .header(reqwest::header::ACCEPT, "application/json")
         .timeout(Duration::from_secs(20));
-    let response = core.http.send(req).await?;
+    let response = crate::network_usage::scope("Browser verification",core.http.send(req)).await?;
     let status = response.status().as_u16();
     if matches!(status, 429 | 503) {
         *LEGACY_NEXT_PROBE.lock() = Some(Instant::now() + Duration::from_secs(600));
@@ -572,7 +572,7 @@ async fn passes(app: &tauri::AppHandle<Rt>, b: Booru, cookies: &str) -> bool {
         .header(reqwest::header::USER_AGENT, window_user_agent())
         .header(reqwest::header::COOKIE, cookies)
         .timeout(Duration::from_secs(20));
-    let Ok(res) = core.http.send(req).await else {
+    let Ok(res) = crate::network_usage::scope("Browser verification",core.http.send(req)).await else {
         return false;
     };
     let status = res.status().as_u16();

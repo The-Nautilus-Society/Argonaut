@@ -2,6 +2,7 @@
 //! and a SQLite-backed JSON response cache that also serves stale data when
 //! offline.
 
+use crate::network_usage::TrackedSend;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -63,6 +64,7 @@ impl ApiResponse<'_> {
     }
 
     pub(crate) async fn json<T: serde::de::DeserializeOwned>(mut self) -> Result<T> {
+        // Keep reqwest's original decode-error classification for callers.
         Ok(self.lease.run(self.response.json()).await??)
     }
 
@@ -71,7 +73,10 @@ impl ApiResponse<'_> {
     }
 
     pub(crate) async fn text(mut self) -> Result<String> {
-        Ok(self.lease.run(self.response.text()).await??)
+        let host=self.response.url().host_str().unwrap_or("").to_owned();
+        let text=self.lease.run(self.response.text()).await??;
+        crate::network_usage::received(&host,"API / other metadata",text.len());
+        Ok(text)
     }
 
     pub(crate) fn error_for_status(self) -> Result<Self> {
@@ -82,7 +87,9 @@ impl ApiResponse<'_> {
         mut self, expected: u64, mut report: impl FnMut(u64),
     ) -> Result<Vec<u8>> {
         let mut bytes = Vec::new();
+        let host=self.response.url().host_str().unwrap_or("").to_owned();
         while let Some(chunk) = self.lease.run(self.response.chunk()).await?? {
+            crate::network_usage::received(&host,"API / other metadata",chunk.len());
             if (bytes.len() as u64).saturating_add(chunk.len() as u64) > expected {
                 return Err(Error::other("shared cache file exceeds its manifest size"));
             }
@@ -97,7 +104,9 @@ impl ApiResponse<'_> {
 
     pub(crate) async fn bounded_bytes(mut self, limit: usize) -> Result<Vec<u8>> {
         let mut bytes = Vec::new();
+        let host=self.response.url().host_str().unwrap_or("").to_owned();
         while let Some(chunk) = self.lease.run(self.response.chunk()).await?? {
+            crate::network_usage::received(&host,"API / other metadata",chunk.len());
             if chunk.len() > limit.saturating_sub(bytes.len()) {
                 return Err(Error::other("The response exceeds the allowed size."));
             }
@@ -107,7 +116,10 @@ impl ApiResponse<'_> {
     }
 
     pub(crate) async fn bytes(mut self) -> Result<Vec<u8>> {
-        Ok(self.lease.run(self.response.bytes()).await??.to_vec())
+        let host=self.response.url().host_str().unwrap_or("").to_owned();
+        let bytes=self.lease.run(self.response.bytes()).await??;
+        crate::network_usage::received(&host,"API / other metadata",bytes.len());
+        Ok(bytes.to_vec())
     }
 }
 
@@ -273,7 +285,7 @@ impl Http {
     pub(crate) async fn send(&self, req: RequestBuilder) -> Result<ApiResponse<'_>> {
         let mut origin = crate::boorus::origin_request(&req.try_clone().and_then(|r|r.build().ok()).map(|r|r.url().to_string()).unwrap_or_default())?;
         let mut lease = self.network.enter()?;
-        let response = lease.run(req.send()).await??;
+        let response = lease.run(req.tracked_send()).await??;
         origin.observe(response.status().as_u16());
         Ok(ApiResponse { lease, response })
     }
@@ -536,7 +548,7 @@ impl Http {
             if let Some(b) = body {
                 req = req.json(b);
             }
-            let res = lease.run(req.send()).await?;
+            let res = lease.run(req.tracked_send()).await?;
             match res {
                 Ok(response) if response.status().is_success() => {
                     return Ok(ApiResponse { lease, response });
@@ -662,7 +674,7 @@ impl Http {
         let mut headers = self.api_headers(site);
         headers.remove(COOKIE);
         let req = self.client().post(url).headers(headers).json(body);
-        let r = lease.run(req.send()).await??;
+        let r = lease.run(req.tracked_send()).await??;
         if r.status() == StatusCode::UNAUTHORIZED {
             return Err(Error::Unauthorized(site.label().to_string()));
         }

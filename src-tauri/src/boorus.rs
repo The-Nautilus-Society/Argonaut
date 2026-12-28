@@ -1492,6 +1492,12 @@ fn resting_deadline(b: Booru, at: Instant, now: Instant) -> bool {
     at > now + b.pace().max(Duration::from_secs(5))
 }
 
+pub(crate) fn api_cooldowns() -> Vec<(String,u64)> {
+    let now=Instant::now();
+    NEXT.lock().iter().filter(|(b,at)|resting_deadline(**b,**at,now))
+        .map(|(b,at)|(b.source_key(),at.saturating_duration_since(now).as_secs().max(1))).collect()
+}
+
 fn resting(b: Booru) -> bool {
     NEXT.lock().get(&b).is_some_and(|at| resting_deadline(b, *at, Instant::now()))
 }
@@ -5331,7 +5337,7 @@ impl Core {
         let core = self.clone();
         let (service, creator_id) = (service.to_string(), creator_id.to_string());
         tauri::async_runtime::spawn(async move {
-            if let Err(e) = core.sync_booru_follow(&service, &creator_id).await {
+            if let Err(e) = crate::network_usage::scope("Booru follow checks",core.sync_booru_follow(&service, &creator_id)).await {
                 log::warn!("booru follow {service}/{creator_id}: {e}");
             }
         });

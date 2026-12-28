@@ -4,6 +4,7 @@
 //! The UI requests `convertFileSrc(remoteUrl, "thumb")`, so the remote URL
 //! arrives percent-encoded as the request path.
 
+use crate::network_usage::TrackedSend;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -139,7 +140,7 @@ async fn fetch(core: &Core, url: &str) -> Result<Vec<u8>, StatusCode> {
     };
     let mut origin=crate::boorus::origin_request(url).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let req = crate::boorus::Booru::file_request(core.http.client().get(url), url);
-    let r = network.run(req.send()).await
+    let r = network.run(req.tracked_send()).await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         .map_err(|_| StatusCode::BAD_GATEWAY)?;
     origin.observe(r.status().as_u16());
@@ -151,12 +152,14 @@ async fn fetch(core: &Core, url: &str) -> Result<Vec<u8>, StatusCode> {
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
     use futures_util::StreamExt;
+    let body_host=r.url().host_str().unwrap_or("").to_owned();
     let mut stream = r.bytes_stream();
     let mut bytes = Vec::new();
     while let Some(chunk) = network.run(stream.next()).await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)? {
         let chunk = chunk.map_err(|_| StatusCode::BAD_GATEWAY)?;
         crate::activity::received(chunk.len());
+        crate::network_usage::received(&body_host,"Thumbnails",chunk.len());
         if chunk.len() > MAX_BYTES.saturating_sub(bytes.len()) {
             return Err(StatusCode::PAYLOAD_TOO_LARGE);
         }

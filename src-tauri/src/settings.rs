@@ -182,6 +182,8 @@ pub struct Settings {
     /// Per-site request limits chosen by the user (site id -> limits). Sites
     /// not listed use `SiteLimits::default_for`.
     pub site_limits: HashMap<String, SiteLimits>,
+    /// Optional local file-start limits for Boorus and linked file hosts.
+    pub source_limits: HashMap<String, FileRate>,
     /// Put a `stashddl://` link file in each post and creator folder.
     pub write_link_files: bool,
     /// Delete an archive once it was extracted (its folder keeps the post
@@ -267,6 +269,13 @@ impl Default for ProxySettings {
             bypass: "localhost, 127.0.0.1, ::1".into(),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileRate {
+    pub max_files: usize,
+    pub file_gap_ms: u64,
 }
 
 /// How hard StashDDL may hit one site.
@@ -365,6 +374,7 @@ impl Default for Settings {
             auto_follow_backfill: false,
             auto_download_favorite_posts: false,
             site_limits: HashMap::new(),
+            source_limits: HashMap::new(),
             write_link_files: true,
             delete_archives_after_extract: false,
             warm_extracted_thumbnails: false,

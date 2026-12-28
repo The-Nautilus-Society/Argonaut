@@ -15,7 +15,7 @@ pub fn spawn_scheduler(core: Arc<Core>) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_secs(20)).await;
         loop {
-            if let Err(e) = boorus.refresh_due_followed_booru().await {
+            if let Err(e) = crate::network_usage::scope("Followed Booru checks",boorus.refresh_due_followed_booru()).await {
                 log::warn!("followed Booru query refresh: {e}");
             }
             tokio::time::sleep(Duration::from_secs(60)).await;
@@ -29,12 +29,12 @@ pub fn spawn_scheduler(core: Arc<Core>) {
             if !core.http.network.is_paused() {
                 let force = first && core.settings().check_all_on_startup;
                 first = false;
-                run_due(&core, force).await;
+                crate::network_usage::scope("Creator checks",run_due(&core, force)).await;
                 // Match My creators on the other sites, a few at a time.
-                core.link_my_creators(LINK_BATCH).await;
+                crate::network_usage::scope("Linked account checks",core.link_my_creators(LINK_BATCH)).await;
                 // Site favorites/bookmarks, every few hours per logged-in site.
                 for site in core.favorites_due() {
-                    let _ = core.refresh_favorites(site).await;
+                    let _ = crate::network_usage::scope("Favorites",core.refresh_favorites(site)).await;
                 }
             }
             tokio::select! {
@@ -74,6 +74,6 @@ pub async fn run_due(core: &Arc<Core>, force: bool) {
     }
     // Followed creators' booru posts.
     if !core.http.network.is_paused() {
-        core.sync_booru_follows(force).await;
+        crate::network_usage::scope("Booru follow checks",core.sync_booru_follows(force)).await;
     }
 }

@@ -4,6 +4,7 @@
 //! (`source`). The rest (detection, ranking, downloading) is in
 //! `external.rs`.
 
+use crate::network_usage::TrackedSend;
 use std::sync::{Arc, LazyLock};
 
 use base64::Engine;
@@ -235,7 +236,7 @@ async fn submit_password(
     } else {
         c.get(&to).query(&fields)
     };
-    Ok(req.header(REFERER, page_url).send().await?.text().await?)
+    Ok(req.header(REFERER, page_url).tracked_send().await?.text().await?)
 }
 
 /// A browser-like session with its own cookies (bot checks and unlocked
@@ -294,7 +295,7 @@ async fn get_page(http: &Http, url: &str, host: Host) -> Result<String> {
         .client()
         .get(url)
         .header(USER_AGENT, BROWSER_UA)
-        .send()
+        .tracked_send()
         .await?;
     let status = resp.status().as_u16();
     if status == 404 || status == 410 {
@@ -447,7 +448,7 @@ async fn pixhost_page(http: &Http, url: &str) -> Result<String> {
         .get(url)
         .header(USER_AGENT, BROWSER_UA)
         .header(reqwest::header::COOKIE, PIXHOST_COOKIE)
-        .send()
+        .tracked_send()
         .await?;
     match resp.status().as_u16() {
         404 | 410 => Err(removed(Host::Pixhost)),
@@ -499,7 +500,7 @@ async fn pornhub_page(http: &Http, url: &str) -> Result<String> {
         .get(url)
         .header(USER_AGENT, BROWSER_UA)
         .header(reqwest::header::COOKIE, PORNHUB_COOKIE)
-        .send()
+        .tracked_send()
         .await?;
     match resp.status().as_u16() {
         404 | 410 => Err(removed(Host::Pornhub)),
@@ -570,7 +571,7 @@ async fn pornhub_source(http: &Http, link: &str) -> Result<Source> {
             .header(USER_AGENT, BROWSER_UA)
             .header(REFERER, &page_url)
             .header(reqwest::header::COOKIE, PORNHUB_COOKIE)
-            .send()
+            .tracked_send()
             .await?
             .json()
             .await?;
@@ -636,7 +637,7 @@ async fn mediafire_api(http: &Http, path: &str, query: &[(&str, String)]) -> Res
         .get(format!("{MEDIAFIRE}api/1.4/{path}"))
         .query(query)
         .query(&[("response_format", "json")])
-        .send()
+        .tracked_send()
         .await?
         .json()
         .await?;
@@ -904,7 +905,7 @@ async fn bunkr_source(http: &Http, link: &str) -> Result<(Source, String)> {
         .header(REFERER, "https://dl.bunkr.cr/")
         .header("Origin", "https://dl.bunkr.cr")
         .json(&serde_json::json!({ "id": id }))
-        .send()
+        .tracked_send()
         .await?
         .error_for_status()?
         .json()
@@ -927,7 +928,7 @@ async fn bunkr_source(http: &Http, link: &str) -> Result<(Source, String)> {
         .client()
         .get("https://glb-apisign.cdn.cr/sign")
         .query(&[("path", path)])
-        .send()
+        .tracked_send()
         .await?
         .error_for_status()?
         .json()
@@ -963,7 +964,7 @@ async fn krakenfiles_list(http: &Http, link: &str) -> Result<Vec<ExtFile>> {
     let resp = http
         .client()
         .get(format!("https://krakenfiles.com/json/{h}"))
-        .send()
+        .tracked_send()
         .await?;
     if resp.status().as_u16() == 404 {
         return Err(removed(Host::Krakenfiles));
@@ -1031,7 +1032,7 @@ async fn krakenfiles_source(http: &Http, link: &str) -> Result<Source> {
         .header("hash", &h)
         .header(REFERER, link)
         .form(&fields)
-        .send()
+        .tracked_send()
         .await?
         .error_for_status()?
         .json()
@@ -1093,7 +1094,7 @@ async fn workupload_unlock(
                         ("passwordprotected_file[key]", id),
                     ])
                     .header(REFERER, &url)
-                    .send()
+                    .tracked_send()
                     .await?
                     .text()
                     .await?
@@ -1144,7 +1145,7 @@ fn workupload_solve(puzzle: &str, range: u64, find: &[String]) -> String {
 
 async fn workupload_page(c: &reqwest::Client, url: &str) -> Result<String> {
     for attempt in 0..2 {
-        let resp = c.get(url).send().await?;
+        let resp = c.get(url).tracked_send().await?;
         let status = resp.status().as_u16();
         let page = resp.text().await.unwrap_or_default();
         if status == 404
@@ -1165,7 +1166,7 @@ async fn workupload_page(c: &reqwest::Client, url: &str) -> Result<String> {
             .get(format!("{WORKUPLOAD}puzzle"))
             .header("X-Requested-With", "XMLHttpRequest")
             .header(ACCEPT, "application/json, text/javascript, */*; q=0.01")
-            .send()
+            .tracked_send()
             .await?
             .json()
             .await?;
@@ -1186,7 +1187,7 @@ async fn workupload_page(c: &reqwest::Client, url: &str) -> Result<String> {
         }
         c.post(format!("{WORKUPLOAD}captcha"))
             .form(&[("captcha", answer)])
-            .send()
+            .tracked_send()
             .await?;
     }
     Err(Error::source_limit(
@@ -1319,7 +1320,7 @@ async fn workupload_source(http: &Http, link: &str) -> Result<Source> {
         .header("X-Requested-With", "XMLHttpRequest")
         .header(ACCEPT, "application/json, text/javascript, */*; q=0.01")
         .header(REFERER, &file_url)
-        .send()
+        .tracked_send()
         .await?
         .json()
         .await?;
@@ -1402,7 +1403,7 @@ async fn catboxcloud_open(
     passwords: &[String],
 ) -> Result<(String, Option<String>)> {
     let view = format!("{base}view?aid={aid}");
-    let resp = c.get(&view).send().await?;
+    let resp = c.get(&view).tracked_send().await?;
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
         return Err(removed(Host::CatboxCloud));
     }
@@ -1415,7 +1416,7 @@ async fn catboxcloud_open(
             .post(format!("{base}internal.passwordCheck.php"))
             .form(&[("passphrase", pw.as_str()), ("aid", aid)])
             .header(REFERER, format!("{base}passwordCheck?aid={aid}"))
-            .send()
+            .tracked_send()
             .await?
             .text()
             .await?;
@@ -1559,7 +1560,7 @@ fn filesfm_listing(id: &str) -> String {
 }
 
 async fn filesfm_get(c: &reqwest::Client, url: &str) -> Result<String> {
-    let resp = c.get(url).send().await?;
+    let resp = c.get(url).tracked_send().await?;
     if matches!(resp.status().as_u16(), 404 | 410) {
         return Err(removed(Host::FilesFm));
     }
@@ -1585,7 +1586,7 @@ async fn filesfm_unlock(
                 c.post(&page_url)
                     .form(&[("upl_passw", pw.as_str())])
                     .header(REFERER, &page_url)
-                    .send()
+                    .tracked_send()
                     .await?;
             }
         }
@@ -1634,7 +1635,7 @@ async fn filesfm_list(http: &Http, link: &str, passwords: &[String]) -> Result<V
         let resp = src
             .request(http, 0)
             .header(reqwest::header::RANGE, "bytes=0-0")
-            .send()
+            .tracked_send()
             .await?;
         if !resp.status().is_success() {
             return Err(removed(Host::FilesFm));
@@ -1749,7 +1750,7 @@ async fn onedrive_token(http: &Http, fresh: bool) -> Result<String> {
         .post("https://api-badgerp.svc.ms/v1.0/token")
         .header("AppId", "1141147648")
         .json(&serde_json::json!({ "appId": "5cbed6ac-a083-4e14-b191-b4ba07653de2" }))
-        .send()
+        .tracked_send()
         .await?
         .error_for_status()?
         .json()
@@ -1790,7 +1791,7 @@ async fn onedrive_get(http: &Http, url: &str) -> Result<Value> {
             .get(url)
             .header("Authorization", format!("Badger {token}"))
             .header("Prefer", "autoredeem")
-            .send()
+            .tracked_send()
             .await?;
         let status = resp.status().as_u16();
         if status == 401 && !fresh {

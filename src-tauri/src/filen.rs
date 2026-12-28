@@ -1,4 +1,5 @@
 //! Public Filen v2 shares. Metadata and file chunks are authenticated before use.
+use crate::network_usage::TrackedSend;
 use crate::error::{Error, Result};
 use aes_gcm::{aead::Aead, Aes256Gcm, KeyInit, Nonce};
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -265,6 +266,7 @@ async fn body(mut resp: reqwest::Response, max: usize) -> Result<Vec<u8>> {
             _ => Error::other(format!("Filen returned HTTP {status}")),
         });
     }
+    let body_host=resp.url().host_str().unwrap_or("").to_owned();
     let mut out = Vec::new();
     while let Some(b) = resp
         .chunk()
@@ -274,6 +276,7 @@ async fn body(mut resp: reqwest::Response, max: usize) -> Result<Vec<u8>> {
         if b.len() > max - out.len() {
             return Err(Error::other("Filen response exceeded its expected size"));
         }
+        crate::network_usage::received(&body_host,"File host requests",b.len());
         out.extend_from_slice(&b);
     }
     Ok(out)
@@ -287,7 +290,7 @@ async fn query<T: serde::de::DeserializeOwned>(
     let response = client
         .post(format!("{GATEWAY}{path}"))
         .json(&request)
-        .send()
+        .tracked_send()
         .await
         .map_err(|_| Error::Unreachable("Filen gateway unreachable".into()))?;
     let result: Api = serde_json::from_slice(&body(response, 16 * 1024 * 1024).await?)
@@ -444,7 +447,7 @@ impl File {
                 "{base}/{}/{}/{}/{index}",
                 n.region, n.bucket, n.uuid
             ))
-            .send()
+            .tracked_send()
             .await
             .map_err(|_| Error::Unreachable("Filen chunk request failed".into()))?;
         let bytes = body(resp, expected + 28).await?;

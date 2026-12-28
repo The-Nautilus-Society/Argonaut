@@ -877,7 +877,7 @@ pub fn spawn(core: Arc<Core>) {
             let settings = core.settings().boorus;
             if settings.verify_mismatches && Instant::now() >= next_verify {
                 let Some(_work) = core.update_gate.begin_work() else { continue };
-                let wait = match crate::booru_verify::step(&core, settings.active()).await {
+                let wait = match crate::network_usage::scope("Verification",crate::booru_verify::step(&core, settings.active())).await {
                     Ok(true) => Duration::from_secs(5 * 60),
                     Ok(false) => Duration::from_secs(60),
                     Err(Error::NetworkPaused) => Duration::ZERO,
@@ -954,13 +954,13 @@ pub fn spawn(core: Arc<Core>) {
                     break;
                 };
                 let Some(_work) = core.update_gate.begin_work() else { break };
-                let step = async {
+                let step = crate::network_usage::scope("Booru cache fill",async {
                     if crate::booru_scan_windows::fill_step(&core,b).await? || core.fill_audit_step(b).await? {
                         return Ok(true);
                     }
                     if core.fill_creator_listing_step(b).await? { return Ok(true); }
                     core.fill_step(b).await
-                }.await;
+                }).await;
                 drop(page);
                 let wait = match step {
                     Ok(true) => {

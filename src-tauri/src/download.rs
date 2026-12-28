@@ -3,6 +3,7 @@
 //! `<dest>.part`, resume with HTTP Range, get a sha256 check when the site
 //! gives one, and are renamed into place when complete.
 
+use crate::network_usage::TrackedSend;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -183,17 +184,42 @@ fn blocked_sites(
 /// or an external host): the "Parallel downloads" setting counts per
 /// server, so a slow one never holds up the others; a site's own limit
 /// can be lower.
-fn source_limit(s: &crate::settings::Settings, source: &str) -> usize {
-    let all = s.max_concurrent_downloads.max(1);
-    match SiteId::parse(source) {
-        Ok(site) => s.limits(site).max_files.min(all),
-        // Sankaku swaps in its banner picture when asked too often: one at
-        // a time there.
-        Err(_) if crate::boorus::Booru::from_source(source).is_some_and(|b| b.family() == crate::boorus::Family::Sankaku) => 1,
-        // Boorus are run by volunteers: two at a time is plenty.
-        Err(_) if crate::boorus::Booru::from_source(source).is_some() => all.min(2),
-        Err(_) => all,
+pub(crate) fn default_file_rate(s: &crate::settings::Settings, source: &str) -> crate::settings::FileRate {
+    use crate::{settings::{FileRate,SiteLimits},boorus::{Booru,Family}};
+    if let Ok(site)=SiteId::parse(source) {
+        let d=SiteLimits::default_for(site);
+        FileRate {max_files:d.max_files,file_gap_ms:d.file_gap_ms}
+    } else if let Some(b)=Booru::from_source(source) {
+        FileRate {max_files:if b.family()==Family::Sankaku {1} else {2},file_gap_ms:b.pace().as_millis() as u64}
+    } else {
+        FileRate {max_files:s.max_concurrent_downloads.max(1),file_gap_ms:0}
     }
+}
+
+pub(crate) fn file_rate(s: &crate::settings::Settings, source: &str) -> crate::settings::FileRate {
+    use crate::{settings::FileRate,boorus::{Booru,Family}};
+    if let Ok(site)=SiteId::parse(source) {
+        let l=s.limits(site);
+        return FileRate{max_files:l.max_files,file_gap_ms:l.file_gap_ms};
+    }
+    let mut rate=s.source_limits.get(source).copied().unwrap_or_else(||default_file_rate(s,source));
+    rate.max_files=rate.max_files.clamp(1,16);
+    rate.file_gap_ms=rate.file_gap_ms.min(600_000);
+    if let Some(b)=Booru::from_source(source) {
+        if b.family()==Family::Sankaku {
+            // Keep the shared concurrency guard and a conservative minimum
+            // gap independent of the generic local concurrency setting.
+            rate.max_files=1;
+            rate.file_gap_ms=rate.file_gap_ms.max(5000);
+        } else {
+            rate.file_gap_ms=rate.file_gap_ms.max(500);
+        }
+    }
+    rate
+}
+
+fn source_limit(s: &crate::settings::Settings, source: &str) -> usize {
+    file_rate(s,source).max_files.min(s.max_concurrent_downloads.max(1))
 }
 
 /// Use the same next-start reservation for Boorus as for mirror downloads.
@@ -292,11 +318,13 @@ fn clear_sankaku_banners(core: &Core) -> Result<usize> {
 /// Note a file starting (`start`) or ending on a site, and set when the next
 /// one may start.
 fn mark_slot(core: &Core, site: &str, start: bool) {
-    let gap = SiteId::parse(site)
-        .ok()
-        .map(|s| Duration::from_millis(core.settings().limits(s).file_gap_ms))
-        .or_else(|| crate::boorus::Booru::from_source(site).map(|b| b.pace()))
-        .unwrap_or_default();
+    let settings=core.settings();
+    let mut gap=file_rate(&settings,site).file_gap_ms;
+    if crate::boorus::Booru::from_source(site).is_some_and(|b|b.family()==crate::boorus::Family::Sankaku) {
+        gap=gap.max(file_rate(&settings,"booru-sankaku").file_gap_ms)
+            .max(file_rate(&settings,"booru-idolcomplex").file_gap_ms);
+    }
+    let gap=Duration::from_millis(gap);
     let now = Instant::now();
     let mut slots = core.site_slots.lock();
     let e = slots.entry(site.to_string()).or_insert((0, now));
@@ -365,7 +393,7 @@ fn fill_slots(core: &Arc<Core>) -> Result<Option<Duration>> {
         tauri::async_runtime::spawn(async move {
             let id = job.id;
             let mut job = job;
-            let result = run(&core, &mut job, &cancel, &slot).await;
+            let result = crate::network_usage::scope("Downloads",run(&core, &mut job, &cancel, &slot)).await;
             // Publish the verified bytes and record their library reference
             // before another finishing transfer can choose its destination.
             let save = core.content_commit.lock().await;
@@ -1425,7 +1453,7 @@ async fn open_stream(core: &Core, url: &str, start: u64) -> Result<reqwest::Resp
         if start > 0 {
             req = req.header(RANGE, format!("bytes={start}-"));
         }
-        match req.send().await {
+        match req.tracked_send().await {
             Ok(r) if crate::boorus::origin_failure_message(r.status().as_u16()).is_some() && crate::boorus::Booru::for_url(u).is_some() => {
                 origin.observe(r.status().as_u16());
                 let wait=crate::boorus::Booru::for_url(u).and_then(crate::boorus::origin_wait).map(|d|d.as_secs().max(1));
@@ -1896,7 +1924,7 @@ async fn run(core: &Arc<Core>, job: &mut Job, cancel: &AtomicBool, slot: &Mutex<
     // rule34.us and rule34.xyz: the post page gives the file (rule34.us
     // lists leave its type out) and the tags (rule34.xyz lists leave them
     // out). Asked only now, once Hydrus and the library haven't got it.
-    network.run(booru_post_first(core, job)).await??;
+    network.run(crate::network_usage::scope("Download metadata",booru_post_first(core, job))).await??;
     match crate::external::detect(&job.url) {
         Some(crate::external::Host::Filen) => return run_filen(core, job, cancel, &mut network).await.map(Some),
         Some(_) => return run_external(core, job, cancel, &mut network).await.map(Some),
@@ -2053,6 +2081,7 @@ async fn run(core: &Arc<Core>, job: &mut Job, cancel: &AtomicBool, slot: &Mutex<
             .open(&part)
             .await?;
         let mut out = tokio::io::BufWriter::with_capacity(1 << 20, file);
+        let body_host=resp.url().host_str().unwrap_or("").to_owned();
         let mut stream = resp.bytes_stream();
         let mut done = start as i64;
         let (mut last_emit, mut last_save) = (Instant::now(), Instant::now());
@@ -2070,6 +2099,7 @@ async fn run(core: &Arc<Core>, job: &mut Job, cancel: &AtomicBool, slot: &Mutex<
                     break;
                 }
             };
+            crate::network_usage::received(&body_host,"Downloads",chunk.len());
             core.throttle.take(chunk.len()).await;
             out.write_all(&chunk).await?;
             hasher.update(&chunk);
@@ -2315,7 +2345,7 @@ async fn run_external(core: &Core, job: &Job, cancel: &AtomicBool, network: &mut
         if src.size.is_some_and(|s| s > 0 && start >= s) {
             return completed_external(&part).await;
         }
-        let resp = match network.run(src.request(&core.http, start).send()).await?
+        let resp = match network.run(src.request(&core.http, start).tracked_send()).await?
             .map_err(|e| if protected { e.without_url() } else { e }) {
             Ok(r) => r,
             Err(e) if stalls < RECONNECTS => {
@@ -2377,6 +2407,7 @@ async fn run_external(core: &Core, job: &Job, cancel: &AtomicBool, network: &mut
             .or_else(|| resp.content_length().map(|l| (l + start) as i64));
         record_stream_start(core, job.id, total, start as i64)?;
         let mut decrypt = src.mega.as_ref().map(|k| k.at(start));
+        let body_host=resp.url().host_str().unwrap_or("").to_owned();
         let mut stream = resp.bytes_stream();
         let file = tokio::fs::OpenOptions::new()
             .create(true)
@@ -2405,6 +2436,7 @@ async fn run_external(core: &Core, job: &Job, cancel: &AtomicBool, network: &mut
                     break;
                 }
             };
+            crate::network_usage::received(&body_host,"Downloads",chunk.len());
             core.throttle.take(chunk.len()).await;
             match decrypt.as_mut() {
                 Some(d) => {
@@ -3140,6 +3172,21 @@ fn clear_where(core: &Core, cond: &str, source: Option<&str>) -> Result<usize> {
 mod tests {
     use super::{host_of, sha256_of};
     use sha2::{Digest, Sha256};
+
+    #[test]
+    fn local_source_overrides_keep_sankaku_shared_safety_floor() {
+        use super::*;
+        let mut settings=crate::settings::Settings::default();
+        let normal=file_rate(&settings,"booru-sankaku");
+        assert_eq!((normal.max_files,normal.file_gap_ms),(1,6000));
+        settings.source_limits.insert("booru-sankaku".into(),crate::settings::FileRate{max_files:16,file_gap_ms:0});
+        let actual=file_rate(&settings,"booru-sankaku");
+        assert_eq!((actual.max_files,actual.file_gap_ms),(1,5000));
+        assert_eq!(crate::boorus::Booru::parse("sankaku").unwrap().pace().as_millis(),6000);
+        settings.source_limits.insert("mega".into(),crate::settings::FileRate{max_files:2,file_gap_ms:2500});
+        assert_eq!(file_rate(&settings,"mega").file_gap_ms,2500);
+        assert!(source_limit(&settings,"mega")<=settings.max_concurrent_downloads);
+    }
 
     #[test]
     fn sankaku_downloads_respect_shared_pacing_and_capacity() {

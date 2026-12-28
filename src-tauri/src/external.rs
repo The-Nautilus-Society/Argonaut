@@ -7,6 +7,7 @@
 //! into a fresh direct URL (`source`); MEGA files arrive encrypted and are
 //! decrypted while streaming (AES-128-CTR, so resuming at any byte works).
 
+use crate::network_usage::TrackedSend;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::LazyLock;
@@ -119,6 +120,22 @@ impl Host {
             Host::Pixhost => "Pixhost",
             Host::Pornhub => "Pornhub",
             Host::Patreon => "Patreon",
+        }
+    }
+
+    /// Representative public domain for the rate-limit settings list.
+    pub fn domain(self) -> &'static str {
+        match self {
+            Host::Mega=>"mega.nz", Host::GoogleDrive=>"drive.google.com",
+            Host::Catbox=>"files.catbox.moe", Host::Pixeldrain=>"pixeldrain.com",
+            Host::Dropbox=>"dropbox.com", Host::Redgifs=>"redgifs.com",
+            Host::Gofile=>"gofile.io", Host::Filen=>"filen.io",
+            Host::Mediafire=>"mediafire.com", Host::Bunkr=>"bunkr.*",
+            Host::Krakenfiles=>"krakenfiles.com", Host::Workupload=>"workupload.com",
+            Host::FilesFm=>"files.fm", Host::OneDrive=>"onedrive.live.com",
+            Host::CatboxCloud=>"*.catbox.cloud", Host::Webmshare=>"webmshare.com",
+            Host::Pixhost=>"pixhost.to", Host::Pornhub=>"pornhub.com",
+            Host::Patreon=>"patreonusercontent.com",
         }
     }
 
@@ -697,7 +714,7 @@ async fn redgifs_token(http: &Http, fresh: bool) -> Result<String> {
     let v: Value = http
         .client()
         .get("https://api.redgifs.com/v2/auth/temporary")
-        .send()
+        .tracked_send()
         .await?
         .error_for_status()?
         .json()
@@ -719,7 +736,7 @@ async fn redgifs_gif(http: &Http, link: &str) -> Result<(String, Option<String>)
     let mut fresh = false;
     loop {
         let token = redgifs_token(http, fresh).await?;
-        let resp = http.client().get(&url).bearer_auth(&token).send().await?;
+        let resp = http.client().get(&url).bearer_auth(&token).tracked_send().await?;
         let status = resp.status().as_u16();
         if status == 401 && !fresh {
             fresh = true;
@@ -767,7 +784,7 @@ pub async fn redgifs_picture(http: &Http, link: &str) -> Result<Option<Vec<u8>>>
         let Some(url) = picture.or_else(|| (!media.ends_with(".mp4")).then_some(media)) else {
             return Ok(None);
         };
-        let resp = http.dl_client().get(url).send().await?.error_for_status()?;
+        let resp = http.dl_client().get(url).tracked_send().await?.error_for_status()?;
         Ok(Some(resp.bytes().await?.to_vec()))
     }).await?
 }
@@ -866,7 +883,7 @@ async fn gofile_api(
         .get(format!("{GOFILE_API}/{path}"))
         .query(query)
         .bearer_auth(token)
-        .send()
+        .tracked_send()
         .await
         .map_err(reqwest::Error::without_url)?;
     let status = resp.status().as_u16();
@@ -1418,7 +1435,7 @@ async fn probe(http: &Http, link: &str) -> Result<(String, Option<i64>)> {
     let resp = src
         .request(http, 0)
         .header(RANGE, "bytes=0-0")
-        .send()
+        .tracked_send()
         .await?;
     let status = resp.status();
     if !status.is_success() {
@@ -1556,7 +1573,7 @@ async fn gdrive_download_url(http: &Http, link: &str) -> Result<String> {
         .dl_client()
         .get(&url)
         .header(RANGE, "bytes=0-0")
-        .send()
+        .tracked_send()
         .await?;
     gdrive_availability(&resp)?;
     let html = resp
@@ -1638,7 +1655,7 @@ fn gdrive_folder<'a>(
             &format!("https://drive.google.com/embeddedfolderview?id={id}"),
             key.as_deref(),
         );
-        let resp = http.client().get(&url).send().await?;
+        let resp = http.client().get(&url).tracked_send().await?;
         gdrive_availability(&resp)?;
         if resp.url().host_str() != Some("drive.google.com") {
             return Err(Error::other("Google Drive requires access to this folder; open the original link to check sharing"));
@@ -1702,7 +1719,7 @@ fn gdrive_folder_entries(page: &str) -> Vec<(bool, String, String)> {
 async fn pixeldrain_list(http: &Http, link: &str) -> Result<Vec<ExtFile>> {
     let id = link.rsplit('/').next().unwrap_or_default();
     let v: Value = pixeldrain_get(http, &format!("https://pixeldrain.com/api/list/{id}"), None)
-        .send()
+        .tracked_send()
         .await?
         .error_for_status()?
         .json()
@@ -1742,7 +1759,7 @@ async fn pixeldrain_file(http: &Http, link: &str) -> Result<ExtFile> {
         &format!("https://pixeldrain.com/api/file/{id}/info"),
         None,
     )
-    .send()
+    .tracked_send()
     .await?;
     if resp.status().as_u16() == 404 {
         return Err(Error::other("the file was removed from Pixeldrain"));
@@ -1817,7 +1834,7 @@ pub async fn pixeldrain_login(http: &Http, key: &str) -> Result<String> {
 
 async fn pixeldrain_user(http: &Http, key: &str) -> Result<Value> {
     let resp = pixeldrain_get(http, "https://pixeldrain.com/api/user", Some(key))
-        .send()
+        .tracked_send()
         .await?;
     let status = resp.status();
     crate::logins::check_temporary_response("Pixeldrain", status.as_u16())?;
@@ -2110,7 +2127,7 @@ async fn mega_request(http: &Http, body: &Value, query: &str, sid: Option<&str>)
             crate::db::now()
         ))
         .json(body)
-        .send()
+        .tracked_send()
         .await?
         .json()
         .await?;

@@ -1053,6 +1053,7 @@ export interface Settings {
   autoDownloadFavoritePosts: boolean;
   /** Per-site overrides (site id -> limits); missing sites use their defaults. */
   siteLimits: Partial<Record<string, SiteLimits>>;
+  sourceLimits: Partial<Record<string, FileRate>>;
   /** Put a stashddl:// link file in each post and creator folder. */
   writeLinkFiles: boolean;
   deleteArchivesAfterExtract: boolean;
@@ -1090,6 +1091,22 @@ export interface SourceInfo {
   key: string;
   label: string;
   external: boolean;
+}
+
+export interface FileRate { maxFiles: number; fileGapMs: number }
+export interface RateSource {
+  key: string; label: string; domain: string; group: string;
+  defaultRate: FileRate; effectiveRate: FileRate; effectiveFiles: number;
+  apiGapMs: number | null; activeFiles: number; nextFileSeconds: number;
+}
+export interface NetworkUsageRow {
+  host: string; task: string; requestsPerMinute: number; requestsSession: number;
+  bodyBytesSession: number; bodyBytesPerSecond: number; awaitingHeaders: number;
+  lastRequestAt: number; lastStatus: number | null;
+}
+export interface NetworkOverview {
+  traffic: NetworkUsageRow[]; sources: RateSource[];
+  downloadHolds: SourceHold[]; apiCooldowns: [string, number][];
 }
 
 export interface SourceHold {
@@ -2180,6 +2197,7 @@ export const api = {
   dismissVersionSuggestion: (r: Ref) => invoke<void>("dismiss_version_suggestion", r),
   setCreatorPrefs: (r: Ref, prefs: CreatorPrefs) => invoke<void>("set_creator_prefs", { ...r, prefs }),
   networkStatus: () => invoke<NetworkPrefs>("network_status"),
+  networkUsageOverview: () => invoke<NetworkOverview>("network_usage_overview"),
   setNetworkStatus: (change: Partial<NetworkPrefs>) => invoke<NetworkPrefs>("set_network_status", change),
   checkUpdate: () => invoke<UpdateInfo>("check_update"),
   /** The test channel of this build (null for releases). */

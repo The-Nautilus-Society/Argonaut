@@ -99,7 +99,7 @@ pub fn spawn(core: Arc<Core>) {
                 continue;
             }
             let Ok(mut network) = core.http.network.enter() else { continue };
-            let result = network.run(round(&core)).await
+            let result = network.run(crate::network_usage::scope("Link scan",round(&core))).await
                 .unwrap_or(Err(crate::error::Error::NetworkPaused));
             drop(network);
             let worked = match result {

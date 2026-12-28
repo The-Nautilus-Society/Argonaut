@@ -14,6 +14,7 @@
 //! `/<token>/r/<url>` streams a remote file through the app instead, for
 //! when a proxy is set: the webview's own connections don't use it.
 
+use crate::network_usage::TrackedSend;
 use base64::Engine as _;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
@@ -630,7 +631,7 @@ async fn relay_request(
     let Ok(mut origin)=crate::boorus::origin_request(url) else {
         return simple(w, "503 Origin server temporarily unavailable", "").await;
     };
-    let resp = match r.send().await {
+    let resp = match r.tracked_send().await {
         Ok(resp) => resp,
         Err(e) => {
             log::info!("relaying {url}: {e}");
@@ -683,10 +684,12 @@ async fn relay_request(
     headers.push_str("\r\n");
     w.write_all(headers.as_bytes()).await?;
     if !head {
+        let body_host=resp.url().host_str().unwrap_or("").to_owned();
         let mut body = resp.bytes_stream();
         while let Some(chunk) = body.next().await {
             let Ok(chunk) = chunk else { break };
             crate::activity::received(chunk.len());
+            crate::network_usage::received(&body_host,"Media playback",chunk.len());
             if chunked {
                 w.write_all(format!("{:x}\r\n", chunk.len()).as_bytes())
                     .await?;
@@ -794,7 +797,7 @@ mod tests {
             .unwrap()
             .get(&url)
             .header("Range", "bytes=2-4")
-            .send()
+            .tracked_send()
             .await
             .unwrap();
         assert_eq!(r.status().as_u16(), 206);
@@ -812,7 +815,7 @@ mod tests {
             .build()
             .unwrap()
             .get(&no_token)
-            .send()
+            .tracked_send()
             .await
             .unwrap();
         assert_eq!(r.status().as_u16(), 404);

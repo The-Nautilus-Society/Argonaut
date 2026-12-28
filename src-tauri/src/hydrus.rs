@@ -7,6 +7,7 @@
 //! left. A client is checked every half minute, and straight away when the
 //! settings change or the user asks.
 
+use crate::network_usage::TrackedSend;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -837,7 +838,7 @@ impl Api {
 
     async fn send(&self, req: reqwest::RequestBuilder) -> Result<Value> {
         let mut network = self.network.enter()?;
-        let resp = network.run(req.send()).await?.map_err(|e| {
+        let resp = network.run(req.tracked_send()).await?.map_err(|e| {
             if e.is_connect() || e.is_timeout() {
                 Error::Unreachable(format!("{} can't be reached at {}", self.name, self.base))
             } else {

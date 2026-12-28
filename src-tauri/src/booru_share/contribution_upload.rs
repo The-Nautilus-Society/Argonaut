@@ -1,4 +1,5 @@
 //! Maintainer-only submission of a verified one-site staging bundle.
+use crate::network_usage::TrackedSend;
 use std::{collections::HashSet, path::Path, time::Duration};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -170,7 +171,7 @@ impl GitHub {
             if write {
                 tokio::time::sleep(self.delay).await;
             }
-            let response = req.try_clone().ok_or_else(|| err("Could not repeat GitHub cache request"))?.send().await;
+            let response = req.try_clone().ok_or_else(|| err("Could not repeat GitHub cache request"))?.tracked_send().await;
             let transient = match &response {
                 Ok(reply) => matches!(reply.status(),
                     StatusCode::INTERNAL_SERVER_ERROR | StatusCode::BAD_GATEWAY

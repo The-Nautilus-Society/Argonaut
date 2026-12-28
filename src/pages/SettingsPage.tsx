@@ -13,6 +13,7 @@ import { useSites } from "../lib/site";
 import { DATE_FORMATS, formatBytes, type DateFormat } from "../lib/media";
 import { notify } from "../components/Toasts";
 import { SitesCard } from "../components/SitesCard";
+import { RateLimitsCard } from "../components/RateLimitsCard";
 import { SourcesCard, UnsupportedHostsCard } from "../components/SourcesCard";
 import { UsageBar } from "../components/UsageBar";
 import { HydrusConfigs, HydrusPageOption } from "../components/HydrusConfigs";
@@ -37,6 +38,7 @@ const TABS = [
   { id: "downloading", label: "Downloading" },
   { id: "following", label: "Following" },
   { id: "sites", label: "Sites & network" },
+  { id: "rate-limits", label: "Rate limits & usage" },
   { id: "accounts", label: "Accounts" },
   { id: "tags", label: "Tag rules" },
   { id: "hydrus", label: "Hydrus Network", icon: hydrusLogo },
@@ -686,6 +688,11 @@ export function SettingsPage() {
               {s.reportBroken && <ReportsPanel />}
             </section>
               <PreviewPostsPanel />
+            </SettingsGroup>
+          )}
+          {show("rate-limits") && (
+            <SettingsGroup id="rate-limits" searching={searching}>
+              <RateLimitsCard s={s} set={set} />
             </SettingsGroup>
           )}
           {show("accounts") && (

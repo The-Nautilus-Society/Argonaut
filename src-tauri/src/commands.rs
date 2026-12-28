@@ -2665,6 +2665,12 @@ pub struct StatusSnapshot {
     usage: Option<crate::activity::Usage>,
 }
 
+/// Per-domain session statistics. No database work or remote calls.
+#[tauri::command]
+pub fn network_usage_overview(core:S<'_>)->crate::network_usage::Overview {
+    crate::network_usage::overview(&core)
+}
+
 /// What's going on now, for the status panel (and the download graph).
 /// `system`: also the app's CPU and memory use.
 #[tauri::command]
@@ -3087,7 +3093,7 @@ pub async fn creator_boorus_refresh(
 ) -> Result<Vec<crate::boorus::CreatorBooru>> {
     let core = core.inner().clone();
     let only = booru.as_deref().map(booru_key).transpose()?;
-    core.creator_boorus_refresh(&service, &creator_id, &names, force, only).await
+    crate::network_usage::scope("Creator Booru query check",core.creator_boorus_refresh(&service, &creator_id, &names, force, only)).await
 }
 
 /// Set the creator's search on a booru by hand (empty: find it again).
@@ -3101,7 +3107,7 @@ pub async fn set_creator_booru_search(
     names: Vec<String>,
 ) -> Result<Vec<crate::boorus::CreatorBooru>> {
     let core = core.inner().clone();
-    core.set_creator_booru_search(&service, &creator_id, booru_key(&booru)?, search, &names).await
+    crate::network_usage::scope("New creator query",core.set_creator_booru_search(&service, &creator_id, booru_key(&booru)?, search, &names)).await
 }
 
 /// Browse the boorus by tags: one booru, or every booru that is on, merged.
@@ -3112,7 +3118,7 @@ pub async fn booru_browse(core: S<'_>, search: String, booru: Option<String>, cu
         Some(b) if !b.is_empty() => Some(booru_key(b)?),
         _ => None,
     };
-    core.booru_browse(&search, only, cursor).await
+    crate::network_usage::scope("Manual Booru browse",core.booru_browse(&search, only, cursor)).await
 }
 
 /// Queue booru posts found by browsing (under their creator, or the search).
@@ -3208,7 +3214,7 @@ pub async fn booru_creator_merged(
     cursor: Option<String>,
 ) -> Result<crate::boorus::BooruPage> {
     let core = core.inner().clone();
-    core.booru_creator_merged(&service, &creator_id, cursor).await
+    crate::network_usage::scope("Creator Booru gallery",core.booru_creator_merged(&service, &creator_id, cursor)).await
 }
 
 /// A page of the creator's posts on a booru.
@@ -3221,7 +3227,7 @@ pub async fn booru_creator_posts(
     cursor: Option<String>,
 ) -> Result<crate::boorus::BooruPage> {
     let core = core.inner().clone();
-    core.booru_creator_posts(&service, &creator_id, booru_key(&booru)?, cursor).await
+    crate::network_usage::scope("Creator Booru gallery",core.booru_creator_posts(&service, &creator_id, booru_key(&booru)?, cursor)).await
 }
 
 /// Queue booru posts' original files for the creator (the gallery's
@@ -3256,8 +3262,7 @@ pub async fn queue_booru_creator(
     booru: String,
 ) -> Result<crate::boorus::BooruQueued> {
     let core = core.inner().clone();
-    core.queue_booru_creator(site(&site_id)?, &service, &creator_id, &creator_name, booru_key(&booru)?)
-        .await
+    crate::network_usage::scope("Download all listing",core.queue_booru_creator(site(&site_id)?, &service, &creator_id, &creator_name, booru_key(&booru)?)).await
 }
 
 /// The creator's own blacklisted booru tags.

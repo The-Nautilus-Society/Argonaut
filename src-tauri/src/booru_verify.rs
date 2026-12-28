@@ -1,5 +1,6 @@
 //! Recover files whose booru advertised a different MD5 than it served.
 //! Only an exact match is kept, as a new hash-addressed file.
+use crate::network_usage::TrackedSend;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -114,7 +115,7 @@ async fn verify(core: &Core, b: Booru, c: &Candidate) -> Result<Option<Verified>
         })).build()?;
     let req = Booru::file_request(client.get(url.clone()), url.as_str());
     let mut network = core.http.network.enter()?;
-    let mut response = network.run(req.send()).await??;
+    let mut response = network.run(req.tracked_send()).await??;
     if matches!(response.status().as_u16(), 429 | 503) {
         let retry = response.headers().get(reqwest::header::RETRY_AFTER)
             .and_then(|v| v.to_str().ok()).and_then(|s| s.parse::<u64>().ok()).unwrap_or(600);
@@ -136,10 +137,12 @@ async fn verify(core: &Core, b: Booru, c: &Candidate) -> Result<Option<Verified>
         let file = tokio::fs::OpenOptions::new().create_new(true).write(true).open(&path).await?;
         (Temporary(path), file)
     };
+    let body_host=response.url().host_str().unwrap_or("").to_owned();
     let (mut md5, mut sha256, mut bytes) = (md5::Md5::new(), Sha256::new(), 0u64);
     while let Some(chunk) = network.run(response.chunk()).await?? {
         bytes += chunk.len() as u64;
         crate::activity::received(chunk.len());
+        crate::network_usage::received(&body_host,"Verification",chunk.len());
         if bytes > MAX_BYTES { return Err(Error::other("Verification file exceeded 512 MiB")); }
         md5.update(&chunk);
         sha256.update(&chunk);
