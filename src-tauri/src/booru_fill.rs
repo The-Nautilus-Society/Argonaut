@@ -271,16 +271,6 @@ pub struct GapAuditStatus {
     next_below: i64,
 }
 
-// Only the current creator walk is transient. Completed totals use the same
-// persisted membership/index timestamp as an interactive gallery walk.
-struct CreatorWalk {
-    service: String,
-    id: String,
-    search: String,
-    checked_at: i64,
-    cursor: Option<String>,
-    pages: i64,
-}
 
 fn enqueue_audit(conn: &r2d2_sqlite::rusqlite::Connection, booru: &str, low: i64, high: i64, cursor: &str) -> Result<()> {
     let duplicate: bool = conn.query_row(
@@ -557,94 +547,68 @@ impl Core {
         Ok((done as u64, searches as u64))
     }
 
-    /// The searches to fill on a booru, in order: My creators' searches,
-    /// then the whole gallery ("").
-    fn fill_searches(&self, b: Booru) -> Result<Vec<String>> {
-        let conn = self.db.conn()?;
-        let mut st = conn.prepare_cached(
-            "SELECT DISTINCT search FROM booru_creators
-             WHERE booru = ?1 AND search IS NOT NULL AND search != '' AND COALESCE(count, 1) > 0
-             ORDER BY checked_at DESC",
-        )?;
-        let mut out: Vec<String> = st.query_map([b.key()], |r| r.get(0))?.flatten().collect();
-        out.push(String::new());
-        Ok(out)
-    }
-
-    /// Fill totals the Rule34.xyz API does not give us, within the idle cache's page budget.
-    async fn fill_creator_count_step(&self, b: Booru, walk: &mut Option<CreatorWalk>) -> Result<bool> {
-        if walk.is_none() {
-            *walk = self.db.conn()?.query_row(
-                "SELECT c.service, c.creator_id, c.search, c.checked_at FROM booru_creators c
-                 WHERE c.booru = ?1 AND c.count IS NULL AND c.indexed_at IS NULL AND COALESCE(c.search, '') <> ''
-                   AND (EXISTS (SELECT 1 FROM booru_follows f WHERE f.service = c.service AND f.creator_id = c.creator_id)
-                     OR EXISTS (SELECT 1 FROM subscriptions s WHERE s.site IN ('kemono','coomer','cumst','pawchive')
-                        AND s.service = c.service AND s.creator_id = c.creator_id AND s.enabled <> 0)
-                     OR EXISTS (SELECT 1 FROM library_files l WHERE l.site IN ('kemono','coomer','cumst','pawchive')
-                        AND l.service = c.service AND l.creator_id = c.creator_id))
-                 ORDER BY c.checked_at DESC, c.service, c.creator_id LIMIT 1",
-                [b.key()],
-                |r| Ok(CreatorWalk {
-                    service: r.get(0)?,
-                    id: r.get(1)?,
-                    search: r.get(2)?,
-                    checked_at: r.get(3)?,
-                    cursor: None,
-                    pages: 0,
-                }),
-            ).optional()?;
-        }
-        let Some(w) = walk.as_mut() else { return Ok(false) };
-        let acct = self.settings.read().boorus.cache_fill_account(b);
-        let Some(acct) = acct else { return Ok(false) };
-        let (posts, next) = search_posts(&self.http, b, &acct, &w.search, w.cursor.as_deref()).await?;
-        if next.is_some() && next == w.cursor {
-            return Err(crate::error::Error::other("Rule34.xyz creator search did not advance"));
-        }
-        let mut conn = self.db.conn()?;
-        let tx = conn.write_transaction()?;
-        // A creator's search may have changed while the HTTP request was in flight.
-        let current: bool = tx.query_row(
-            "SELECT EXISTS (SELECT 1 FROM booru_creators WHERE service = ?1 AND creator_id = ?2 AND booru = ?3
-               AND search = ?4 AND checked_at = ?5 AND count IS NULL AND indexed_at IS NULL)",
-            params![w.service, w.id, b.key(), w.search, w.checked_at],
-            |r| r.get(0),
-        )?;
-        if !current {
-            *walk = None;
-            return Ok(true); // Already used this site's request slot.
-        }
-        let at = now();
-        {
-            let mut link = tx.prepare_cached(
-                "INSERT OR IGNORE INTO booru_creator_posts (service, creator_id, booru, post_id, seen_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-            )?;
-            for post in &posts {
-                crate::boorus::save_post(&tx, post, None)?;
-                link.execute(params![w.service, w.id, b.key(), post.id, at])?;
+    /// One page of a mapped creator's query, before filling the broad board.
+    /// The native continuation is kept on the existing creator row so both
+    /// the gallery and the background filler can resume without rescanning.
+    async fn fill_creator_listing_step(&self, b: Booru) -> Result<bool> {
+        let due: Option<(String,String,String,Option<String>)> = {
+            let conn=self.db.conn()?;
+            conn.query_row(
+                "SELECT c.service,c.creator_id,c.search,c.listing_cursor FROM booru_creators c
+                 WHERE c.booru=?1 AND c.search IS NOT NULL AND c.search<>'' AND COALESCE(c.count,1)>0 AND
+                    (c.indexed_at IS NULL OR c.listing_cursor IS NOT NULL OR
+                     ((c.listing_pages=0 OR c.checked_at>c.indexed_at) AND c.count IS NOT NULL
+                      AND c.count<>(SELECT COUNT(*) FROM booru_creator_posts p WHERE p.service=c.service
+                        AND p.creator_id=c.creator_id AND p.booru=c.booru)) OR
+                     (c.count IS NULL AND c.checked_at>c.indexed_at))
+                 ORDER BY c.listing_cursor IS NOT NULL DESC, c.checked_at DESC,c.service,c.creator_id LIMIT 1",
+                [b.key()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?
+        };
+        let Some((service,id,search,cursor))=due else {return Ok(false)};
+        // Exact same query already completely indexed for another linked
+        // account? Copy the small membership links, not the post payload.
+        if cursor.is_none() {
+            let mut conn=self.db.conn()?;
+            let tx=conn.write_transaction()?;
+            let existing: Option<(String,String,i64)> = tx.query_row(
+                "SELECT other.service,other.creator_id,other.indexed_at FROM booru_creators other
+                 JOIN booru_creators c ON c.service=?1 AND c.creator_id=?2 AND c.booru=?3 AND c.search=?4
+                 WHERE other.booru=c.booru AND other.search=c.search
+                   AND (other.service<>c.service OR other.creator_id<>c.creator_id)
+                   AND other.indexed_at>=?5 AND other.listing_pages>0 AND other.listing_cursor IS NULL
+                   AND (c.count IS NULL OR c.count=(SELECT COUNT(*) FROM booru_creator_posts p
+                        WHERE p.service=other.service AND p.creator_id=other.creator_id AND p.booru=other.booru))
+                 ORDER BY other.indexed_at DESC LIMIT 1",
+                params![service,id,b.key(),search,now()-3*86400],
+                |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+            if let Some((other,other_id,_indexed))=existing {
+                tx.execute("INSERT OR IGNORE INTO booru_creator_posts(service,creator_id,booru,post_id,seen_at,sort_key)
+                    SELECT ?1,?2,booru,post_id,seen_at,sort_key FROM booru_creator_posts
+                    WHERE service=?3 AND creator_id=?4 AND booru=?5",params![service,id,other,other_id,b.key()])?;
+                tx.execute("UPDATE booru_creators SET indexed_at=?5,listing_cursor=NULL,listing_pages=1
+                    WHERE service=?1 AND creator_id=?2 AND booru=?3 AND search=?4",
+                    params![service,id,b.key(),search,now()])?;
+                tx.commit()?;
+                return Ok(true);
             }
+            tx.commit()?;
         }
-        if next.is_none() {
-            tx.execute(
-                "UPDATE booru_creators SET indexed_at = ?4 WHERE service = ?1 AND creator_id = ?2 AND booru = ?3",
-                params![w.service, w.id, b.key(), at],
-            )?;
-            // The general cache got the same full walk, so don't request it again.
-            tx.execute(
-                "INSERT INTO booru_fill (booru, search, cursor, done_at, pages, updated_at) VALUES (?1, ?2, NULL, ?3, ?4, ?3)
-                 ON CONFLICT(booru, search) DO UPDATE SET cursor = NULL, done_at = excluded.done_at,
-                   pages = booru_fill.pages + excluded.pages, updated_at = excluded.updated_at",
-                params![b.key(), w.search, at, w.pages + 1],
-            )?;
-        }
-        tx.commit()?;
-        if next.is_none() {
-            *walk = None;
-        } else {
-            w.cursor = next;
-            w.pages += 1;
-        }
+        let Some(acct)=self.settings.read().boorus.cache_fill_account(b) else {return Ok(false)};
+        let (posts,next)=search_posts(&self.http,b,&acct,&search,cursor.as_deref()).await?;
+        let db=self.db.clone();
+        tauri::async_runtime::spawn_blocking(move || -> Result<()> {
+            let mut conn=db.conn()?;
+            if crate::boorus::save_creator_listing_page(&mut conn,&service,&id,b,&search,cursor.as_deref(),next.as_deref(),&posts)? {
+                // This listing also filled the broad cache. Track it there
+                // without running a second scan of the same query.
+                conn.execute("INSERT INTO booru_fill(booru,search,cursor,done_at,pages,updated_at)
+                    VALUES(?1,?2,?3,?4,1,?5)
+                    ON CONFLICT(booru,search) DO UPDATE SET cursor=excluded.cursor,done_at=excluded.done_at,
+                    pages=booru_fill.pages+1,updated_at=excluded.updated_at",
+                    params![b.key(),search,next,next.is_none().then(now),now()])?;
+            }
+            Ok(())
+        }).await.map_err(|e| Error::other(e.to_string()))??;
         Ok(true)
     }
 
@@ -797,10 +761,9 @@ impl Core {
     /// One page of the next search due on the booru. Returns whether it
     /// asked the booru.
     async fn fill_step(&self, b: Booru) -> Result<bool> {
-        if crate::booru_scan_windows::fill_step(self, b).await? || self.fill_audit_step(b).await? {
-            return Ok(true);
-        }
-        let searches = self.fill_searches(b)?;
+        // Mapped searches are handled above, with their creator memberships.
+        // The broad board crawl remains separate and retains its own cursor.
+        let searches = [String::new()];
         let due = {
             let conn = self.db.conn()?;
             let mut st = conn.prepare_cached(
@@ -881,6 +844,12 @@ impl Core {
 // Hold one permit through the fetch and commit of one automatic fill page.
 // Recount waits for that page instead of interrupting its cursor transaction.
 static FILL_PAGE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static CREATOR_LISTING_WAKE: std::sync::LazyLock<parking_lot::Mutex<HashSet<Booru>>> =
+    std::sync::LazyLock::new(Default::default);
+
+// A newly mapped query or follow count wakes an idle board, never bypassing
+// its rate-limit, active-transfer or retry deadlines.
+pub(crate) fn wake_creator_listing(b: Booru) { CREATOR_LISTING_WAKE.lock().insert(b); }
 
 /// Wait for any in-flight automatic page and pause fill until this guard drops.
 /// Call only from the blocking recount worker, never from the async runtime.
@@ -895,7 +864,6 @@ pub fn spawn(core: Arc<Core>) {
         let mut next: HashMap<Booru, Instant> = HashMap::new();
         let mut idle = HashSet::new();
         let mut next_verify = Instant::now();
-        let mut creator_walk = None;
         // Shown in the status panel while pages are being read.
         let mut job: Option<crate::activity::Running> = None;
         let mut last_page: Option<Instant> = None;
@@ -925,7 +893,6 @@ pub fn spawn(core: Arc<Core>) {
                 (settings.boorus.cache_fill, settings.boorus.cache_fill_active())
             };
             if !cache_fill {
-                creator_walk = None;
                 next.clear();
                 idle.clear();
                 job = None;
@@ -955,6 +922,9 @@ pub fn spawn(core: Arc<Core>) {
                 }
             }
             let mut sites = sites;
+            for b in CREATOR_LISTING_WAKE.lock().drain() {
+                if idle.remove(&b) { next.remove(&b); }
+            }
             if let Ok(conn) = core.db.conn() {
                 if let Err(e) = prioritize_audits(&conn, &mut sites, &mut idle, &mut next) {
                     log::debug!("could not prioritize queued booru audits: {e}");
@@ -969,7 +939,12 @@ pub fn spawn(core: Arc<Core>) {
                 }
                 idle.remove(&b);
                 // Not while its files download or it's resting.
-                let busy = core.site_slots.lock().get(&b.source_key()).is_some_and(|x| x.0 > 0);
+                let busy = {
+                    let slots=core.site_slots.lock();
+                    if b.family()==Family::Sankaku {
+                        ["booru-sankaku","booru-idolcomplex"].iter().any(|k|slots.get(*k).is_some_and(|x|x.0>0))
+                    } else { slots.get(&b.source_key()).is_some_and(|x|x.0>0) }
+                };
                 if busy || crate::boorus::is_resting(b) {
                     next.insert(b, Instant::now() + page_gap());
                     continue;
@@ -979,14 +954,13 @@ pub fn spawn(core: Arc<Core>) {
                     break;
                 };
                 let Some(_work) = core.update_gate.begin_work() else { break };
-                let step = if b.family() == Family::Rule34xyz {
-                    match core.fill_creator_count_step(b, &mut creator_walk).await {
-                        Ok(false) => core.fill_step(b).await,
-                        result => result,
+                let step = async {
+                    if crate::booru_scan_windows::fill_step(&core,b).await? || core.fill_audit_step(b).await? {
+                        return Ok(true);
                     }
-                } else {
+                    if core.fill_creator_listing_step(b).await? { return Ok(true); }
                     core.fill_step(b).await
-                };
+                }.await;
                 drop(page);
                 let wait = match step {
                     Ok(true) => {

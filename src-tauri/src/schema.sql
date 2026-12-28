@@ -788,8 +788,11 @@ CREATE TABLE IF NOT EXISTS booru_creators (
     checked_at INTEGER NOT NULL,
     -- When every post of the search was last listed (booru_creator_posts).
     indexed_at INTEGER,
+    listing_cursor TEXT,
+    listing_pages INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (service, creator_id, booru)
 ) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS booru_creators_mapped_by_board ON booru_creators(booru, checked_at DESC) WHERE search IS NOT NULL;
 -- Public creator profile mappings, separated from effective local queries.
 -- Imported candidates belong to the exact platform account they name.
 CREATE TABLE IF NOT EXISTS creator_profile_queries (
@@ -924,6 +927,7 @@ CREATE TABLE IF NOT EXISTS booru_creator_posts (
     booru      TEXT NOT NULL,
     post_id    TEXT NOT NULL,
     seen_at    INTEGER NOT NULL,
+    sort_key   INTEGER,
     PRIMARY KEY (service, creator_id, booru, post_id)
 ) WITHOUT ROWID;
 -- Creators whose booru posts are followed: new posts on any of their

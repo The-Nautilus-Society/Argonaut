@@ -684,7 +684,7 @@ export function useCreatorBoorus(service: string, creatorId: string, names: stri
       qc.setQueryData(key, rows);
       return rows.length;
     },
-    enabled: !!row && (!!row.search || names.length > 0) && row.checkedAt <= Date.now() / 1000 - 3 * 86_400,
+    enabled: !!row && !row.search && names.length > 0 && row.checkedAt <= Date.now() / 1000 - 3 * 86_400,
     staleTime: 60_000,
     retry: false,
   });
@@ -1159,7 +1159,8 @@ export function BooruGallery({
     mutationFn: () => api.queueBooruCreator(site, service, creatorId, creatorName, row.booru),
     onSuccess: (r) => {
       told(r);
-      qc.invalidateQueries({ queryKey: postsKey });
+      // The grid updates download badges from local events. Do not refetch
+      // already listed provider pages merely because a queue action finished.
       qc.invalidateQueries({ queryKey: ["creatorBoorus", service, creatorId] });
       qc.invalidateQueries({ queryKey: ["booruFollow", service, creatorId] });
     },

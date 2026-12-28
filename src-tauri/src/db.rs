@@ -367,6 +367,9 @@ impl Db {
             conn.execute_batch(crate::booru_tag_store::SCHEMA)?;
         }
         add_typed_column_if_missing(&conn, "booru_creators", "indexed_at", "INTEGER")?;
+        add_typed_column_if_missing(&conn, "booru_creators", "listing_cursor", "TEXT")?;
+        add_typed_column_if_missing(&conn, "booru_creators", "listing_pages", "INTEGER NOT NULL DEFAULT 0")?;
+        add_typed_column_if_missing(&conn, "booru_creator_posts", "sort_key", "INTEGER")?;
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS booru_posts_sha256 ON booru_posts (sha256);
              CREATE INDEX IF NOT EXISTS booru_creator_posts_post ON booru_creator_posts (booru, post_id);",

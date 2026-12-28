@@ -3316,12 +3316,13 @@ fn cached_booru_post(r: &r2d2_sqlite::rusqlite::Row<'_>, b: Booru) -> r2d2_sqlit
 
 fn cached_creator_complete(conn: &crate::db::Conn, service: &str, creator_id: &str, b: Booru, allow_stale: bool) -> Result<bool> {
     Ok(conn.query_row(
-        "SELECT c.indexed_at IS NOT NULL AND (?4 OR c.indexed_at >= ?5) AND
-             COALESCE(c.count,(SELECT COUNT(*) FROM booru_creator_posts cp
+        "SELECT c.indexed_at IS NOT NULL AND c.listing_cursor IS NULL AND (?4 OR c.indexed_at >= ?5) AND
+             ((c.listing_pages > 0 AND c.listing_cursor IS NULL AND c.indexed_at >= c.checked_at) OR
+            COALESCE(c.count,(SELECT COUNT(*) FROM booru_creator_posts cp
                  WHERE cp.service=c.service AND cp.creator_id=c.creator_id AND cp.booru=c.booru))
                   = (SELECT COUNT(*) FROM booru_creator_posts cp
                  JOIN booru_posts p ON p.booru=cp.booru AND p.post_id=cp.post_id
-                 WHERE cp.service=c.service AND cp.creator_id=c.creator_id AND cp.booru=c.booru)
+                 WHERE cp.service=c.service AND cp.creator_id=c.creator_id AND cp.booru=c.booru))
            FROM booru_creators c WHERE c.service=?1 AND c.creator_id=?2 AND c.booru=?3
              AND c.search IS NOT NULL",
         params![service, creator_id, b.key(), allow_stale, now()-CREATOR_RECHECK_SECS], |r| r.get::<_,bool>(0)
@@ -3338,6 +3339,25 @@ fn cached_creator_page(conn: &crate::db::Conn, service: &str, creator_id: &str, 
           ORDER BY cp.post_id LIMIT ?5")?;
     let rows = st.query_map(params![service, creator_id, b.key(), after, PAGE as i64], |r| cached_booru_post(r,b))?;
     Ok(rows.collect::<std::result::Result<Vec<_>,_>>()?)
+}
+
+/// Cached creator lists are paged locally, newest first. The only payload
+/// is a join to the existing shared post/tag cache, not a second post copy.
+fn cached_creator_gallery_page(conn: &crate::db::Conn, service: &str, creator_id: &str, b: Booru, offset: i64) -> Result<(Vec<BooruPost>, bool)> {
+    let mut st = conn.prepare_cached(
+        "SELECT p.post_id, p.url, p.md5, t.tags, p.sources, p.file_url, p.width, p.height,
+                p.via_hydrus, p.hidden, p.preview_url, p.sample_url
+           FROM booru_creator_posts cp JOIN booru_posts_read p ON p.booru=cp.booru AND p.post_id=cp.post_id
+           JOIN booru_post_tags_read t ON t.booru=p.booru AND t.post_id=p.post_id
+          WHERE cp.service=?1 AND cp.creator_id=?2 AND cp.booru=?3
+          ORDER BY COALESCE(cp.sort_key,CASE WHEN cp.post_id NOT GLOB '*[^0-9]*'
+                   THEN CAST(cp.post_id AS INTEGER) ELSE -cp.seen_at END) DESC, cp.post_id DESC
+          LIMIT ?4 OFFSET ?5")?;
+    let rows = st.query_map(params![service, creator_id, b.key(), (PAGE+1) as i64, offset], |r| cached_booru_post(r,b))?;
+    let mut posts = rows.collect::<std::result::Result<Vec<_>,_>>()?;
+    let more = posts.len()>PAGE;
+    posts.truncate(PAGE);
+    Ok((posts,more))
 }
 
 /// Classify each result against the local cache immediately before it is
@@ -3439,6 +3459,28 @@ mod browse_cache_tests {
             for p in page { assert!(seen.insert(p.id)); }
         }
         assert_eq!(seen.len(),125);
+    }
+
+    #[test]
+    fn listing_checkpoint_and_cache_gallery_survive_pages_and_mapping_changes() {
+        let root=tempfile::tempdir().unwrap();
+        let db=crate::db::Db::open(&root.path().join("creator-listing.db")).unwrap();
+        let mut conn=db.conn().unwrap();
+        let b=Booru::parse("danbooru").unwrap();
+        conn.execute("INSERT INTO booru_creators(service,creator_id,booru,search,source,count,checked_at)
+            VALUES('fixture','a',?1,'fixture','user',125,?2)",params![b.key(),now()]).unwrap();
+        let posts:Vec<_>=(1..=125).rev().map(|i|fixture(b,i,&["creator:fixture"])).collect();
+        assert!(save_creator_listing_page(&mut conn,"fixture","a",b,"fixture",None,Some("b66"),&posts[..60]).unwrap());
+        let (first,more)=cached_creator_gallery_page(&conn,"fixture","a",b,0).unwrap();
+        assert_eq!(first.first().unwrap().id,"125"); assert_eq!(first.len(),60); assert!(!more);
+        assert!(!cached_creator_complete(&conn,"fixture","a",b,true).unwrap());
+        assert!(save_creator_listing_page(&mut conn,"fixture","a",b,"fixture",Some("b66"),None,&posts[60..]).unwrap());
+        assert!(cached_creator_complete(&conn,"fixture","a",b,true).unwrap());
+        let (second,more)=cached_creator_gallery_page(&conn,"fixture","a",b,60).unwrap();
+        assert_eq!(second.first().unwrap().id,"65"); assert!(more);
+        assert_eq!(cached_creator_gallery_page(&conn,"fixture","a",b,120).unwrap().0.len(),5);
+        conn.execute("UPDATE booru_creators SET search='new' WHERE service='fixture' AND creator_id='a'",[]).unwrap();
+        assert!(!save_creator_listing_page(&mut conn,"fixture","a",b,"fixture",None,None,&posts[..1]).unwrap());
     }
 
     #[test]
@@ -3569,7 +3611,7 @@ mod browse_cache_tests {
     }
 }
 
-const CREATOR_BOORU_PROGRESS: &str = "SELECT c.booru, c.indexed_at IS NOT NULL,
+const CREATOR_BOORU_PROGRESS: &str = "SELECT c.booru, c.indexed_at IS NOT NULL AND c.listing_cursor IS NULL,
                (SELECT COUNT(*) FROM booru_creator_posts cp JOIN booru_posts p ON p.booru = cp.booru AND p.post_id = cp.post_id
                 WHERE cp.service = c.service AND cp.creator_id = c.creator_id AND cp.booru = c.booru
                   AND (p.file_url IS NOT NULL OR p.hidden IS NULL)
@@ -3640,10 +3682,15 @@ impl Core {
             }
             None => None,
         };
-        tx.execute("INSERT OR REPLACE INTO booru_creators(service,creator_id,booru,search,source,count,checked_at,indexed_at)
-            VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+        tx.execute("INSERT INTO booru_creators(service,creator_id,booru,search,source,count,checked_at,indexed_at)
+            VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+            ON CONFLICT(service,creator_id,booru) DO UPDATE SET
+              listing_cursor=CASE WHEN booru_creators.search IS excluded.search THEN listing_cursor ELSE NULL END,
+              listing_pages=CASE WHEN booru_creators.search IS excluded.search THEN listing_pages ELSE 0 END,
+              search=excluded.search,source=excluded.source,count=excluded.count,checked_at=excluded.checked_at,indexed_at=excluded.indexed_at",
             params![service,creator_id,r.booru.key(),r.search,r.source,r.count,r.checked_at,indexed_at])?;
         tx.commit()?;
+        crate::booru_fill::wake_creator_listing(r.booru);
         Ok(())
     }
 
@@ -3935,6 +3982,7 @@ impl Core {
             crate::creator_profiles::reconcile_accounts(&tx,&[(service.into(),creator_id.into())])?;
             tx.commit()?;
         }
+        crate::booru_fill::wake_creator_listing(b);
         self.creator_boorus_refresh(service, creator_id, names, true, Some(b)).await
     }
 
@@ -4026,30 +4074,49 @@ impl Core {
         let Some(search) = self.creator_booru_rows(service, creator_id)?.remove(&b).and_then(|r| r.search) else {
             return Ok(BooruPage { items: Vec::new(), next: None });
         };
-        if resting(b) {
-            return Err(Error::other(resting_text(b)));
-        }
-        let acct = self.settings().boorus.account(b);
-        let (posts, next) = search_posts(&self.http, b, &acct, &search, cursor.as_deref()).await?;
-        let db = self.db.clone();
         let tags = self.tag_blacklist(service, creator_id);
-        let (service, creator_id) = (service.to_owned(), creator_id.to_owned());
-        let finished = next.is_none();
-        let items = tauri::async_runtime::spawn_blocking(move || {
-            let mut conn = db.conn()?;
-            index_posts(&mut conn, &service, &creator_id, b, &posts)?;
-            if finished {
-                // Paged through to the end: every post is listed (and counted).
-                conn.execute(
-                    "UPDATE booru_creators SET indexed_at = ?4 WHERE service = ?1 AND creator_id = ?2 AND booru = ?3",
-                    params![service, creator_id, b.key(), now()],
-                )?;
-            }
-            list_posts(&conn, posts, &tags)
-        })
-        .await
-        .map_err(|e| Error::other(e.to_string()))??;
-        Ok(BooruPage { items, next })
+        // Opening a known query starts with local metadata. Only when the
+        // cached scrolling list runs out do we continue the provider listing.
+        let offset = match cursor.as_deref() {
+            None => Some(0),
+            Some(c) => c.strip_prefix("cached:").and_then(|n|n.parse::<i64>().ok()).filter(|n|*n>=0),
+        };
+        if let Some(offset) = offset {
+            let db = self.db.clone();
+            let (svc, id, tags) = (service.to_owned(), creator_id.to_owned(), tags.clone());
+            let cached = tauri::async_runtime::spawn_blocking(move || -> Result<Option<BooruPage>> {
+                let conn = db.conn()?;
+                let (posts, more) = cached_creator_gallery_page(&conn,&svc,&id,b,offset)?;
+                let complete = cached_creator_complete(&conn,&svc,&id,b,true)?;
+                if posts.is_empty() && !complete { return Ok(None); }
+                let next = (more || !complete).then(|| format!("cached:{}",offset+posts.len() as i64));
+                Ok(Some(BooruPage { items:list_posts(&conn,posts,&tags)?,next }))
+            }).await.map_err(|e| Error::other(e.to_string()))??;
+            if let Some(page) = cached { return Ok(page); }
+        }
+        if resting(b) { return Err(Error::other(resting_text(b))); }
+        let acct = self.settings().boorus.account(b);
+        let native = if offset.is_some() {
+            self.db.conn()?.query_row("SELECT listing_cursor FROM booru_creators
+                WHERE service=?1 AND creator_id=?2 AND booru=?3 AND search=?4",
+                params![service,creator_id,b.key(),search],|r|r.get::<_,Option<String>>(0)).optional()?.flatten()
+        } else {
+            cursor.as_deref().and_then(|c|c.strip_prefix("live:")).map(str::to_owned)
+        };
+        let (posts, next) = search_posts(&self.http, b, &acct, &search, native.as_deref()).await?;
+        let db = self.db.clone();
+        let (svc,id)=(service.to_owned(),creator_id.to_owned());
+        let resume_locally = offset.is_some_and(|n| n==0 || native.is_some());
+        let saved_next=next.clone();
+        let items = tauri::async_runtime::spawn_blocking(move || -> Result<Vec<BooruListed>> {
+            let mut conn=db.conn()?;
+            save_creator_listing_page(&mut conn,&svc,&id,b,&search,native.as_deref(),saved_next.as_deref(),&posts)?;
+            list_posts(&conn,posts,&tags)
+        }).await.map_err(|e| Error::other(e.to_string()))??;
+        let next = next.map(|n| if resume_locally {
+            format!("cached:{}",offset.unwrap_or(0)+items.len() as i64)
+        } else { format!("live:{n}") });
+        Ok(BooruPage {items,next})
     }
 
     /// Browse: a tag search on one booru, or on every booru that is on
@@ -4324,23 +4391,55 @@ pub(crate) fn save_post(conn: &r2d2_sqlite::rusqlite::Connection, p: &BooruPost,
 /// Keep a page of a creator's booru search and note the posts as theirs.
 /// Returns the ids not noted before.
 fn index_posts(conn: &mut crate::db::Conn, service: &str, creator_id: &str, b: Booru, posts: &[BooruPost]) -> Result<Vec<String>> {
-    if posts.is_empty() {
-        return Ok(Vec::new());
-    }
-    let tx = conn.transaction()?;
-    let mut link = tx.prepare_cached(
-        "INSERT OR IGNORE INTO booru_creator_posts (service, creator_id, booru, post_id, seen_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-    )?;
-    let mut new = Vec::new();
-    for p in posts {
-        save_post(&tx, p, None)?;
-        if link.execute(params![service, creator_id, b.key(), p.id, now()])? > 0 {
-            new.push(p.id.clone());
-        }
-    }
-    drop(link);
+    if posts.is_empty() { return Ok(Vec::new()); }
+    let tx=conn.transaction()?;
+    let new=link_creator_posts(&tx,service,creator_id,b,posts)?;
     tx.commit()?;
     Ok(new)
+}
+
+fn link_creator_posts(conn: &r2d2_sqlite::rusqlite::Connection, service: &str, creator_id: &str, b: Booru, posts: &[BooruPost]) -> Result<Vec<String>> {
+    let mut link=conn.prepare_cached("INSERT OR IGNORE INTO booru_creator_posts
+        (service,creator_id,booru,post_id,seen_at,sort_key) VALUES (?1,?2,?3,?4,?5,?6)")?;
+    let mut order=conn.prepare_cached("UPDATE booru_creator_posts SET sort_key=?5
+        WHERE service=?1 AND creator_id=?2 AND booru=?3 AND post_id=?4 AND sort_key IS NULL AND ?5 IS NOT NULL")?;
+    let mut new=Vec::new();
+    for p in posts {
+        save_post(conn,p,None)?;
+        let at=post_num(p);
+        let key=(at>0).then_some(at);
+        if link.execute(params![service,creator_id,b.key(),p.id,now(),key])?>0 {
+            new.push(p.id.clone());
+        } else if key.is_some() {
+            order.execute(params![service,creator_id,b.key(),p.id,key])?;
+        }
+    }
+    Ok(new)
+}
+
+/// Record membership and exact native continuation together. An old page
+/// arriving after a query change or a concurrent newer cursor cannot mark
+/// the creator finished or overwrite its resume position.
+pub(crate) fn save_creator_listing_page(conn: &mut crate::db::Conn, service: &str, creator_id: &str, b: Booru,
+    search: &str, previous: Option<&str>, next: Option<&str>, posts: &[BooruPost]) -> Result<bool> {
+    if next.is_some() && (next==previous || posts.is_empty()) {
+        return Err(Error::other("Creator Booru listing did not advance"));
+    }
+    let tx=conn.write_transaction()?;
+    let current: Option<Option<String>> = tx.query_row("SELECT listing_cursor FROM booru_creators
+        WHERE service=?1 AND creator_id=?2 AND booru=?3 AND search=?4",
+        params![service,creator_id,b.key(),search], |r|r.get(0)).optional()?;
+    let Some(current)=current else {return Ok(false)};
+    link_creator_posts(&tx,service,creator_id,b,posts)?;
+    if current.as_deref()!=previous { tx.commit()?; return Ok(false); }
+    tx.execute("UPDATE booru_creators SET listing_cursor=?5,
+        listing_pages=CASE WHEN ?6 IS NULL THEN 1 ELSE listing_pages+1 END,
+        indexed_at=CASE WHEN ?5 IS NULL THEN ?7 ELSE indexed_at END
+        WHERE service=?1 AND creator_id=?2 AND booru=?3 AND search=?4",
+        params![service,creator_id,b.key(),search,next,previous,now()])?;
+    tx.commit()?;
+    if next.is_some() { crate::booru_fill::wake_creator_listing(b); }
+    Ok(true)
 }
 
 /// A downloaded post of one of the sites (not a booru's) with the same file.
@@ -5023,7 +5122,7 @@ impl Core {
     ) -> Result<BooruQueued> {
         // A fully indexed, current mapping is independent of the gallery's
         // loaded pages. Queue it directly; otherwise walk the live listing.
-        let allow_stale = resting(b) || self.http.network.is_paused();
+        let allow_stale = true; // Opening or queueing a complete local list is not a refresh.
         let owner = self.clone();
         let (svc, id, name) = (service.to_owned(), creator_id.to_owned(), creator_name.to_owned());
         let cached = tauri::async_runtime::spawn_blocking(move || -> Result<Option<BooruQueued>> {
@@ -5120,8 +5219,9 @@ impl Core {
         }
         if ended {
             self.db.conn()?.execute(
-                "UPDATE booru_creators SET indexed_at = ?4 WHERE service = ?1 AND creator_id = ?2 AND booru = ?3",
-                params![service, creator_id, b.key(), now()],
+                "UPDATE booru_creators SET indexed_at=?4, listing_cursor=NULL, listing_pages=MAX(listing_pages,1)
+                  WHERE service=?1 AND creator_id=?2 AND booru=?3 AND search=?5",
+                params![service, creator_id, b.key(), now(), search],
             )?;
         }
         if !ended && matches!(how, Walk::QueueAll) {
