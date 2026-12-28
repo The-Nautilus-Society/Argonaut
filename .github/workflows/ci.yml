@@ -111,3 +111,8 @@ jobs:
         env:
           ARGONAUT_RAR_FIXTURES: ${{ runner.temp }}/argonaut-rar-fixtures
         working-directory: src-tauri
+      - name: Test extensionless download and managed shortcut migration
+        working-directory: src-tauri
+        run: |
+          cargo test --locked extensionless
+          cargo test --locked shortcut
