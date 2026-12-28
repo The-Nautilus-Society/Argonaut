@@ -1,0 +1,128 @@
+{
+  "@tanstack/query-core@5.108.4": {
+    "license": "MIT",
+    "repository": "https://github.com/TanStack/query",
+    "revision": null,
+    "source": "Exact npm package tarball includes original src/ TypeScript",
+    "evidence": "Inspected locked npm package: src/ included"
+  },
+  "@tanstack/react-query@5.108.4": {
+    "license": "MIT",
+    "repository": "https://github.com/TanStack/query",
+    "revision": null,
+    "source": "Exact npm package tarball includes original src/ TypeScript",
+    "evidence": "Inspected locked npm package: src/ included"
+  },
+  "@tanstack/react-virtual@3.14.31": {
+    "license": "MIT",
+    "repository": "https://github.com/TanStack/virtual",
+    "revision": null,
+    "source": "Exact npm package tarball includes original src/ TypeScript",
+    "evidence": "Inspected locked npm package: src/ included"
+  },
+  "@tanstack/virtual-core@3.19.16": {
+    "license": "MIT",
+    "repository": "https://github.com/TanStack/virtual",
+    "revision": null,
+    "source": "Exact npm package tarball includes original src/ TypeScript",
+    "evidence": "Inspected locked npm package: src/ included"
+  },
+  "@tauri-apps/api@2.13.0": {
+    "license": "Apache-2.0 OR MIT",
+    "repository": "https://github.com/tauri-apps/tauri",
+    "revision": "9379ff12ec0d87b969bb3e845acc5e34f19f5b31",
+    "source": "https://github.com/tauri-apps/tauri/archive/9379ff12ec0d87b969bb3e845acc5e34f19f5b31.tar.gz",
+    "evidence": "Verified tauri-v2.13.0 tag and packages/api/package.json version; registry omits gitHead"
+  },
+  "@tauri-apps/plugin-dialog@2.9.0": {
+    "license": "MIT OR Apache-2.0",
+    "repository": "https://github.com/tauri-apps/plugins-workspace",
+    "revision": "f1718bfee399f8ec865f2dad418346c6a0804b05",
+    "source": "https://github.com/tauri-apps/plugins-workspace/archive/f1718bfee399f8ec865f2dad418346c6a0804b05.tar.gz",
+    "evidence": "npm registry gitHead"
+  },
+  "@tauri-apps/plugin-opener@2.7.3": {
+    "license": "MIT OR Apache-2.0",
+    "repository": "https://github.com/tauri-apps/plugins-workspace",
+    "revision": "8c588be430d803019702f401e80b7cd5f1949aea",
+    "source": "https://github.com/tauri-apps/plugins-workspace/archive/8c588be430d803019702f401e80b7cd5f1949aea.tar.gz",
+    "evidence": "npm registry gitHead"
+  },
+  "cookie@1.1.1": {
+    "license": "MIT",
+    "repository": "https://github.com/jshttp/cookie",
+    "revision": "1b89eec4e33256ac31962f4c0d6e711fff478803",
+    "source": "https://github.com/jshttp/cookie/archive/1b89eec4e33256ac31962f4c0d6e711fff478803.tar.gz",
+    "evidence": "npm registry gitHead"
+  },
+  "csstype@3.2.4": {
+    "license": "MIT",
+    "repository": "https://github.com/frenic/csstype",
+    "revision": "d5d747bb385fb1d6554ec43785580fec03e5e558",
+    "source": "https://github.com/frenic/csstype/archive/d5d747bb385fb1d6554ec43785580fec03e5e558.tar.gz",
+    "evidence": "npm registry gitHead"
+  },
+  "dompurify@3.5.0": {
+    "license": "(MPL-2.0 OR Apache-2.0)",
+    "repository": "https://github.com/cure53/DOMPurify",
+    "revision": "dbed59119d6761e4fc321a4173355f77b2ee29db",
+    "source": "https://github.com/cure53/DOMPurify/archive/dbed59119d6761e4fc321a4173355f77b2ee29db.tar.gz",
+    "evidence": "npm registry gitHead"
+  },
+  "pdfjs-dist@6.5.438": {
+    "license": "Apache-2.0",
+    "repository": "https://github.com/mozilla/pdf.js",
+    "revision": "0a4153349dc473ba950fc17941c5ca7eda43c1de",
+    "source": "https://github.com/mozilla/pdf.js/archive/0a4153349dc473ba950fc17941c5ca7eda43c1de.tar.gz",
+    "evidence": "npm registry gitHead"
+  },
+  "react@19.3.1": {
+    "license": "MIT",
+    "repository": "https://github.com/react/react",
+    "revision": "61aa00df822d0eb76d0362eb8b6fdd3527693efe",
+    "source": "https://github.com/react/react/archive/61aa00df822d0eb76d0362eb8b6fdd3527693efe.tar.gz",
+    "evidence": "npm registry gitHead"
+  },
+  "react-dom@19.3.1": {
+    "license": "MIT",
+    "repository": "https://github.com/react/react",
+    "revision": "61aa00df822d0eb76d0362eb8b6fdd3527693efe",
+    "source": "https://github.com/react/react/archive/61aa00df822d0eb76d0362eb8b6fdd3527693efe.tar.gz",
+    "evidence": "npm registry gitHead"
+  },
+  "react-router@7.18.7": {
+    "license": "MIT",
+    "repository": "https://github.com/remix-run/react-router",
+    "revision": "821fe08dc14a23684788178b6cbe13522aea57de",
+    "source": "https://github.com/remix-run/react-router/archive/821fe08dc14a23684788178b6cbe13522aea57de.tar.gz",
+    "evidence": "Verified corresponding package release tags and package.json versions; registry omits gitHead"
+  },
+  "react-router-dom@7.18.7": {
+    "license": "MIT",
+    "repository": "https://github.com/remix-run/react-router",
+    "revision": "821fe08dc14a23684788178b6cbe13522aea57de",
+    "source": "https://github.com/remix-run/react-router/archive/821fe08dc14a23684788178b6cbe13522aea57de.tar.gz",
+    "evidence": "Verified corresponding package release tags and package.json versions; registry omits gitHead"
+  },
+  "scheduler@0.28.0": {
+    "license": "MIT",
+    "repository": "https://github.com/react/react",
+    "revision": "1d34f91dfde6bba84d08b683aaba164c7194dacb",
+    "source": "https://github.com/react/react/archive/1d34f91dfde6bba84d08b683aaba164c7194dacb.tar.gz",
+    "evidence": "npm registry gitHead"
+  },
+  "set-cookie-parser@2.7.3": {
+    "license": "MIT",
+    "repository": "https://github.com/nfriedly/set-cookie-parser",
+    "revision": "9327acee17e8fc67e6aada84961009bc696cf02c",
+    "source": "https://github.com/nfriedly/set-cookie-parser/archive/9327acee17e8fc67e6aada84961009bc696cf02c.tar.gz",
+    "evidence": "npm registry gitHead"
+  },
+  "thumbhash@0.1.1": {
+    "license": "MIT",
+    "repository": "https://github.com/evanw/thumbhash",
+    "revision": "d2e50a74ac26d1e2539c8b6160ea8828b5307de3",
+    "source": "https://github.com/evanw/thumbhash/archive/d2e50a74ac26d1e2539c8b6160ea8828b5307de3.tar.gz",
+    "evidence": "npm registry gitHead"
+  }
+}

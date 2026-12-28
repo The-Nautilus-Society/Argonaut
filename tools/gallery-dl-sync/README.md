@@ -3,8 +3,9 @@
 StashDDL takes facts from [gallery-dl](https://github.com/mikf/gallery-dl)
 for the sites and hosts it shares with it: hosts, API endpoints, query
 parameters, User-Agent and Referer rules, request pacing, URL patterns.
-gallery-dl is GPL-2.0 and StashDDL is MIT, so **never copy or translate its
-code**: read what changed and write our own.
+gallery-dl is GPL-2.0-only and future Argonaut releases are GPL-3.0-only. These
+licenses are not interchangeable, so **never copy or translate its code**:
+read what changed and write our own.
 
 ## What runs
 

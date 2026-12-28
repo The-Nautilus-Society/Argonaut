@@ -2,6 +2,7 @@ import { PROJECT_REPO_URL } from "../lib/projectLinks";
 import { useState, type RefObject } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import license from "../../LICENSE?raw";
+import legacyLicense from "../../LICENSE-MIT-legacy?raw";
 
 const links = [
   ["Source on GitHub", PROJECT_REPO_URL],
@@ -45,11 +46,17 @@ export function AboutDialog({ dialogRef, version, channel }: {
       </section>
 
       <section aria-labelledby="about-license">
-        <h3 id="about-license">MIT License</h3>
+        <h3 id="about-license">GNU GPL version 3 only</h3>
         <details>
           <summary>Read the license</summary>
           <pre>{license}</pre>
         </details>
+        <details>
+          <summary>Historical MIT notice</summary>
+          <p>Earlier MIT grants remain unchanged.</p>
+          <pre>{legacyLicense}</pre>
+        </details>
+        <p className="small muted">Third-party notices and corresponding source are supplied with each release.</p>
       </section>
 
       <nav className="row gap wrap" aria-label="Project links">

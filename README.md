@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  Windows · macOS · Linux · <a href="LICENSE">MIT License</a>
+  Windows · macOS · Linux · <a href="LICENSE">GPL-3.0-only</a>
 </p>
 
 <p align="center">
@@ -713,4 +713,13 @@ and copies the whole file for a bug report.
 
 ## License
 
-[MIT](LICENSE) © 2026 CuddleBear92
+The Argonaut project code in releases from this license transition onward is
+distributed as a combined work under [GNU GPL version 3 only](LICENSE)
+(SPDX: `GPL-3.0-only`). Earlier MIT releases and code already received under
+MIT retain their original grants; the [historical MIT notice](LICENSE-MIT-legacy)
+is preserved. Third-party components retain their own licenses, notices and
+attributions. Provider trademarks, site artwork, third-party content and data
+are not relicensed by this change.
+
+See [corresponding source and build instructions](docs/SOURCE.md) and
+[third-party notices](THIRD_PARTY_NOTICES.txt).

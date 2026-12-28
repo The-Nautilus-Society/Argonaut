@@ -1,0 +1,6 @@
+# Keep upstream license/notice texts exactly as reproduced, including original
+# CRLF and trailing spaces. Do not normalize or lint their whitespace.
+LICENSE -text -whitespace
+LICENSE-MIT-legacy -text -whitespace
+THIRD_PARTY_NOTICES.txt -text -whitespace
+compliance/UPSTREAM-NOTICES.txt -text -whitespace

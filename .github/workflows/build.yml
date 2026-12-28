@@ -26,6 +26,9 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: build-${{ github.ref }}
   # Never cancel a release half-way; superseded PR builds can go.
@@ -88,6 +91,45 @@ jobs:
           fi
           cat "$GITHUB_OUTPUT"
 
+  source:
+    name: Corresponding source and notices
+    needs: version
+    if: ${{ needs.version.outputs.skip != 'true' && (needs.version.outputs.release == 'true' || github.event_name == 'pull_request') }}
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - name: Checkout exact release source
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+        run: eval "$CHECKOUT"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+      - run: npm ci --ignore-scripts
+      - name: Assemble source and preserved notices
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p source-dist
+          python3 scripts/source-compliance.py source --version "$VERSION" --output "source-dist/Argonaut_${VERSION}_source.tar.gz"
+          cp THIRD_PARTY_NOTICES.txt "source-dist/Argonaut_${VERSION}_THIRD_PARTY_NOTICES.txt"
+          cp LICENSE "source-dist/Argonaut_${VERSION}_LICENSE.txt"
+          cp LICENSE-MIT-legacy "source-dist/Argonaut_${VERSION}_LICENSE-MIT-legacy.txt"
+      - uses: actions/upload-artifact@v4
+        if: needs.version.outputs.release == 'true'
+        with:
+          name: Argonaut-source
+          if-no-files-found: error
+          retention-days: 30
+          path: source-dist/*
+
   build:
     name: Build (${{ matrix.name }})
     needs: version
@@ -101,14 +143,15 @@ jobs:
       platform: ${{ matrix.name }}
       runner: ${{ matrix.runner }}
       version: ${{ needs.version.outputs.version }}
+      upload_artifacts: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft != true }}
     secrets:
-      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+      TAURI_SIGNING_PRIVATE_KEY: ${{ needs.version.outputs.release == 'true' && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ needs.version.outputs.release == 'true' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
 
   macos-release:
     name: Build (macos release)
     needs: version
-    if: ${{ needs.version.outputs.release == 'true' && needs.version.outputs.skip != 'true' }}
+    if: ${{ needs.version.outputs.release == 'true' && needs.version.outputs.skip != 'true' && github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feature/testing') }}
     uses: ./.github/workflows/package-platform.yml
     with:
       platform: macos
@@ -122,8 +165,8 @@ jobs:
   # artifact is already ready, the same step can publish all platforms.
   release:
     name: Publish release
-    needs: [version, build]
-    if: ${{ !cancelled() && needs.version.outputs.release == 'true' }}
+    needs: [version, build, source]
+    if: ${{ !cancelled() && needs.version.outputs.release == 'true' && needs.source.result == 'success' && github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feature/testing') }}
     runs-on: ubuntu-latest
     outputs:
       macos_published: ${{ steps.publish.outputs.macos_published }}
@@ -161,6 +204,13 @@ jobs:
         run: |
           set -euo pipefail
           has() { [ -n "$(find "artifacts/Argonaut-$1" -type f 2>/dev/null | head -1)" ]; }
+          if ! test -f "artifacts/Argonaut-source/Argonaut_${VERSION}_source.tar.gz" ||
+             ! test -f "artifacts/Argonaut-source/Argonaut_${VERSION}_THIRD_PARTY_NOTICES.txt" ||
+             ! test -f "artifacts/Argonaut-source/Argonaut_${VERSION}_LICENSE.txt" ||
+             ! test -f "artifacts/Argonaut-source/Argonaut_${VERSION}_LICENSE-MIT-legacy.txt"; then
+            echo "::error::Corresponding source or notices missing: no release"
+            exit 1
+          fi
           for os in windows linux; do
             if ! has "$os"; then
               echo "::error::The $os build is missing: no release"
@@ -212,6 +262,11 @@ jobs:
               echo
               echo "**All changes:** https://github.com/${GITHUB_REPOSITORY}/compare/${PREV}...v${VERSION}"
             fi
+            echo
+            echo "**License and corresponding source (GPL-3.0-only):**"
+            echo "- [Source and exact dependency source directions](https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/Argonaut_${VERSION}_source.tar.gz)"
+            echo "- [Third-party notices](https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/Argonaut_${VERSION}_THIRD_PARTY_NOTICES.txt)"
+            echo "- [GPL license](https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/Argonaut_${VERSION}_LICENSE.txt) and [historical MIT notice](https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/Argonaut_${VERSION}_LICENSE-MIT-legacy.txt)"
             if [ "$MAC" != "true" ]; then
               echo
               echo "_macOS is not available yet; if the build succeeds it will be added to this release._"
@@ -292,7 +347,7 @@ jobs:
     needs: [version, release, macos-release]
     # Retries can supply a rebuilt artifact or repair an existing version's
     # testing manifest, so only suppress the duplicate upload on the first run.
-    if: ${{ needs.version.outputs.release == 'true' && (github.run_attempt != '1' || needs.release.outputs.macos_published != 'true') }}
+    if: ${{ needs.version.outputs.release == 'true' && github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feature/testing') && (github.run_attempt != '1' || needs.release.outputs.macos_published != 'true') }}
     runs-on: ubuntu-latest
     concurrency:
       group: stashddl-release-assets

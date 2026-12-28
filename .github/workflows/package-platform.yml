@@ -12,6 +12,10 @@ on:
       version:
         required: true
         type: string
+      upload_artifacts:
+        required: false
+        type: boolean
+        default: true
     secrets:
       TAURI_SIGNING_PRIVATE_KEY:
         required: false
@@ -94,7 +98,9 @@ jobs:
           cp src-tauri/target/release/TheArgonaut.exe "$out/Argonaut_${VERSION}_x64-portable.exe"
           cp src-tauri/target/release/TheArgonaut.exe "$out/zip/TheArgonaut.exe"
           echo "Delete this file to make The Argonaut use the system app-data folder." > "$out/zip/portable"
-          (cd "$out/zip" && 7z a -tzip "../Argonaut_${VERSION}_x64-portable.zip" TheArgonaut.exe portable > /dev/null)
+          cp LICENSE LICENSE-MIT-legacy THIRD_PARTY_NOTICES.txt "$out/zip/"
+          cp docs/SOURCE.md "$out/zip/SOURCE.md"
+          (cd "$out/zip" && 7z a -tzip "../Argonaut_${VERSION}_x64-portable.zip" TheArgonaut.exe portable LICENSE LICENSE-MIT-legacy THIRD_PARTY_NOTICES.txt SOURCE.md > /dev/null)
           rm -rf "$out/zip"
           if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then
             npx tauri signer sign "$out/Argonaut_${VERSION}_x64-portable.exe"
@@ -119,7 +125,12 @@ jobs:
           done
           ls -la "$dir"
 
+      - name: Verify legal resources in native package
+        shell: bash
+        run: python scripts/check-legal-package.py "${{ inputs.platform }}" "$VERSION"
+
       - uses: actions/upload-artifact@v4
+        if: inputs.upload_artifacts
         with:
           name: Argonaut-${{ inputs.platform }}
           if-no-files-found: error
