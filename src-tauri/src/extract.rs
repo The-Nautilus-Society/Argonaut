@@ -611,7 +611,7 @@ fn rar_manifest(listing: &str) -> Result<(HashMap<PathBuf, Option<u64>>, bool)> 
         if line.is_empty() {
             add(&fields)?;
             fields.clear();
-        } else if line == "Enter password:" && fields.is_empty() {
+        } else if matches!(line, "Enter password:" | "Enter password (will not be echoed):") && fields.is_empty() {
             continue;
         } else {
             let (k, v) = line.split_once(" = ").ok_or_else(bad)?;
@@ -935,6 +935,9 @@ mod tests {
         assert!(rar_path("folder/normal.txt").is_ok());
         let item = "Path = a\nFolder = -\nSize = 1\nAttributes = -rw-r--r--\nEncrypted = -\n";
         assert!(rar_manifest(item).is_ok());
+        for prompt in ["Enter password:", "Enter password (will not be echoed):"] {
+            assert!(rar_manifest(&format!("{prompt}\n{item}")).is_ok());
+        }
         for extra in ["Symbolic Link = ../target\n", "Hard Link = target\n", "Copy Link = target\n", "Alternate Stream = +\n", "Split After = +\n"] {
             assert!(rar_manifest(&format!("{item}{extra}")).is_err());
         }
