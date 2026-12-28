@@ -845,6 +845,9 @@ export function postDisplayTitle(p: { id: string; title: string; text: string })
  * skips text-only posts in the site's own order. */
 export interface PostNav {
   ids?: string[];
+  /** Full source identities for unified cross-platform lists. */
+  refs?: PostCopy[];
+  linked?: boolean;
   skipText?: boolean;
   /** Opened from one site's list of a creator on several: that site's copy only. */
   only?: boolean;
@@ -892,15 +895,23 @@ export interface AccountSuggestion {
 }
 
 /** One site's copy of a post. */
-export interface PostCopy {
+export interface CreatorSource {
   site: SiteId;
+  service: string;
   creatorId: string;
 }
+export interface PostCopy extends CreatorSource {
+  postId: string;
+  title?: string;
+  published?: number;
+}
+export const postCopy = (p: Post): PostCopy => ({ site: p.site, service: p.service, creatorId: p.creatorId, postId: p.id });
+export const postCopyKey = (p: PostCopy): string => JSON.stringify([p.site, p.service, p.creatorId, p.postId]);
 
 /** A post as all of the creator's sites have it: the text of the copy
  * updated last, the files of all of them (each once). */
 export type PostDescription = PostCopy & { text: string; html: string | null };
-export type MergedPostDetail = Post & { copies: PostCopy[]; textFrom: SiteId; descriptionAlternatives?: PostDescription[] };
+export type MergedPostDetail = Post & { copies: PostCopy[]; textFrom: SiteId; textSource: PostCopy; fileSources?: Record<string, PostCopy>; descriptionAlternatives?: PostDescription[] };
 
 /** Text with no files of its own and no links to files on MEGA, Google Drive, catbox, pixeldrain, Dropbox, RedGifs, Gofile and the other supported file hosts. */
 export function isTextOnly(p: Post): boolean {
@@ -926,9 +937,9 @@ export type MergedCreator = Creator & {
   copies: Creator[];
 };
 /** A post across sites: the copy shown, and the other sites that have it. */
-export type MergedPost = Post & { alsoOn: SiteId[] };
+export type MergedPost = Post & { alsoOn: SiteId[]; copies?: PostCopy[] };
 /** Where each site's feed is up to. */
-export type FeedCursor = Partial<Record<SiteId, number>>;
+export type FeedCursor = Partial<Record<string, number>>;
 export interface MergedPostPage {
   items: MergedPost[];
   /** For the next page; null at the end. */
@@ -1997,11 +2008,14 @@ export const api = {
     invoke<MergedPostPage>("get_all_posts", { query, cursor }),
   /** A post (its stored copy when there is one; `force`: ask the site now). */
   post: (r: Ref, postId: string, force = false) => invoke<Post>("get_post", { ...r, postId, force }),
-  mergedPost: (r: Ref, postId: string, force = false) => invoke<MergedPostDetail>("get_merged_post", { ...r, postId, force }),
+  mergedPost: (r: Ref, postId: string, force = false, linked = false) => invoke<MergedPostDetail>("get_merged_post", { ...r, postId, force, linked }),
   postStates: (r: Ref, postIds: string[]) =>
     invoke<PostDownloadState[]>("get_post_download_states", { ...r, postIds }),
   archiveLinks: (r: Ref, postId: string) => invoke<PostArchiveLinks>("archive_links", { ...r, postId }),
-  localFiles: (r: Ref, postId: string) => invoke<LocalFile[]>("get_local_files", { ...r, postId }),
+  localFiles: (r: Ref, postId: string, linked = false) => invoke<LocalFile[]>("get_local_files", { ...r, postId, linked }),
+  separateLinkedPost: (source: PostCopy) => invoke<void>("separate_linked_post", { source }),
+  linkedPostFileTypes: (posts: PostCopy[]) => invoke<{ source: PostCopy; files: CreatorPostFiles }[]>("linked_post_file_types", { posts }),
+  linkedPostStates: (posts: PostCopy[]) => invoke<{ source: PostCopy; state: PostDownloadState }[]>("linked_post_states", { posts }),
   openLocalFile: (id: number) => invoke<void>("open_local_file", { id }),
   dragLibraryFiles: (ids: number[], maxBytes: number | null) => invoke<void>("drag_library_files", { ids, maxBytes }),
   openLocalFolder: (id: number) => invoke<void>("open_local_folder", { id }),
@@ -2037,10 +2051,10 @@ export const api = {
   refreshIndex: (siteId: SiteId) => invoke<number>("refresh_index", { siteId }),
 
   downloadPost: (r: Ref, postId: string, extractArchives = false) => invoke<number>("download_post", { ...r, postId, extractArchives }),
-  downloadPostSelection: (r: Ref, postId: string, allMirrors: boolean, urls: string[], extractAfter = false) =>
-    invoke<number>("download_post_selection", { ...r, postId, allMirrors, urls, extractAfter }),
+  downloadPostSelection: (r: Ref, postId: string, allMirrors: boolean, urls: string[], extractAfter = false, linked = false) =>
+    invoke<number>("download_post_selection", { ...r, postId, allMirrors, urls, extractAfter, linked }),
   /** Download a post from every site that has it, each file once. */
-  downloadMergedPost: (r: Ref, postId: string, extractArchives = false) => invoke<number>("download_merged_post", { ...r, postId, extractArchives }),
+  downloadMergedPost: (r: Ref, postId: string, extractArchives = false, linked = false) => invoke<number>("download_merged_post", { ...r, postId, extractArchives, linked }),
   postQueuedFiles: (service: string, postId: string) =>
     invoke<[string, string | null][]>("post_queued_files", { service, postId }),
   downloadCreator: (r: Ref) => invoke<void>("download_creator", r),
@@ -2197,12 +2211,15 @@ export const api = {
   managedCreators: () => invoke<ManagedCreator[]>("managed_creators"),
   /** Look up all of My creators on the other active sites; progress comes as a job. */
   linkAllMyCreators: () => invoke<{ checked: number; found: number; failed: number }>("link_all_my_creators"),
-  creatorLibraryPosts: (r: Ref, offset: number, limit = 60, allSites = false) =>
-    invoke<Page<LibraryPost>>("creator_library_posts", { ...r, offset, limit, allSites }),
+  creatorLibraryPosts: (r: Ref, offset: number, limit = 60, allSites = false, linked = false) =>
+    invoke<Page<LibraryPost>>("creator_library_posts", { ...r, offset, limit, allSites, linked }),
   /** One creator's posts from all of its copies (each post once). */
   mergedCreatorPosts: (r: Ref, query: PostQuery, cursor: FeedCursor | null) =>
     invoke<MergedPostPage>("get_merged_creator_posts", { ...r, query, cursor }),
   /** The creator's copies on the enabled sites, in the sites' order. */
+  linkedCreatorPosts: (r: Ref, query: PostQuery, cursor: FeedCursor | null) =>
+    invoke<MergedPostPage>("get_linked_creator_posts", { ...r, query, cursor }),
+  linkedCreatorSources: (r: Ref) => invoke<CreatorSource[]>("linked_creator_sources", r),
   creatorCopies: (r: Ref) => invoke<[SiteId, string][]>("creator_copies", r),
   /** The site a creator's files come from first (null: the sites' order). */
   changelog: (page: number) => invoke<Release[]>("changelog", { page }),

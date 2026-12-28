@@ -2734,7 +2734,7 @@ impl Core {
     }
 
     /// Download states from this site's own downloads and library.
-    fn own_post_states(
+    pub(crate) fn own_post_states(
         &self,
         conn: &crate::db::Conn,
         site: SiteId,
@@ -2814,7 +2814,7 @@ impl Core {
     }
 
     /// Library files of a post that are on disk (by the library's record).
-    fn library_for_post(
+    pub(crate) fn library_for_post(
         &self,
         conn: &crate::db::Conn,
         site: SiteId,

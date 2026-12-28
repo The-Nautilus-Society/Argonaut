@@ -31,6 +31,7 @@ mod creator_lists;
 mod creator_profiles;
 mod browse_files;
 mod crosssite;
+mod cross_posts;
 mod db;
 mod db_optimization;
 mod deeplink;
@@ -653,6 +654,11 @@ pub fn run() {
             commands::search_all_creators,
             commands::get_all_posts,
             commands::get_merged_creator_posts,
+            commands::get_linked_creator_posts,
+            commands::linked_creator_sources,
+            commands::linked_post_states,
+            commands::linked_post_file_types,
+            commands::separate_linked_post,
             commands::get_merged_post,
             commands::linked_accounts,
             commands::account_suggestions,

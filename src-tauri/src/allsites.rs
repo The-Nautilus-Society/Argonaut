@@ -317,7 +317,11 @@ fn merge_creator_pages(
 #[serde(rename_all = "camelCase")]
 pub struct PostCopy {
     pub site: SiteId,
+    pub service: String,
     pub creator_id: String,
+    pub post_id: String,
+    pub title: String,
+    pub published: i64,
 }
 
 /// A post as all of the creator's sites have it: the text of the copy
@@ -332,6 +336,9 @@ pub struct MergedPostDetail {
     pub copies: Vec<PostCopy>,
     /// The site whose title and text were picked first.
     pub text_from: SiteId,
+    pub text_source: PostCopy,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    pub file_sources: HashMap<String, crate::cross_posts::PostRef>,
     /// Other descriptions in full/newest order. Only the client can tell
     /// whether a description is still visible after HTML sanitization.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -342,7 +349,9 @@ pub struct MergedPostDetail {
 #[serde(rename_all = "camelCase")]
 pub struct PostDescription {
     site: SiteId,
+    service: String,
     creator_id: String,
+    post_id: String,
     text: String,
     html: Option<String>,
 }
@@ -483,11 +492,15 @@ pub(crate) fn merge_post_copies(
     }).collect::<Vec<_>>();
     alternatives.sort_by_key(|(_, (_, _, p))| std::cmp::Reverse(rank(p)));
     Some(MergedPostDetail {
-        copies: found.iter().map(|(s, c, _)| PostCopy { site: *s, creator_id: c.clone() }).collect(),
+        copies: found.iter().map(|(s, c, p)| PostCopy { site: *s, service: p.service.clone(), creator_id: c.clone(), post_id: p.id.clone(), title:p.title.clone(), published:p.published }).collect(),
         text_from: found[ti].0,
+        text_source: PostCopy { site: found[ti].0, service: text.service.clone(), creator_id: found[ti].1.clone(), post_id: text.id.clone(), title:text.title.clone(), published:text.published },
+        file_sources: HashMap::new(),
         description_alternatives: alternatives.into_iter().map(|(_, (site, cid, p))| PostDescription {
             site: *site,
+            service: p.service.clone(),
             creator_id: cid.clone(),
+            post_id: p.id.clone(),
             text: p.text.clone(),
             html: p.html.clone(),
         }).collect(),

@@ -1010,3 +1010,15 @@ CREATE TABLE IF NOT EXISTS creator_lists (
     creators  TEXT NOT NULL,
     cover_png BLOB
 );
+
+-- Recoverable unified post identity hints; source references stay independent.
+CREATE TABLE IF NOT EXISTS cross_post_matches (
+    source  TEXT PRIMARY KEY,
+    members TEXT NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS cross_post_separations (
+    source TEXT NOT NULL,
+    other  TEXT NOT NULL,
+    PRIMARY KEY(source,other)
+) WITHOUT ROWID;

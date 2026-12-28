@@ -23,6 +23,7 @@ export function PostMenu({
   link,
   linkState,
   onDownload,
+  linked = false,
   at,
   onClose,
 }: {
@@ -31,6 +32,7 @@ export function PostMenu({
   link: string;
   linkState: unknown;
   onDownload?: (p: Post) => void;
+  linked?: boolean;
   at: PostMenuState;
   onClose: () => void;
 }) {
@@ -82,6 +84,7 @@ export function PostMenu({
       <button onClick={run(async () => { await copyText(appPageLink(post.site, post.service, post.creatorId, post.id)); notify("Argonaut link copied"); })}>Copy Argonaut link</button>
       <button disabled={!info} onClick={run(async () => { await copyText(siteUrl(info, postPath(post.site, post.service, post.creatorId, post.id))); notify("Site link copied"); })}>Copy site link</button>
       {onDownload && post.files.length > 0 && <button onClick={run(async () => onDownload(post))}>Download post</button>}
+      {!linked && <>
       <hr />
       <button
         className="danger"
@@ -104,6 +107,7 @@ export function PostMenu({
       >
         Never download this post…
       </button>
+      </>}
       <button
         className="danger"
         title="Hide this creator everywhere (search, feeds) and unfollow them. Files on disk are kept; the Blacklist page undoes it."

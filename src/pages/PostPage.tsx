@@ -10,7 +10,7 @@ import { useOverlayClose } from "../lib/overlay";
 import { appCreatorPath, appPostPath, useGoUp } from "../lib/nav";
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
-import { api, BLOCKED_FILE, BLOCKED_POST, externalHost, isArchiveName, isDm, postDisplayTitle, ref, isTextOnly, type ArchiveOverlap, type AutoTags, type JobEvent, type LocalFile, type MediaFile, type MergedPostDetail, type Post, type PostCopy, type PostEmbed, type PostNav, type SiteId, type TwinPair } from "../lib/api";
+import { api, BLOCKED_FILE, BLOCKED_POST, externalHost, isArchiveName, isDm, postDisplayTitle, ref, isTextOnly, postCopyKey, type ArchiveOverlap, type AutoTags, type JobEvent, type LocalFile, type MediaFile, type MergedPostDetail, type Post, type PostCopy, type PostEmbed, type PostNav, type SiteId, type TwinPair } from "../lib/api";
 import { isSiteId, postPath, siteUrl, useSites } from "../lib/site";
 import { cached, formatBytes, formatDate, formatDateTime, formatDuration, localSrc, remote, thumbSrc, viewKind } from "../lib/media";
 import { LoopVideo } from "../components/LoopVideo";
@@ -393,10 +393,16 @@ export function PostPage() {
   const opened = location.state as {
     only?: boolean;
     postNav?: PostNav;
-    sourcePicker?: { service: string; postId: string; copies: PostCopy[]; anchor: PostCopy };
+    linked?: boolean;
+    sourcePicker?: { copies: PostCopy[]; anchor: PostCopy };
   } | null;
+  const currentSource: PostCopy = {site, service, creatorId, postId};
+  const postNav = opened?.postNav;
+  const linkedContext = !!(opened?.linked || postNav?.linked);
+  const linked = linkedContext && !(opened?.only ?? postNav?.only);
+  const target = (id: string) => postNav?.refs?.find((r) => postCopyKey(r) === id) ?? {site,service,creatorId,postId:id};
   const copies = useQuery({ queryKey: ["creatorCopies", site, service, creatorId], queryFn: () => api.creatorCopies(r), staleTime: 300_000 });
-  const merged = (copies.data?.length ?? 0) > 1 && !(opened?.only ?? opened?.postNav?.only);
+  const merged = linked || ((copies.data?.length ?? 0) > 1 && !(opened?.only ?? postNav?.only));
   const [refreshing, setRefreshing] = useState(false);
   const [linkLookups, setLinkLookups] = useState<Record<string, PostLinkProgress>>({});
   useEffect(() => setLinkLookups({}), [site, service, creatorId, postId, merged]);
@@ -411,28 +417,38 @@ export function PostPage() {
     });
   });
   const ready = copies.isSuccess || copies.isError;
-  const postKey = (id: string | null) => ["post", site, service, creatorId, id, merged ? "all" : "one"];
-  const fetchPost = (id: string): Promise<Post> => (merged ? api.mergedPost(r, id) : api.post(r, id));
+  const postKey = (id: string | null) => {
+    const t = id == null ? {...currentSource, postId: null} : target(id);
+    return ["post", t.site, t.service, t.creatorId, t.postId, linked ? "linked" : merged ? "all" : "one"];
+  };
+  const fetchPost = (id: string): Promise<Post> => {
+    const t = target(id);
+    const rr = ref(t.site,t.service,t.creatorId);
+    return merged ? api.mergedPost(rr,t.postId,false,linked) : api.post(rr,t.postId);
+  };
+  const fetchLocal = (id: string) => {
+    const t = target(id);
+    return api.localFiles(ref(t.site,t.service,t.creatorId),t.postId,linked);
+  };
   const post = useQuery({ queryKey: postKey(postId), queryFn: () => fetchPost(postId), enabled: ready });
   // The sites that have this post (only those are offered; none when just
   // one has it). One site's copy open: asked of the merged post, which
   // comes from what's stored.
   const postCopies = useQuery({
-    queryKey: postKey(postId).slice(0, 5).concat("all"),
-    queryFn: () => api.mergedPost(r, postId),
-    enabled: ready && !merged && (copies.data?.length ?? 0) > 1,
+    queryKey: postKey(postId).slice(0, 5).concat(linkedContext ? "linked" : "all"),
+    queryFn: () => api.mergedPost(r, postId, false, linkedContext),
+    enabled: ready && !merged && (linkedContext || (copies.data?.length ?? 0) > 1),
     staleTime: 600_000,
   });
   const knownSources = opened?.sourcePicker;
   const freshSources = (merged ? (post.data as MergedPostDetail | undefined) : postCopies.data)?.copies ?? [];
   // An icon switch shares the known copies only for this post. A new anchor
   // can take time to load and may return only the copies it has cached.
-  const carriedSources = knownSources?.service === service && knownSources.postId === postId
-    && knownSources.copies.some((c) => c.site === site && c.creatorId === creatorId)
+  const carriedSources = (!linked || freshSources.length===0) && knownSources?.copies.some((c) => postCopyKey(c) === postCopyKey(currentSource))
     ? knownSources.copies : [];
-  const siteRow = [...new Map([...carriedSources, ...freshSources].map((c) => [c.site, c])).values()];
-  const anchor = carriedSources.length && knownSources ? knownSources.anchor : { site, creatorId };
-  const sourcePicker = { service, postId, copies: siteRow, anchor };
+  const siteRow = [...new Map([...carriedSources, ...freshSources].map((c) => [postCopyKey(c), c])).values()];
+  const anchor = carriedSources.length && knownSources ? knownSources.anchor : currentSource;
+  const sourcePicker = { copies: siteRow, anchor };
   // The creator's name while a post loads (same query as the creator page,
   // so it's usually cached already).
   const creatorInfo = useQuery({
@@ -441,8 +457,9 @@ export function PostPage() {
     staleTime: 600_000,
   });
   const states = useQuery({
-    queryKey: ["postStates", site, service, creatorId, "single", postId],
-    queryFn: () => api.postStates(r, [postId]),
+    queryKey: ["postStates", site, service, creatorId, "single", postId, linked, linked ? post.dataUpdatedAt : 0],
+    queryFn: async () => linked ? (await api.linkedPostStates([currentSource])).map((it) => it.state) : api.postStates(r, [postId]),
+    enabled: !linked || !!post.data,
   });
   const playbackFallback = useQuery({
     queryKey: ["versionPlaybackFallback", site, service, creatorId, postId, post.dataUpdatedAt, states.data?.[0]?.failed, states.data?.[0]?.state],
@@ -450,8 +467,8 @@ export function PostPage() {
     enabled: !!post.data,
   }).data;
   const local = useQuery({
-    queryKey: ["localFiles", site, service, creatorId, postId],
-    queryFn: () => api.localFiles(r, postId),
+    queryKey: ["localFiles", site, service, creatorId, postId, linked],
+    queryFn: () => api.localFiles(r, postId, linked),
   });
   // Files of this post that are also in one of the creator's extracted
   // archives, and what this post's archives share with other posts.
@@ -460,8 +477,8 @@ export function PostPage() {
     queryFn: () => api.archiveLinks(r, postId),
   });
   const viewerQueue = useQuery({
-    queryKey: ["postQueuedFiles", service, postId],
-    queryFn: () => api.postQueuedFiles(service, postId),
+    queryKey: ["postQueuedFiles", service, postId, linked, linked ? freshSources.map(postCopyKey) : []],
+    queryFn: async () => linked && freshSources.length ? (await Promise.all(freshSources.map(c => api.postQueuedFiles(c.service,c.postId)))).flat() : api.postQueuedFiles(service, postId),
     enabled: viewing != null,
   });
   const viewerRequest = useRef(false);
@@ -503,7 +520,8 @@ export function PostPage() {
   };
   const restore = async (url: string, name: string) => {
     try {
-      await api.undeleteFile(site, service, creatorId, postId, url);
+      const c = (post.data as MergedPostDetail | undefined)?.fileSources?.[url] ?? currentSource;
+      await api.undeleteFile(c.site, c.service, c.creatorId, c.postId, url);
       notify(`${name} can be downloaded again`);
       refreshFiles();
     } catch (e) {
@@ -511,7 +529,7 @@ export function PostPage() {
     }
   };
   const dl = useMutation({
-    mutationFn: (extract: boolean) => (merged ? api.downloadMergedPost(r, postId, extract) : api.downloadPost(r, postId, extract)),
+    mutationFn: (extract: boolean) => (merged ? api.downloadMergedPost(r, postId, extract, linked) : api.downloadPost(r, postId, extract)),
     onSuccess: (n) => {
       notify(n > 0 ? `Queued ${n} file${n === 1 ? "" : "s"}` : "Nothing to download: everything is on disk or already in the queue");
       states.refetch();
@@ -520,7 +538,7 @@ export function PostPage() {
   });
 
   const downloadSelection = useMutation({
-    mutationFn: (urls: string[]) => api.downloadPostSelection(r, postId, merged, urls),
+    mutationFn: (urls: string[]) => api.downloadPostSelection(r, postId, merged, urls, false, linked),
     onSuccess: (n, urls) => {
       notify(n > 0 ? `Queued ${n} file${n === 1 ? "" : "s"}` : "No selected files needed queueing");
       setSelected((old) => new Set([...old].filter((url) => !urls.includes(url))));
@@ -529,7 +547,7 @@ export function PostPage() {
     onError: (e) => notify(String(e), "err"),
   });
   const downloadArchive = useMutation({
-    mutationFn: (url: string) => api.downloadPostSelection(r, postId, merged, [url], true),
+    mutationFn: (url: string) => api.downloadPostSelection(r, postId, merged, [url], true, linked),
     onSuccess: (n) => {
       notify(n > 0 ? "Downloading the archive, then extracting into a new folder" : "Archive already requested or unavailable");
       void states.refetch();
@@ -540,30 +558,28 @@ export function PostPage() {
   const description = useMemo(() => {
     if (!p) return null;
     const combined = merged ? p as MergedPostDetail : undefined;
-    const source = combined?.textFrom ?? site;
-    const cid = combined?.copies.find((c) => c.site === source)?.creatorId ?? creatorId;
-    return selectPostDescription({ site: source, creatorId: cid, html: p.html, text: p.text },
+    const source = combined?.textSource ?? currentSource;
+    return selectPostDescription({ ...source, html: p.html, text: p.text },
       combined?.descriptionAlternatives ?? [], (id) => sites?.find((s) => s.id === id)?.baseUrl ?? "", postVideos);
   }, [p, merged, site, creatorId, sites, postVideos]);
   // Gofile links without a Premium token: downloaded in Gofile's own window,
   // from each copy of the post that has them, with what was saved so far.
-  const gofileCopies = useMemo<[SiteId, string][]>(() => (merged && copies.data?.length
-    ? copies.data.map(([s, id]) => [s, id] as [SiteId, string])
-    : [[site, creatorId]]), [merged, copies.data, site, creatorId]);
+  const gofileCopies = linked && freshSources.length ? freshSources : merged && copies.data?.length
+    ? copies.data.map(([s, id]) => ({site:s,service,creatorId:id,postId})) : [currentSource];
   const gofileLinkQueries = useQueries({
-    queries: gofileCopies.map(([s, id]) => ({
-      queryKey: ["gofileLinks", s, service, id, postId],
-      queryFn: () => api.gofilePostLinks(s, service, id, postId),
+    queries: gofileCopies.map((c) => ({
+      queryKey: ["gofileLinks", c.site, c.service, c.creatorId, c.postId],
+      queryFn: () => api.gofilePostLinks(c.site, c.service, c.creatorId, c.postId),
       enabled: !!p,
       staleTime: 60_000,
     })),
   });
   const gofileLinks = useMemo(() => {
-    const found = new Map<string, { url: string; site: SiteId; creatorId: string; caught: number }>();
+    const found = new Map<string, PostCopy & { url: string; caught: number }>();
     gofileLinkQueries.forEach((q, i) => {
       for (const link of q.data ?? []) {
         const old = found.get(link.url);
-        if (!old) found.set(link.url, { ...link, site: gofileCopies[i][0], creatorId: gofileCopies[i][1] });
+        if (!old) found.set(link.url, { ...link, ...gofileCopies[i] });
         else old.caught = Math.max(old.caught, link.caught);
       }
     });
@@ -608,7 +624,7 @@ export function PostPage() {
       m.delete(f.url);
       // Once a source gives a SHA-256, a same-name file on another
       // mirror must match it, even if its byte count happens to match.
-      const hit = h ? byHash.get(h) : f.size ? byNameSize.get(`${f.name.toLowerCase()}|${f.size}`) : undefined;
+      const hit = h ? byHash.get(h) : !linked && f.size ? byNameSize.get(`${f.name.toLowerCase()}|${f.size}`) : undefined;
       if (hit) m.set(f.url, hit);
     }
     // Another version of a file (file rules' twins) downloaded because the
@@ -619,7 +635,7 @@ export function PostPage() {
       else if (!m.has(l.originalUrl!)) m.set(l.originalUrl!, l);
     }
     return m;
-  }, [local.data, post.data?.files, post.data?.versions]);
+  }, [local.data, post.data?.files, post.data?.versions, linked]);
   const skipped = useMemo(() => new Map((p?.skipped ?? []).map((x) => [x.url, x.reason])), [p]);
   const twins = useMemo(() => new Map((p?.skipped ?? []).filter((x) => x.twin).map((x) => [x.url, x.twin!])), [p]);
   const deletedFiles = (p?.skipped ?? []).filter((x) => x.reason === DELETED).length;
@@ -630,11 +646,21 @@ export function PostPage() {
     const files = p?.files ?? [];
     // A post-wide preview marker describes the site's own attachments,
     // not files the creator links to on MEGA or other external hosts.
-    return groupFiles(
-      p?.preview ? files.map((f) => f.previewOnly || externalHost(f.url) ? f : { ...f, previewOnly: true }) : files,
-      localByUrl, skipped, twins,
-    );
-  }, [p?.files, p?.preview, localByUrl, skipped, twins]);
+    const normalized = p?.preview ? files.map((f) => f.previewOnly || externalHost(f.url) ? f : { ...f, previewOnly: true }) : files;
+    if (linked) {
+      // Multipart archive names are scoped to the real post; never assemble
+      // chunks with identical names belonging to distinct linked accounts.
+      const buckets = new Map<string, MediaFile[]>();
+      for (const f of normalized) {
+        const key = postCopyKey((p as MergedPostDetail | undefined)?.fileSources?.[f.url] ?? currentSource);
+        const bucket = buckets.get(key) ?? [];
+        bucket.push(f); buckets.set(key,bucket);
+      }
+      const combined = [...buckets.values()].map((bucket) => groupFiles(bucket,localByUrl,skipped,twins));
+      return {wanted: combined.flatMap(g=>g.wanted).sort(byName),skippedGroups:combined.flatMap(g=>g.skippedGroups).sort(byName)};
+    }
+    return groupFiles(normalized, localByUrl, skipped, twins);
+  }, [p?.files, p?.preview, localByUrl, skipped, twins, linked]);
   // The grid's aggregate state can come from another mirror of the post.
   // On one source's page, don't let that block a missing known original.
   const needsOriginal = !merged && st?.state === "complete" && local.isSuccess && grouped.wanted.some(
@@ -699,7 +725,8 @@ export function PostPage() {
   // over them; clicking one still opens it.
   // Unextracted archives and other unsupported files are passed over.
   const items: ViewerItem[] = ordered.map((g) => {
-    const it = { ...viewerItem(g), details: { post: { site, service, creatorId, postId }, file: g } };
+    const origin = (p as MergedPostDetail | undefined)?.fileSources?.[g.file.url] ?? currentSource;
+    const it = { ...viewerItem(g), details: { post: origin, file: g } };
     return g.version
       ? {
           ...it,
@@ -719,7 +746,7 @@ export function PostPage() {
       ? { src: f.url, name: f.name, kind: viewKind(f.kind, f.name), thumbhash: f.thumbhash, skipped: skip, inHydrus: true, hydrusOnly: true, unreachable: true }
       : l
       ? { src: localSrc(l.id), name: l.quality ? l.name : f.name, kind: viewKind(f.kind, f.name), thumbhash: f.thumbhash, localId: l.id, dest: l.dest, quality: l.quality, skipped: skip, inHydrus: l.inHydrus, hydrusOnly: l.hydrusOnly }
-      : { src: f.url, name: f.name, kind: viewKind(f.kind, f.name), thumbhash: f.thumbhash, skipped: skip, alternates: f.alternates, origin: { site, service, creatorId, postId, sha256: f.sha256 } };
+      : { src: f.url, name: f.name, kind: viewKind(f.kind, f.name), thumbhash: f.thumbhash, skipped: skip, alternates: f.alternates, origin: { ...((p as MergedPostDetail | undefined)?.fileSources?.[f.url] ?? currentSource), sha256: f.sha256 } };
   }
   // A file tile: pictures, videos and audio open in the viewer; anything
   // else (archives, documents) opens with its own app once downloaded.
@@ -936,17 +963,17 @@ export function PostPage() {
   }, [previewTargets, featured]);
   const activeVideos = new Set(videoLimit > 0 ? visibleVideos.slice(0, videoLimit) : visibleVideos);
   const loadPreviewVideo = (g: FileGroup, i: number) => activeVideos.has(previewKey(g, i) ?? "");
-  const postLink = (id: string) => appPostPath(site, service, creatorId, id);
+  const postLink = (id: string) => {const t = target(id); return appPostPath(t.site,t.service,t.creatorId,t.postId);};
   // Newer/older posts: from the list the creator page showed (its search
   // and filters) when it passed one, else the site's own order.
-  const postNav = opened?.postNav;
   // Opened from a merged (all sites) list: which site a file came
   // through doesn't matter there.
   const showVia = !merged && !(location.state as { merged?: boolean } | null)?.merged;
-  const listIdx = postNav?.ids ? postNav.ids.indexOf(postId) : -1;
+  const list = postNav?.refs?.map(postCopyKey) ?? postNav?.ids;
+  const listIdx = list?.indexOf(postNav?.refs ? postCopyKey(currentSource) : postId) ?? -1;
   const inList = listIdx >= 0;
-  const newerId = inList ? (postNav!.ids![listIdx - 1] ?? null) : (p?.prevId ?? null);
-  const olderId = inList ? (postNav!.ids![listIdx + 1] ?? null) : (p?.nextId ?? null);
+  const newerId = inList ? (list![listIdx - 1] ?? null) : (p?.prevId ?? null);
+  const olderId = inList ? (list![listIdx + 1] ?? null) : (p?.nextId ?? null);
   // Moving between posts replaces this history entry, so Backspace still
   // goes straight back to the creator page. `view` opens the viewer on the
   // new post, at the end it was entered from.
@@ -994,14 +1021,15 @@ export function PostPage() {
     if (!p || p.id !== postId) return;
     let stop = false;
     const step = (id: string, d: "newer" | "older", q: Post): string | null => {
-      if (inList) return postNav!.ids![postNav!.ids!.indexOf(id) + (d === "newer" ? -1 : 1)] ?? null;
+      if (inList) return list![list!.indexOf(id) + (d === "newer" ? -1 : 1)] ?? null;
       return (d === "newer" ? q.prevId : q.nextId) ?? null;
     };
     const walk = async (first: string | null, d: "newer" | "older", n: number) => {
       let id = first;
       for (let k = 0; k < n && id && !stop; k++) {
         const at = id;
-        void qc.prefetchQuery({ queryKey: ["localFiles", site, service, creatorId, at], queryFn: () => api.localFiles(r, at), staleTime: 60_000 });
+        const t = target(at);
+        void qc.prefetchQuery({ queryKey: ["localFiles", t.site,t.service,t.creatorId,t.postId,linked], queryFn: () => fetchLocal(at), staleTime: 60_000 });
         try {
           const q = await qc.fetchQuery({ queryKey: postKey(at), queryFn: () => fetchPost(at), staleTime: PREFETCH_FRESH });
           id = step(at, d, q);
@@ -1029,7 +1057,7 @@ export function PostPage() {
   });
   const aheadLocal = useQuery({
     queryKey: ["localFiles", site, service, creatorId, aheadId],
-    queryFn: () => api.localFiles(r, aheadId!),
+    queryFn: () => fetchLocal(aheadId!),
     enabled: !!aheadId,
     staleTime: 60_000,
   });
@@ -1148,8 +1176,8 @@ export function PostPage() {
         setLinkLookups({});
         try {
           // Refresh all mirrors even if the user is viewing only one copy.
-          const fresh = await api.mergedPost(r, postId, true);
-          qc.setQueryData(postKey(postId).slice(0, 5).concat("all"), fresh);
+          const fresh = await api.mergedPost(r, postId, true, linkedContext);
+          qc.setQueryData(postKey(postId).slice(0, 5).concat(linkedContext ? "linked" : "all"), fresh);
           if (!merged) qc.setQueryData(postKey(postId), await api.post(r, postId));
           void local.refetch();
           void states.refetch();
@@ -1181,17 +1209,34 @@ export function PostPage() {
         <PostSites
           copies={siteRow}
           current={site}
+          currentSource={currentSource}
           merged={merged}
           textFrom={merged && p ? (p as MergedPostDetail).textFrom : undefined}
-          onAll={() => nav(appPostPath(anchor.site, service, anchor.creatorId, postId), { replace: true, state: { ...(location.state as object | null), only: false, postNav: { ...postNav, only: false }, sourcePicker } })}
+          textSource={merged && p ? (p as MergedPostDetail).textSource : undefined}
+          onAll={() => nav(appPostPath(anchor.site, anchor.service, anchor.creatorId, anchor.postId), { replace: true, state: { ...(location.state as object | null), linked: linkedContext, only: false, postNav: { ...postNav, only: false }, sourcePicker } })}
           onSite={(c) =>
-            nav(appPostPath(c.site, service, c.creatorId, postId), {
+            nav(appPostPath(c.site, c.service, c.creatorId, c.postId), {
               replace: true,
               // That site's own neighbours, not the merged list's.
-              state: { ...(location.state as object | null), only: true, postNav: undefined, sourcePicker },
+              state: { ...(location.state as object | null), linked: linkedContext, only: true, postNav: undefined, sourcePicker },
             })
           }
         />
+        {linked && siteRow.length > 1 && <details className="small">
+          <summary className="btn ghost">Split post…</summary>
+          <div className="card" style={{position:"absolute",zIndex:20,maxWidth:"min(460px, 85vw)"}}>
+            <p className="muted">Keep an individual source as a separate post. Its files and creator links are preserved.</p>
+            {siteRow.map((c) => <button key={postCopyKey(c)} className="btn ghost row gap wrap" style={{width:"100%",textAlign:"left"}} onClick={async () => {
+              if (!(await ask("Keep " + (c.title || c.postId) + " (" + c.service + " · " + SITE_LABELS[c.site] + ") as a separate post?"))) return;
+              try {
+                await api.separateLinkedPost(c);
+                void qc.invalidateQueries({queryKey:["mergedCreatorPosts"]});
+                void qc.invalidateQueries({queryKey:["post"]});
+                notify("Post copy separated");
+              } catch(e) {notify(String(e),"err");}
+            }}><span>{SITE_LABELS[c.site]} · {c.service}<br/>{c.title || "Untitled post"}<br/><span className="muted">{c.published ? formatDateTime(c.published) : "Date unknown"} · ID {c.postId}</span></span></button>)}
+          </div>
+        </details>}
         <span className="grow" />
         <div className="row gap">
           {/* The API's "prev" is the newer post. */}
@@ -1219,7 +1264,7 @@ export function PostPage() {
             {gofileLinks.map((link, i) => (
               <button className={`btn small${link.caught === 0 && link.url === gofileNext?.url ? " primary" : ""}`}
                 key={link.url} type="button" title={link.url}
-                onClick={() => void api.openGofileWindow(link.site, service, link.creatorId, postId, link.url)
+                onClick={() => void api.openGofileWindow(link.site, link.service, link.creatorId, link.postId, link.url)
                   .catch((e) => notify(String(e), "err"))}>
                 {gofileLinks.length > 1 ? `Link ${i + 1}` : "Open in Gofile"}
                 {link.caught > 0 ? ` · ✓ ${link.caught} saved` : ""}
@@ -1331,7 +1376,7 @@ export function PostPage() {
                   Open folder
                 </button>
               )}
-              {local.data && local.data.length > 0 && (
+              {!linked && local.data && local.data.length > 0 && (
                 <button
                   className="btn ghost danger"
                   title="Deletes this post's downloaded files and its folder. The post stays in the app."
@@ -1349,7 +1394,7 @@ export function PostPage() {
                   Delete downloaded files
                 </button>
               )}
-              {deletedFiles > 0 && (
+              {!linked && deletedFiles > 0 && (
                 <button
                   className="btn ghost"
                   title="Files you deleted aren't downloaded again. This lets Download fetch them again."
@@ -1367,7 +1412,7 @@ export function PostPage() {
                   Allow deleted files again ({deletedFiles})
                 </button>
               )}
-              {postBlocked ? (
+              {!linked && (postBlocked ? (
                 <button
                   className="btn ghost"
                   title="This post is blocked on every mirror site. This lets it download again."
@@ -1397,8 +1442,8 @@ export function PostPage() {
                 >
                   Never download
                 </button>
-              )}
-              {p.files.length > 0 && (
+              ))}
+              {!linked && p.files.length > 0 && (
                 <button
                   className={`btn ghost${showDetails ? " on" : ""}`}
                   onClick={() => setShowDetails(!showDetails)}
@@ -1407,7 +1452,7 @@ export function PostPage() {
                   {showDetails ? "Hide file details" : "File details"}
                 </button>
               )}
-              <PostHydrusPicker site={site} service={service} creatorId={creatorId} postId={postId} />
+              {!linked && <PostHydrusPicker site={site} service={service} creatorId={creatorId} postId={postId} />}
               {!isDm(p.id) && wanted.length > 0 && <ShareDrag key={p.id} items={wanted.map((g) => ({
                 id: g.local?.hydrusOnly || g.local?.unreachable ? null : g.local?.id,
                 size: g.local?.size,
@@ -1487,7 +1532,7 @@ export function PostPage() {
           {fileMenu && (
             <FileBlockMenu
               at={fileMenu}
-              post={{ site, service, creatorId, id: postId }}
+              post={(() => {const c = (p as MergedPostDetail)?.fileSources?.[fileMenu.files[0]?.url] ?? currentSource; return {site:c.site,service:c.service,creatorId:c.creatorId,id:c.postId};})()}
               onClose={() => setFileMenu(null)}
               onChanged={() => {
                 refreshFiles();
@@ -1603,7 +1648,7 @@ export function PostPage() {
           onNextPost={olderId ? () => goPost(olderId, "older", true) : undefined}
           onDeleted={refreshFiles}
           onBlocked={refreshFiles}
-          blockMerged={merged}
+          blockMerged={merged && !linked}
           upcoming={upcoming}
           onDownload={(i) => void downloadViewerFile(i)}
           actions={(i) => {

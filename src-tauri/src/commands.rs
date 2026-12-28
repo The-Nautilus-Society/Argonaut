@@ -180,9 +180,13 @@ pub async fn get_merged_post(
     creator_id: String,
     post_id: String,
     force: Option<bool>,
+    linked: Option<bool>,
 ) -> Result<crate::allsites::MergedPostDetail> {
-    core.inner().merged_post(site(&site_id)?, &service, &creator_id, &post_id, force.unwrap_or(false))
-        .await
+    let site = site(&site_id)?;
+    if linked.unwrap_or(false) {
+        return core.inner().linked_post(crate::cross_posts::PostRef { site, service, creator_id, post_id }, force.unwrap_or(false)).await;
+    }
+    core.inner().merged_post(site, &service, &creator_id, &post_id, force.unwrap_or(false)).await
 }
 
 /// Download a post from every site that has it, each file once.
@@ -194,9 +198,13 @@ pub async fn download_merged_post(
     creator_id: String,
     post_id: String,
     extract_archives: Option<bool>,
+    linked: Option<bool>,
 ) -> Result<usize> {
-    core.download_merged_post(site(&site_id)?, &service, &creator_id, &post_id, extract_archives.unwrap_or(false))
-        .await
+    let site = site(&site_id)?;
+    if linked.unwrap_or(false) {
+        return core.inner().download_linked_post(crate::cross_posts::PostRef { site, service, creator_id, post_id }, None, extract_archives.unwrap_or(false)).await;
+    }
+    core.download_merged_post(site, &service, &creator_id, &post_id, extract_archives.unwrap_or(false)).await
 }
 
 /// One creator's posts from all of its copies on the enabled sites,
@@ -212,6 +220,37 @@ pub async fn get_merged_creator_posts(
 ) -> Result<crate::allsites::MergedPostPage> {
     core.merged_creator_posts(site(&site_id)?, &service, &creator_id, &query, cursor)
         .await
+}
+
+/// Unified gallery across all verified, enabled linked platform accounts.
+#[tauri::command]
+pub async fn get_linked_creator_posts(core: S<'_>, site_id: String, service: String, creator_id: String,
+    query: PostQuery, cursor: Option<crate::cross_posts::LinkedCursor>) -> Result<crate::cross_posts::LinkedPage> {
+    core.linked_creator_posts(site(&site_id)?, &service, &creator_id, &query, cursor).await
+}
+
+#[tauri::command]
+pub async fn separate_linked_post(core: S<'_>, source: crate::cross_posts::PostRef) -> Result<()> {
+    blocking(core, move |c| c.separate_linked_post(&source)).await
+}
+
+#[tauri::command]
+pub async fn linked_post_file_types(core: S<'_>, posts: Vec<crate::cross_posts::PostRef>)
+    -> Result<Vec<crate::cross_posts::LinkedFileTypes>> {
+    blocking(core, move |c| c.linked_post_file_types(&posts)).await
+}
+
+#[tauri::command]
+pub async fn linked_post_states(core: S<'_>, posts: Vec<crate::cross_posts::PostRef>)
+    -> Result<Vec<crate::cross_posts::LinkedPostState>> {
+    blocking(core, move |c| c.linked_post_states(&posts)).await
+}
+
+#[tauri::command]
+pub async fn linked_creator_sources(core: S<'_>, site_id: String, service: String, creator_id: String)
+    -> Result<Vec<crate::cross_posts::CreatorSource>> {
+    let site = site(&site_id)?;
+    blocking(core, move |c| Ok(c.linked_creator_sources(site,&service,&creator_id))).await
 }
 
 /// The creator's copies on the enabled sites, in the user's site order.
@@ -305,9 +344,14 @@ pub async fn get_local_files(
     service: String,
     creator_id: String,
     post_id: String,
+    linked: Option<bool>,
 ) -> Result<Vec<LocalFile>> {
     let site = site(&site_id)?;
-    blocking(core, move |c| c.local_files(site, &service, &creator_id, &post_id)).await
+    blocking(core, move |c| {
+        if linked.unwrap_or(false) {
+            c.linked_local_files(&crate::cross_posts::PostRef {site,service,creator_id,post_id})
+        } else { c.local_files(site, &service, &creator_id, &post_id) }
+    }).await
 }
 
 /// Open a finished download in the system's default app.
@@ -1240,10 +1284,15 @@ pub async fn download_post_selection(
     creator_id: String,
     post_id: String,
     all_mirrors: bool,
+    linked: Option<bool>,
     urls: Vec<String>,
     extract_after: Option<bool>,
 ) -> Result<usize> {
     let site = site(&site_id)?;
+    if linked.unwrap_or(false) && all_mirrors {
+        return core.inner().download_linked_post(crate::cross_posts::PostRef {site,service,creator_id,post_id},Some(urls),extract_after.unwrap_or(false)).await;
+    }
+
     if extract_after.unwrap_or(false) {
         core.download_post_selection_mode(site, &service, &creator_id, &post_id, all_mirrors, urls, true)
     } else {
@@ -1949,10 +1998,14 @@ pub async fn creator_library_posts(
     offset: Option<i64>,
     limit: Option<i64>,
     all_sites: Option<bool>,
+    linked: Option<bool>,
 ) -> Result<Page<LibraryPost>> {
     let core = core.inner().clone();
     let site = site(&site_id)?;
     tauri::async_runtime::spawn_blocking(move || {
+        if linked.unwrap_or(false) {
+            return core.linked_library_posts(site, &service, &creator_id, offset.unwrap_or(0), limit.unwrap_or(60).clamp(1,200));
+        }
         if all_sites.unwrap_or(false) {
             return core.merged_library_posts(
                 site,

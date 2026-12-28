@@ -13,12 +13,12 @@ use crate::sites::{MediaKind, SiteId};
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreatorPostFiles {
-    kinds: Vec<&'static str>,
-    incomplete: bool,
+    pub(crate) kinds: Vec<&'static str>,
+    pub(crate) incomplete: bool,
 }
 
 impl CreatorPostFiles {
-    fn add(&mut self, kind: &'static str) {
+    pub(crate) fn add(&mut self, kind: &'static str) {
         if !self.kinds.contains(&kind) {
             self.kinds.push(kind);
         }

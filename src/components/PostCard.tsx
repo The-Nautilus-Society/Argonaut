@@ -24,9 +24,10 @@ interface Props {
   sites?: SiteId[];
   /** Set when a better version of this post is downloaded instead. */
   lower?: LowerVersion;
+  platforms?: string[];
 }
 
-export function PostCard({ post, state, showCreator, onDownload, postNav, sites, lower }: Props) {
+export function PostCard({ post, state, showCreator, onDownload, postNav, sites, lower, platforms }: Props) {
   const navigate = useNavigate();
   const linkState = useLinkState({ ...(postNav ? { postNav } : {}), ...(sites ? { merged: true } : {}) });
   const cover = post.files.find((f) => f.thumbUrl || f.thumbhash) ?? post.files[0];
@@ -46,7 +47,7 @@ export function PostCard({ post, state, showCreator, onDownload, postNav, sites,
       key={link}
       items={isDm(post.id) ? [] : post.files.map((f) => ({ url: f.url }))}
       lookup={!isDm(post.id) && state?.done ? async () => {
-        const local = (await api.localFiles(ref(post.site, post.service, post.creatorId), post.id))
+        const local = (await api.localFiles(ref(post.site, post.service, post.creatorId), post.id, !!postNav?.linked))
           .filter((f) => !f.hydrusOnly && !f.unreachable && !f.revision);
         const byUrl = new Map(local.map((f) => [f.url, f]));
         const shown = new Set(post.files.map((f) => f.url));
@@ -68,7 +69,7 @@ export function PostCard({ post, state, showCreator, onDownload, postNav, sites,
       }}
     >
       {menu && (
-        <PostMenu post={post} state={state} link={link} linkState={linkState} onDownload={onDownload} at={menu} onClose={() => setMenu(null)} />
+        <PostMenu post={post} state={state} link={link} linkState={linkState} onDownload={onDownload} linked={!!postNav?.linked} at={menu} onClose={() => setMenu(null)} />
       )}
       <Link to={link} state={linkState} className="post-cover">
         {playVideo ? (
@@ -124,6 +125,7 @@ export function PostCard({ post, state, showCreator, onDownload, postNav, sites,
           )}
           {formatDate(post.published)}
           {sites && <SiteDots sites={sites} />}
+          {platforms?.length ? <span className="muted small"> · {platforms.join(" / ")}</span> : null}
         </div>
       </div>
     </ShareCard>

@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { useMirrorIcon, usePlatformIcon } from "../lib/favicons";
 import { useNavigate } from "react-router-dom";
-import { type Creator, type LinkedAccount, type PostCopy, type SiteId } from "../lib/api";
+import { postCopyKey, type Creator, type LinkedAccount, type PostCopy, type SiteId } from "../lib/api";
 import { formatRelative } from "../lib/media";
 import { SITE_IDS, SITE_LABELS, useSites } from "../lib/site";
 
@@ -202,16 +202,20 @@ export function CreatorSites({
 export function PostSites({
   copies,
   current,
+  currentSource,
   merged,
   textFrom,
+  textSource,
   onAll,
   onSite,
 }: {
   /** The sites that have the post. */
   copies: PostCopy[];
   current: SiteId;
+  currentSource?: PostCopy;
   merged: boolean;
   textFrom?: SiteId;
+  textSource?: PostCopy;
   onAll: () => void;
   onSite: (c: PostCopy) => void;
 }) {
@@ -228,13 +232,13 @@ export function PostSites({
         <AllSitesIcon />
       </button>
       {copies.map((c) => {
-        const lit = !merged && c.site === current;
+        const lit = !merged && (currentSource ? postCopyKey(c) === postCopyKey(currentSource) : c.site === current);
         return (
-          <span key={c.site}>
+          <span key={postCopyKey(c)}>
             <SiteCircle
               site={c.site}
               active={lit}
-              title={`${SITE_LABELS[c.site]}${lit ? " (open)" : " only"}${merged && textFrom === c.site ? " · the text shown is from here (updated last)" : ""}`}
+              title={`${SITE_LABELS[c.site]} · ${c.service}${lit ? " (open)" : " only"}${merged && (textSource ? postCopyKey(textSource) === postCopyKey(c) : textFrom === c.site) ? " · the text shown is from here" : ""}`}
               onClick={lit ? undefined : () => onSite(c)}
             />
           </span>
