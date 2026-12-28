@@ -1473,8 +1473,27 @@ pub(crate) fn is_resting(b: Booru) -> bool {
     resting(b)
 }
 
+/// A file-rate limit also pauses metadata traffic without shortening an existing rest.
+pub(crate) fn extend_rest(b: Booru, duration: Duration, why: &str) {
+    let until = Instant::now() + duration;
+    let changed = {
+        let mut next = NEXT.lock();
+        if next.get(&b).is_none_or(|at| *at < until) {
+            next.insert(b, until);
+            true
+        } else { false }
+    };
+    if changed { WHY.lock().insert(b, why.to_string()); }
+}
+
+fn resting_deadline(b: Booru, at: Instant, now: Instant) -> bool {
+    // NEXT also reserves ordinary pacing. Six-second boards must not stop
+    // after one page just because their normal next request is not due yet.
+    at > now + b.pace().max(Duration::from_secs(5))
+}
+
 fn resting(b: Booru) -> bool {
-    NEXT.lock().get(&b).is_some_and(|at| *at > Instant::now() + Duration::from_secs(5))
+    NEXT.lock().get(&b).is_some_and(|at| resting_deadline(b, *at, Instant::now()))
 }
 
 /// rule34.us post lists (`index.php?r=posts/index&q=…`): per thumbnail
@@ -3062,9 +3081,11 @@ pub async fn search_posts(
                 }
             }
         }
-        let v = complex_keyset_response(http, b, acct, search, cursor).await?;
-        let posts = v.get("data").and_then(Value::as_array).into_iter().flatten().filter_map(|p| parse_sankaku(b, p)).collect();
-        let next = v.pointer("/meta/next").and_then(Value::as_str).filter(|n| !n.is_empty()).map(str::to_string);
+        let (rows, next) = complex_keyset_page(http, b, acct, search, cursor).await?;
+        let posts: Vec<_> = rows.iter().filter_map(|p| parse_sankaku(b, p)).collect();
+        if posts.len() != rows.len() {
+            return Err(Error::other("The site returned an incomplete post listing"));
+        }
         return Ok((posts, next));
     }
     if b.family() == Family::Shimmie {
@@ -3262,7 +3283,16 @@ fn cached_browse_posts(
           ORDER BY p.post_id DESC LIMIT ?7",
     )?;
     let rows = st.query_map(params![b.key(), at.unwrap_or("\u{10ffff}"), serde_json::to_string(&q.ids)?,
-        q.low, q.high, serde_json::to_string(&q.tags)?, (PAGE + 1) as i64], |r| {
+        q.low, q.high, serde_json::to_string(&q.tags)?, (PAGE + 1) as i64], |r| cached_booru_post(r,b))?;
+    let mut items = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+    let more = items.len() > PAGE;
+    items.truncate(PAGE);
+    let next = if more { items.last().map(|p| p.id.clone()) } else { None };
+    Ok((items, next))
+}
+
+// Same cached row representation as Browse, without guessing the creator's tag query.
+fn cached_booru_post(r: &r2d2_sqlite::rusqlite::Row<'_>, b: Booru) -> r2d2_sqlite::rusqlite::Result<BooruPost> {
         let id: String = r.get(0)?;
         Ok(BooruPost {
             page_file: false,
@@ -3282,12 +3312,32 @@ fn cached_browse_posts(
             sample_url: r.get(11)?,
             file_type: None,
         })
-    })?;
-    let mut items = rows.collect::<std::result::Result<Vec<_>, _>>()?;
-    let more = items.len() > PAGE;
-    items.truncate(PAGE);
-    let next = if more { items.last().map(|p| p.id.clone()) } else { None };
-    Ok((items, next))
+}
+
+fn cached_creator_complete(conn: &crate::db::Conn, service: &str, creator_id: &str, b: Booru, allow_stale: bool) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT c.indexed_at IS NOT NULL AND (?4 OR c.indexed_at >= ?5) AND
+             COALESCE(c.count,(SELECT COUNT(*) FROM booru_creator_posts cp
+                 WHERE cp.service=c.service AND cp.creator_id=c.creator_id AND cp.booru=c.booru))
+                  = (SELECT COUNT(*) FROM booru_creator_posts cp
+                 JOIN booru_posts p ON p.booru=cp.booru AND p.post_id=cp.post_id
+                 WHERE cp.service=c.service AND cp.creator_id=c.creator_id AND cp.booru=c.booru)
+           FROM booru_creators c WHERE c.service=?1 AND c.creator_id=?2 AND c.booru=?3
+             AND c.search IS NOT NULL",
+        params![service, creator_id, b.key(), allow_stale, now()-CREATOR_RECHECK_SECS], |r| r.get::<_,bool>(0)
+    ).optional()?.unwrap_or(false))
+}
+
+fn cached_creator_page(conn: &crate::db::Conn, service: &str, creator_id: &str, b: Booru, after: &str) -> Result<Vec<BooruPost>> {
+    let mut st = conn.prepare_cached(
+        "SELECT p.post_id, p.url, p.md5, t.tags, p.sources, p.file_url, p.width, p.height,
+                p.via_hydrus, p.hidden, p.preview_url, p.sample_url
+           FROM booru_creator_posts cp JOIN booru_posts_read p ON p.booru=cp.booru AND p.post_id=cp.post_id
+           JOIN booru_post_tags_read t ON t.booru=p.booru AND t.post_id=p.post_id
+          WHERE cp.service=?1 AND cp.creator_id=?2 AND cp.booru=?3 AND cp.post_id>?4
+          ORDER BY cp.post_id LIMIT ?5")?;
+    let rows = st.query_map(params![service, creator_id, b.key(), after, PAGE as i64], |r| cached_booru_post(r,b))?;
+    Ok(rows.collect::<std::result::Result<Vec<_>,_>>()?)
 }
 
 /// Classify each result against the local cache immediately before it is
@@ -3355,6 +3405,60 @@ mod browse_cache_tests {
             preview_url: None, sample_url: None, hidden: None,
             created: None, file_type: None, page_file: false,
         }
+    }
+
+    #[test]
+    fn normal_sankaku_pace_is_not_a_cooldown() {
+        let now = Instant::now();
+        for key in ["sankaku", "idolcomplex"] {
+            let b = Booru::parse(key).unwrap();
+            assert!(!resting_deadline(b, now + b.pace(), now));
+            assert!(resting_deadline(b, now + Duration::from_secs(60), now));
+        }
+    }
+
+    #[test]
+    fn complete_creator_cache_pages_all_posts_not_only_visible_page() {
+        let root = tempfile::tempdir().unwrap();
+        let db = crate::db::Db::open(&root.path().join("queue.db")).unwrap();
+        let mut conn = db.conn().unwrap();
+        let b = Booru::parse("sankaku").unwrap();
+        let posts: Vec<_> = (1..=125).map(|id| fixture(b, id, &["creator:fixture"])).collect();
+        conn.execute("INSERT INTO booru_creators(service,creator_id,booru,search,source,count,checked_at,indexed_at)
+            VALUES('fixture','a',?1,'fixture','user',125,?2,?2)",params![b.key(),now()]).unwrap();
+        index_posts(&mut conn,"fixture","a",b,&posts[..50]).unwrap();
+        assert!(!cached_creator_complete(&conn,"fixture","a",b,false).unwrap());
+        index_posts(&mut conn,"fixture","a",b,&posts[50..]).unwrap();
+        assert!(cached_creator_complete(&conn,"fixture","a",b,false).unwrap());
+        let mut seen = HashSet::new();
+        let mut after = String::new();
+        loop {
+            let page = cached_creator_page(&conn,"fixture","a",b,&after).unwrap();
+            let Some(last) = page.last() else { break; };
+            after = last.id.clone();
+            for p in page { assert!(seen.insert(p.id)); }
+        }
+        assert_eq!(seen.len(),125);
+    }
+
+    #[test]
+    fn creator_progress_counts_downloaded_posts_without_provider_hash() {
+        let root = tempfile::tempdir().unwrap();
+        let db = crate::db::Db::open(&root.path().join("progress.db")).unwrap();
+        let mut conn = db.conn().unwrap();
+        let b = Booru::parse("rule34xyz").unwrap();
+        let mut post = fixture(b, 10, &["creator:fixture"]);
+        post.md5 = None;
+        conn.execute("INSERT INTO booru_creators(service,creator_id,booru,search,source,count,checked_at,indexed_at)
+            VALUES('fixture','a',?1,'fixture','user',1,?2,?2)",params![b.key(),now()]).unwrap();
+        index_posts(&mut conn,"fixture","a",b,&[post]).unwrap();
+        conn.execute("INSERT INTO library_files(site,service,creator_id,post_id,url,dest,name,completed_at)
+            VALUES('pawchive','fixture','a','booru-rule34xyz-10','https://example.invalid/file','file','file',1)",[]).unwrap();
+        let counts = || conn.query_row(CREATOR_BOORU_PROGRESS, params!["fixture","a"],
+            |r| Ok((r.get::<_,i64>(2)?,r.get::<_,i64>(3)?))).unwrap();
+        assert_eq!(counts(), (1,1));
+        conn.execute("UPDATE library_files SET missing_at=1",[]).unwrap();
+        assert_eq!(counts(), (1,0));
     }
 
     #[test]
@@ -3465,6 +3569,24 @@ mod browse_cache_tests {
     }
 }
 
+const CREATOR_BOORU_PROGRESS: &str = "SELECT c.booru, c.indexed_at IS NOT NULL,
+               (SELECT COUNT(*) FROM booru_creator_posts cp JOIN booru_posts p ON p.booru = cp.booru AND p.post_id = cp.post_id
+                WHERE cp.service = c.service AND cp.creator_id = c.creator_id AND cp.booru = c.booru
+                  AND (p.file_url IS NOT NULL OR p.hidden IS NULL)
+                  AND NOT EXISTS (SELECT 1 FROM booru_blocked x WHERE (x.booru = p.booru AND x.post_id = p.post_id)
+                                  OR (p.md5 IS NOT NULL AND x.md5 = p.md5))
+                  AND NOT EXISTS (SELECT 1 FROM blocked_files x WHERE p.md5 IS NOT NULL AND x.md5 = p.md5)),
+               (SELECT COUNT(*) FROM booru_creator_posts cp JOIN booru_posts p ON p.booru = cp.booru AND p.post_id = cp.post_id
+                WHERE cp.service = c.service AND cp.creator_id = c.creator_id AND cp.booru = c.booru
+                  AND (EXISTS (SELECT 1 FROM library_files l WHERE l.md5 = p.md5 COLLATE NOCASE
+                                  AND l.missing_at IS NULL AND l.extracted_to IS NULL)
+                       OR (p.sha256 IS NOT NULL
+                           AND EXISTS (SELECT 1 FROM library_files l WHERE l.sha256 = p.sha256 AND l.missing_at IS NULL AND l.extracted_to IS NULL))
+                       OR EXISTS (SELECT 1 FROM library_files l
+                                  WHERE l.post_id = 'booru-' || p.booru || '-' || p.post_id
+                                    AND l.missing_at IS NULL AND l.extracted_to IS NULL)))
+             FROM booru_creators c WHERE c.service = ?1 AND c.creator_id = ?2";
+
 impl Core {
     fn creator_booru_rows(&self, service: &str, creator_id: &str) -> Result<HashMap<Booru, CreatorBooru>> {
         crate::creator_profiles::ensure_creator_profile_alias(self,service,creator_id)?;
@@ -3529,19 +3651,7 @@ impl Core {
     fn creator_booru_progress(&self, service: &str, creator_id: &str) -> Result<HashMap<Booru, BooruProgress>> {
         let conn = self.db.conn()?;
         let mut st = conn.prepare_cached(
-            "SELECT c.booru, c.indexed_at IS NOT NULL,
-               (SELECT COUNT(*) FROM booru_creator_posts cp JOIN booru_posts p ON p.booru = cp.booru AND p.post_id = cp.post_id
-                WHERE cp.service = c.service AND cp.creator_id = c.creator_id AND cp.booru = c.booru
-                  AND p.file_url IS NOT NULL
-                  AND NOT EXISTS (SELECT 1 FROM booru_blocked x WHERE (x.booru = p.booru AND x.post_id = p.post_id)
-                                  OR (p.md5 IS NOT NULL AND x.md5 = p.md5))
-                  AND NOT EXISTS (SELECT 1 FROM blocked_files x WHERE p.md5 IS NOT NULL AND x.md5 = p.md5)),
-               (SELECT COUNT(*) FROM booru_creator_posts cp JOIN booru_posts p ON p.booru = cp.booru AND p.post_id = cp.post_id
-                WHERE cp.service = c.service AND cp.creator_id = c.creator_id AND cp.booru = c.booru
-                  AND (EXISTS (SELECT 1 FROM library_files l WHERE l.md5 = p.md5 AND l.missing_at IS NULL)
-                       OR (p.sha256 IS NOT NULL
-                           AND EXISTS (SELECT 1 FROM library_files l WHERE l.sha256 = p.sha256 AND l.missing_at IS NULL))))
-             FROM booru_creators c WHERE c.service = ?1 AND c.creator_id = ?2",
+            CREATOR_BOORU_PROGRESS,
         )?;
         let rows = st
             .query_map(params![service, creator_id], |r| {
@@ -4612,6 +4722,16 @@ pub struct BooruQueued {
     pub no_file: usize,
 }
 
+impl BooruQueued {
+    fn add(&mut self, other: Self) {
+        self.queued += other.queued;
+        self.had += other.had;
+        self.blocked += other.blocked;
+        self.tag_blocked += other.tag_blocked;
+        self.no_file += other.no_file;
+    }
+}
+
 /// Tags that keep booru posts from downloading: the global ones and a
 /// creator's own. A tag matches with or without its namespace
 /// (`character:x` and `x`), ignoring case and spaces vs underscores.
@@ -4894,14 +5014,34 @@ impl Core {
     /// Queue every post of the creator's search on a booru, a page at a
     /// time (paced like any other request to it).
     pub async fn queue_booru_creator(
-        &self,
+        self: &Arc<Self>,
         site: crate::sites::SiteId,
         service: &str,
         creator_id: &str,
         creator_name: &str,
         b: Booru,
     ) -> Result<BooruQueued> {
-        let total = self.walk_booru(site, service, creator_id, creator_name, b, Walk::QueueAll).await?;
+        // A fully indexed, current mapping is independent of the gallery's
+        // loaded pages. Queue it directly; otherwise walk the live listing.
+        let allow_stale = resting(b) || self.http.network.is_paused();
+        let owner = self.clone();
+        let (svc, id, name) = (service.to_owned(), creator_id.to_owned(), creator_name.to_owned());
+        let cached = tauri::async_runtime::spawn_blocking(move || -> Result<Option<BooruQueued>> {
+            if !cached_creator_complete(&owner.db.conn()?, &svc, &id, b, allow_stale)? { return Ok(None); }
+            let mut total = BooruQueued::default();
+            let mut after = String::new();
+            loop {
+                let posts = cached_creator_page(&owner.db.conn()?, &svc, &id, b, &after)?;
+                let Some(last) = posts.last() else { break; };
+                after = last.id.clone();
+                total.add(owner.queue_booru_posts(site, &svc, &id, &name, &posts, 0, false)?);
+            }
+            Ok(Some(total))
+        }).await.map_err(|e| Error::other(e.to_string()))??;
+        let total = match cached {
+            Some(total) => total,
+            None => self.walk_booru(site, service, creator_id, creator_name, b, Walk::QueueAll).await?,
+        };
         log::info!(
             "{}: queued {} of {creator_id}'s posts ({} had, {} blacklisted, {} without a file)",
             b.label(),
@@ -4935,6 +5075,7 @@ impl Core {
         let acct = self.settings().boorus.account(b);
         let mut total = BooruQueued::default();
         let mut cursor: Option<String> = None;
+        let mut seen_cursors = HashSet::new();
         let mut ended = false;
         // A guard against a booru that never stops paging.
         for _ in 0..2_000 {
@@ -4953,11 +5094,7 @@ impl Core {
             };
             if !take.is_empty() {
                 let r = self.queue_booru_posts(site, service, creator_id, creator_name, &take, 0, matches!(how, Walk::After(_)))?;
-                total.queued += r.queued;
-                total.had += r.had;
-                total.blocked += r.blocked;
-                total.tag_blocked += r.tag_blocked;
-                total.no_file += r.no_file;
+                total.add(r);
             }
             // Known posts from here on: nothing more to find.
             let older = match how {
@@ -4968,8 +5105,14 @@ impl Core {
                 break;
             }
             match next {
-                Some(n) if !posts.is_empty() => cursor = Some(n),
-                _ => {
+                Some(n) if !posts.is_empty() => {
+                    if !seen_cursors.insert(n.clone()) {
+                        return Err(Error::other(format!("{} repeated a listing cursor ({} queued so far)", b.label(), total.queued)));
+                    }
+                    cursor = Some(n);
+                }
+                Some(_) => return Err(Error::other(format!("{} returned an empty page with a continuation cursor ({} queued so far)", b.label(), total.queued))),
+                None => {
                     ended = true;
                     break;
                 }
@@ -4980,6 +5123,9 @@ impl Core {
                 "UPDATE booru_creators SET indexed_at = ?4 WHERE service = ?1 AND creator_id = ?2 AND booru = ?3",
                 params![service, creator_id, b.key(), now()],
             )?;
+        }
+        if !ended && matches!(how, Walk::QueueAll) {
+            return Err(Error::other(format!("{} listing did not finish ({} queued so far)", b.label(), total.queued)));
         }
         Ok(total)
     }
@@ -5155,11 +5301,7 @@ impl Core {
             };
             match self.walk_booru(site, service, creator_id, &name, b, how).await {
                 Ok(q) => {
-                    total.queued += q.queued;
-                    total.had += q.had;
-                    total.blocked += q.blocked;
-                    total.tag_blocked += q.tag_blocked;
-                    total.no_file += q.no_file;
+                    total.add(q);
                 }
                 Err(e) => {
                     log::info!("booru follow on {}: {e}", b.host());

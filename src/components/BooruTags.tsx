@@ -47,9 +47,8 @@ function tagAsName(t: string) {
   return (k && k !== "rating" ? t.slice(k.length + 1) : t).replace(/_/g, " ").trim();
 }
 
-/** Booru tags you can act on: a click searches the boorus for the tag; the
- *  right-click menu adds or excludes it in the current booru search, or
- *  looks the name up on the mirror sites. */
+/** Mapped creator tags open the creator's merged Booru gallery; other tags
+ * search the boorus. The context menu still offers explicit tag searches. */
 function TagChips({ tags, title, onTagSearch, onTagMenuOpen }: {
   tags: string[]; title?: (t: string) => string | undefined;
   onTagSearch?: (tag: string) => void; onTagMenuOpen?: (open: boolean) => void;
@@ -99,6 +98,13 @@ function TagChips({ tags, title, onTagSearch, onTagMenuOpen }: {
     <>
       {tags.map((t) => {
         const who = creators.get(tagKey(t));
+        const kind = tagKind(t);
+        const mapped = who && (!kind || kind === "creator" || kind === "artist") ? who : undefined;
+        const activate = () => {
+          if (onTagSearch) onTagSearch(t);
+          else if (mapped) navigate(`${appCreatorPath(mapped.site, mapped.service, mapped.creatorId)}?booru=all`, { state: { back: true } });
+          else searchBoorus(tagForSearch(t));
+        };
         return (
         <span
           key={t}
@@ -108,14 +114,20 @@ function TagChips({ tags, title, onTagSearch, onTagMenuOpen }: {
           title={[
             title?.(t),
             who && (who.followed ? `You follow ${who.name}` : `${who.name} on the mirror sites (not followed)`),
-            onTagSearch ? "Click: filter downloaded files · right-click: more" : "Click: search the boorus for it · right-click: more",
+            onTagSearch ? "Click: filter downloaded files · right-click: more" : mapped ? "Click: open creator's merged Booru gallery · right-click: more" : "Click: search the boorus for it · right-click: more",
           ]
             .filter(Boolean)
             .join("\n")}
           onClick={(e) => {
             e.stopPropagation();
-            if (onTagSearch) onTagSearch(t);
-            else searchBoorus(tagForSearch(t));
+            activate();
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              e.stopPropagation();
+              activate();
+            }
           }}
           onContextMenu={(e) => {
             e.preventDefault();

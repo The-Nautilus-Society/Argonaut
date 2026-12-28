@@ -659,6 +659,23 @@ export function useCreatorBoorus(service: string, creatorId: string, names: stri
   const key = ["creatorBoorus", service, creatorId];
   // Refetched now and then: the rings follow downloads as they finish.
   const q = useQuery({ queryKey: key, queryFn: () => api.creatorBoorus(service, creatorId), refetchInterval: selected ? 20_000 : false });
+  // Downloads may finish while the ordinary creator view is open. Refresh
+  // only cached counters and coalesce bursts rather than querying the sites.
+  const ticker = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const refreshProgress = () => {
+    if (ticker.current || !q.data?.some(r => r.search)) return;
+    ticker.current = setTimeout(() => {
+      ticker.current = null;
+      void qc.invalidateQueries({ queryKey: key });
+      void qc.invalidateQueries({ queryKey: ["booruFollow", service, creatorId] });
+    }, 10_000);
+  };
+  useTauriEvent("download-status", refreshProgress);
+  useTauriEvent("downloads-changed", refreshProgress);
+  useEffect(() => () => {
+    if (ticker.current) clearTimeout(ticker.current);
+    ticker.current = null;
+  }, [service, creatorId]);
   const row = q.data?.find((r) => r.booru === selected);
   const refresh = useQuery({
     queryKey: ["creatorBoorusRefresh", service, creatorId, selected, row?.search],
@@ -1143,6 +1160,8 @@ export function BooruGallery({
     onSuccess: (r) => {
       told(r);
       qc.invalidateQueries({ queryKey: postsKey });
+      qc.invalidateQueries({ queryKey: ["creatorBoorus", service, creatorId] });
+      qc.invalidateQueries({ queryKey: ["booruFollow", service, creatorId] });
     },
     onError: (e) => notify(String(e), "err"),
   });

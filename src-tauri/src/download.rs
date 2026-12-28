@@ -3,7 +3,7 @@
 //! `<dest>.part`, resume with HTTP Range, get a sha256 check when the site
 //! gives one, and are renamed into place when complete.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -196,10 +196,21 @@ fn source_limit(s: &crate::settings::Settings, source: &str) -> usize {
     }
 }
 
-/// Whether one more file may start on `source` now.
+/// Use the same next-start reservation for Boorus as for mirror downloads.
+fn source_ready(s: &crate::settings::Settings, slots: &HashMap<String, (usize, Instant)>,
+    source: &str, now: Instant) -> bool {
+    let ready = |key: &str| slots.get(key).is_none_or(|&(running,next)|
+        running < source_limit(s,key) && next <= now);
+    if crate::boorus::Booru::from_source(source).is_some_and(|b| b.family()==crate::boorus::Family::Sankaku) {
+        // The two boards share an operator and rate limits; do not start
+        // their file downloads concurrently or alternate to evade the gap.
+        return ready("booru-sankaku") && ready("booru-idolcomplex");
+    }
+    ready(source)
+}
+
 fn has_room(core: &Core, source: &str) -> bool {
-    let running = core.site_slots.lock().get(source).map_or(0, |x| x.0);
-    running < source_limit(&core.settings(), source)
+    source_ready(&core.settings(), &core.site_slots.lock(), source, Instant::now())
 }
 
 /// Files running at once over all sources, whatever the per-source limits.
@@ -323,12 +334,20 @@ fn fill_slots(core: &Arc<Core>) -> Result<Option<Duration>> {
         let paused = core.paused_download_sources.lock();
         skip.extend(paused.iter().cloned());
         // Capacity is not a hold: a full Booru may hand off its file.
-        let full: Vec<String> = core.site_slots
-            .lock()
-            .iter()
-            .filter(|(k, v)| SiteId::parse(k).is_err() && v.0 >= source_limit(&s, k))
-            .map(|(k, _)| k.clone())
-            .collect();
+        let full: Vec<String> = {
+            let slots = core.site_slots.lock();
+            let now = Instant::now();
+            let mut sources: HashSet<_> = slots.keys().filter(|k| SiteId::parse(k).is_err()).cloned().collect();
+            // Include both boards even if only one has started a transfer.
+            sources.extend(["booru-sankaku".to_string(),"booru-idolcomplex".to_string()]);
+            for (_, next) in slots.values() {
+                if *next > now {
+                    let w = *next-now;
+                    wait = Some(wait.map_or(w, |x: Duration| x.min(w)));
+                }
+            }
+            sources.into_iter().filter(|k| !source_ready(&s,&slots,k,now)).collect()
+        };
         if let Some(end) = core.holds.next_end() {
             let w = Duration::from_secs((end - now()).max(1) as u64);
             wait = Some(wait.map_or(w, |x: Duration| x.min(w)));
@@ -941,6 +960,14 @@ fn finish(core: &Arc<Core>, job: &Job, result: Result<bool>, cancelled: bool) ->
             record_partial(&conn, job);
             let source = job.source();
             let until = core.holds.hold(&source, wait, &message);
+            if crate::boorus::Booru::from_source(&source).is_some_and(|b| b.family()==crate::boorus::Family::Sankaku) {
+                let seconds = (until-now()).max(10) as u64;
+                for b in crate::boorus::Booru::all().iter().copied().filter(|b| b.family()==crate::boorus::Family::Sankaku) {
+                    let key = b.source_key();
+                    if key != source { core.holds.hold(&key, Some(seconds), &message); }
+                    crate::boorus::extend_rest(b, Duration::from_secs(seconds), &message);
+                }
+            }
             conn.execute(
                 "UPDATE downloads SET status = 'queued', error = ?2, next_attempt_at = ?3, updated_at = ?4 WHERE id = ?1 AND status = 'active'",
                 params![job.id, format!("{message}; all {} downloads wait until it's over.", crate::sources::label(&source)), until, now()],
@@ -3113,6 +3140,21 @@ fn clear_where(core: &Core, cond: &str, source: Option<&str>) -> Result<usize> {
 mod tests {
     use super::{host_of, sha256_of};
     use sha2::{Digest, Sha256};
+
+    #[test]
+    fn sankaku_downloads_respect_shared_pacing_and_capacity() {
+        use super::{source_ready, HashMap, Instant, Duration};
+        let settings = crate::settings::Settings::default();
+        let now = Instant::now();
+        let mut slots = HashMap::new();
+        slots.insert("booru-sankaku".into(),(1,now));
+        assert!(!source_ready(&settings,&slots,"booru-idolcomplex",now));
+        slots.insert("booru-sankaku".into(),(0,now+Duration::from_secs(6)));
+        assert!(!source_ready(&settings,&slots,"booru-sankaku",now));
+        assert!(!source_ready(&settings,&slots,"booru-idolcomplex",now));
+        assert!(source_ready(&settings,&slots,"booru-idolcomplex",now+Duration::from_secs(6)));
+        assert!(source_ready(&settings,&slots,"booru-danbooru",now));
+    }
 
     #[test]
     fn bad_copy_update_uses_md5_index_and_exact_source_url() {
