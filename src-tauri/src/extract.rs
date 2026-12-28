@@ -473,39 +473,230 @@ fn sevenz_extract(archive: &Path, dest: &Path, pw: Option<&str>) -> Result<Attem
     }
 }
 
-fn rar_extract(archive: &Path, dest: &Path, pw: Option<&str>) -> Result<Attempt> {
-    use unrar::error::Code;
-    let multipart = archive.file_name().and_then(|n| n.to_str()).is_some_and(|n| rar_part(n).is_some());
-    // Missing/corrupt volume data is not evidence that a split archive is encrypted.
-    let bad = |c: &Code| matches!(c, Code::BadPassword | Code::MissingPassword)
-        || (!multipart && matches!(c, Code::BadData));
-    let opened = match pw {
-        Some(p) => unrar::Archive::with_password(archive, p.as_bytes()).open_for_processing(),
-        None => unrar::Archive::new(archive).open_for_processing(),
-    };
-    let mut cur = match opened {
-        Ok(a) => a,
-        Err(e) if bad(&e.code) => return Ok(Attempt::BadPassword),
-        Err(e) => return Err(Error::other(format!("rar: {e}"))),
-    };
-    let mut files = 0;
-    loop {
-        let header = match cur.read_header() {
-            Ok(Some(h)) => h,
-            Ok(None) => break,
-            Err(e) if bad(&e.code) => return Ok(Attempt::BadPassword),
-            Err(e) => return Err(Error::other(format!("rar: {e}"))),
-        };
-        let is_file = header.entry().is_file();
-        cur = match header.extract_with_base(dest) {
-            Ok(next) => next,
-            Err(e) if bad(&e.code) => return Ok(Attempt::BadPassword),
-            Err(e) => return Err(Error::other(format!("rar: {e}"))),
-        };
-        if is_file {
-            files += 1;
+// RAR is handled by a separately installed 7-Zip CLI, never a linked RAR decoder.
+fn rar_tool() -> Result<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(p) = std::env::var_os("ARGONAUT_7ZIP") {
+        candidates.push(PathBuf::from(p));
+    } else {
+        let names = if cfg!(windows) { ["7zz.exe", "7z.exe"] } else { ["7zz", "7z"] };
+        let mut dirs = Vec::new();
+        if cfg!(windows) {
+            for k in ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"] {
+                if let Some(p) = std::env::var_os(k) { dirs.push(PathBuf::from(p).join("7-Zip")); }
+            }
+        } else {
+            dirs.extend(["/usr/bin", "/usr/local/bin", "/opt/homebrew/bin"].map(PathBuf::from));
+        }
+        if let Some(path) = std::env::var_os("PATH") {
+            dirs.extend(std::env::split_paths(&path));
+        }
+        for dir in dirs {
+            if dir.is_absolute() {
+                candidates.extend(names.iter().map(|n| dir.join(n)));
+            }
         }
     }
+    for tool in candidates {
+        if !tool.is_absolute() || !tool.is_file() { continue; }
+        if let Ok((true, out, _)) = rar_command(&tool, &["i".into()], None) {
+            if out.split_whitespace().any(|s| s == "Rar")
+                && out.split_whitespace().any(|s| s == "Rar5") { return Ok(tool); }
+        }
+    }
+    Err(Error::other("RAR extraction needs a separate 7-Zip CLI with RAR support (7z or 7zz, not 7za). Install it from https://7-zip.org/download.html or set ARGONAUT_7ZIP to its absolute executable path. ZIP and 7z extraction do not need this tool."))
+}
+
+fn rar_command(tool: &Path, args: &[std::ffi::OsString], pw: Option<&str>) -> Result<(bool, String, String)> {
+    use std::process::{Command, Stdio};
+    let pw = pw.unwrap_or_default();
+    if pw.len() > 4096 || pw.contains(['\r', '\n', '\0']) {
+        return Err(Error::other("RAR passwords must be single-line and at most 4096 bytes"));
+    }
+    let mut command = Command::new(tool);
+    command.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    let mut child = command.spawn().map_err(|e| Error::other(format!("Cannot start 7-Zip: {e}")))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        // Do not use -pPASSWORD: it exposes the password in the process list.
+        // Omitting -p prompts on stdin; an empty line selects no password.
+        if let Err(e) = writeln!(stdin, "{pw}") {
+            if e.kind() != io::ErrorKind::BrokenPipe {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(Error::other("Cannot provide password to 7-Zip"));
+            }
+        }
+    }
+    fn bounded(mut reader: impl Read, limit: u64) -> io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        reader.by_ref().take(limit + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > limit {
+            return Err(io::Error::other("7-Zip output exceeded limit"));
+        }
+        Ok(bytes)
+    }
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let (status, out, err) = std::thread::scope(|scope| {
+        let out = scope.spawn(move || bounded(stdout, 32 * 1024 * 1024));
+        let err = scope.spawn(move || bounded(stderr, 2 * 1024 * 1024));
+        (child.wait(), out.join(), err.join())
+    });
+    let status = status.map_err(|e| Error::other(format!("7-Zip failed: {e}")))?;
+    let decode = |r: std::thread::Result<io::Result<Vec<u8>>>| -> Result<String> {
+        let bytes = r.map_err(|_| Error::other("Cannot read 7-Zip output"))?
+            .map_err(|e| Error::other(format!("Cannot read 7-Zip output: {e}")))?;
+        String::from_utf8(bytes).map_err(|_| Error::other("7-Zip did not return UTF-8 output"))
+    };
+    Ok((status.success(), decode(out)?, decode(err)?))
+}
+
+fn rar_path(name: &str) -> Result<PathBuf> {
+    let mut path = PathBuf::new();
+    for part in name.split(['/', '\\']) {
+        let base = part.split('.').next().unwrap_or("").to_ascii_uppercase();
+        let reserved = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&base.as_str())
+            || (base.len() == 4 && (base.starts_with("COM") || base.starts_with("LPT"))
+                && base.as_bytes()[3].is_ascii_digit())
+            || ["COM¹", "COM²", "COM³", "LPT¹", "LPT²", "LPT³"].contains(&base.as_str());
+        if part.is_empty() || part == "." || part == ".." || reserved
+            || part.ends_with(['.', ' '])
+            || part.chars().any(|c| c.is_control() || ":*?\"<>|".contains(c)) {
+            return Err(Error::other("RAR contains an unsafe filename"));
+        }
+        path.push(part);
+    }
+    if path.as_os_str().len() > 4096 { return Err(Error::other("RAR filename is too long")); }
+    Ok(path)
+}
+
+fn rar_manifest(listing: &str) -> Result<(HashMap<PathBuf, Option<u64>>, bool)> {
+    let mut entries = HashMap::new();
+    let mut encrypted = false;
+    let mut fields = HashMap::new();
+    let mut seen = HashSet::new();
+    let bad = || Error::other("Cannot safely read RAR member listing");
+    let mut add = |fields: &HashMap<&str, &str>| -> Result<()> {
+        if fields.is_empty() { return Ok(()); }
+        let p = rar_path(fields.get("Path").ok_or_else(bad)?)?;
+        let folder = match fields.get("Folder") { Some(&"+") => true, Some(&"-") => false, _ => return Err(bad()) };
+        let size = fields.get("Size").ok_or_else(bad)?.parse::<u64>().map_err(|_| bad())?;
+        let attr = fields.get("Attributes").ok_or_else(bad)?;
+        if fields.get("Split Before") == Some(&"+") || fields.get("Split After") == Some(&"+") {
+            return Err(Error::other("RAR is incomplete; download all volumes and retry"));
+        }
+        if ["Symbolic Link", "Hard Link", "Copy Link"].iter().any(|k| fields.get(k).is_some_and(|v| !v.is_empty()))
+            || fields.get("Alternate Stream") == Some(&"+")
+            || attr.split_whitespace().any(|a| a.len() == 10 && !matches!(a.as_bytes()[0], b'-' | b'd'))
+            || attr.split_whitespace().any(|a| a.contains('L')) {
+            return Err(Error::other("RAR contains unsupported links or special filesystem entries"));
+        }
+        match fields.get("Encrypted") {
+            Some(&"+") => encrypted = true,
+            Some(&"-") => (),
+            _ => return Err(bad()),
+        }
+        if !seen.insert(p.to_string_lossy().to_lowercase()) {
+            return Err(Error::other("RAR contains colliding filenames"));
+        }
+        entries.insert(p, if folder { None } else { Some(size) });
+        Ok(())
+    };
+    for line in listing.lines().chain(std::iter::once("")) {
+        if line.is_empty() {
+            add(&fields)?;
+            fields.clear();
+        } else if line == "Enter password:" && fields.is_empty() {
+            continue;
+        } else {
+            let (k, v) = line.split_once(" = ").ok_or_else(bad)?;
+            if fields.insert(k, v).is_some() { return Err(bad()); }
+        }
+    }
+    drop(add);
+    // Every parent must be a directory; record implicit directories for postflight.
+    let paths: Vec<_> = entries.keys().cloned().collect();
+    for path in paths {
+        for parent in path.ancestors().skip(1).take_while(|p| !p.as_os_str().is_empty()) {
+            if entries.get(parent).is_some_and(Option::is_some) {
+                return Err(Error::other("RAR contains conflicting file and directory names"));
+            }
+            if !entries.contains_key(parent) && !seen.insert(parent.to_string_lossy().to_lowercase()) {
+                return Err(Error::other("RAR contains colliding directory names"));
+            }
+            entries.entry(parent.to_path_buf()).or_insert(None);
+        }
+    }
+    Ok((entries, encrypted))
+}
+
+fn rar_check_stage(root: &Path, dir: &Path, expected: &mut HashMap<PathBuf, Option<u64>>) -> Result<usize> {
+    let mut files = 0;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let metadata = std::fs::symlink_metadata(&path)?;
+        let rel = path.strip_prefix(root).map_err(|_| Error::other("RAR output escaped staging"))?;
+        let size = expected.remove(rel).ok_or_else(|| Error::other("RAR produced unexpected files"))?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if metadata.file_attributes() & 0x400 != 0 {
+                return Err(Error::other("RAR produced a reparse point"));
+            }
+        }
+        if metadata.is_dir() && size.is_none() {
+            files += rar_check_stage(root, &path, expected)?;
+        } else if metadata.is_file() && size == Some(metadata.len()) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if metadata.nlink() != 1 { return Err(Error::other("RAR produced a hard link")); }
+            }
+            files += 1;
+        } else {
+            return Err(Error::other("RAR output contains unexpected entry types or sizes"));
+        }
+    }
+    Ok(files)
+}
+
+fn rar_failed(out: &str, err: &str) -> Result<Attempt> {
+    let diag = format!("{out}\n{err}").to_ascii_lowercase();
+    if ["missing volume", "unexpected end", "cannot find volume", "headers error", "missing volumes", "split after = +", "split before = +"]
+        .iter().any(|s| diag.contains(s)) {
+        return Err(Error::other("RAR is incomplete or damaged; download all volumes and retry"));
+    }
+    if diag.contains("wrong password") || diag.contains("enter password") {
+        return Ok(Attempt::BadPassword);
+    }
+    Err(Error::other("7-Zip could not read or extract this RAR archive"))
+}
+
+fn rar_extract(archive: &Path, dest: &Path, pw: Option<&str>) -> Result<Attempt> {
+    let tool = rar_tool()?;
+    let archive = archive.canonicalize()?;
+    let dest = dest.canonicalize()?;
+    let mut magic = [0; 8];
+    std::fs::File::open(&archive)?.read_exact(&mut magic)?;
+    let archive_type = if magic.starts_with(b"Rar!\x1a\x07\x00") { "-tRar" }
+        else if magic == *b"Rar!\x1a\x07\x01\x00" { "-tRar5" }
+        else { return Err(Error::other("This file is not a supported RAR archive")); };
+    let (ok, out, err) = rar_command(&tool, &["l".into(), "-ba".into(), "-slt".into(), "-sccUTF-8".into(), archive_type.into(), "--".into(), archive.as_os_str().into()], pw)?;
+    if !ok { return rar_failed(&out, &err); }
+    let (mut manifest, encrypted) = rar_manifest(&out)?;
+    if encrypted && pw.is_none() { return Ok(Attempt::BadPassword); }
+    let mut output = std::ffi::OsString::from("-o");
+    output.push(&dest);
+    let (ok, out, err) = rar_command(&tool, &["x".into(), "-y".into(), "-bd".into(), "-bb0".into(), "-sccUTF-8".into(), archive_type.into(), output, "--".into(), archive.as_os_str().into()], pw)?;
+    if !ok { return rar_failed(&out, &err); }
+    let files = rar_check_stage(&dest, &dest, &mut manifest)?;
+    if !manifest.is_empty() { return Err(Error::other("RAR extraction did not produce all listed entries")); }
     Ok(Attempt::Ok(files, None))
 }
 
@@ -733,6 +924,37 @@ mod tests {
                 );
             }
             o => panic!("{o:?}"),
+        }
+    }
+
+    #[test]
+    fn rar_listing_rejects_unsafe_paths_and_links() {
+        for p in ["../evil", "/absolute", "C:\\evil", "foo/../bad", "foo\\..\\bad", "//server/file", "CON.txt", "foo:stream", "foo."] {
+            assert!(rar_path(p).is_err(), "{p}");
+        }
+        assert!(rar_path("folder/normal.txt").is_ok());
+        let item = "Path = a\nFolder = -\nSize = 1\nAttributes = -rw-r--r--\nEncrypted = -\n";
+        assert!(rar_manifest(item).is_ok());
+        for extra in ["Symbolic Link = ../target\n", "Hard Link = target\n", "Copy Link = target\n", "Alternate Stream = +\n", "Split After = +\n"] {
+            assert!(rar_manifest(&format!("{item}{extra}")).is_err());
+        }
+        assert!(rar_manifest(&format!("{item}\n{item}")).is_err());
+    }
+
+    /// Optional upstream libarchive fixtures, pinned and checksum-verified by CI.
+    #[test]
+    fn rar_multipart_and_special_entries() {
+        let Some(dir) = std::env::var_os("ARGONAUT_RAR_FIXTURES").map(PathBuf::from) else { return; };
+        let temp = tempfile::tempdir().unwrap();
+        let d = temp.path();
+        let names = (1..=3).map(|n| format!("test_rar_multivolume_single_file.part{n}.rar")).collect::<Vec<_>>();
+        for n in &names { std::fs::copy(dir.join(n), d.join(n)).unwrap(); }
+        assert!(matches!(extract(&d.join(&names[0]), &[]).unwrap(), Outcome::Done { files: 1, .. }));
+        std::fs::remove_file(d.join(&names[2])).unwrap();
+        assert!(extract(&d.join(&names[0]), &[]).is_err());
+        for n in ["test_read_format_rar5_hardlink.rar", "test_read_format_rar5_symlink.rar", "test_read_format_rar_symlink_huge.rar"] {
+            std::fs::copy(dir.join(n), d.join(n)).unwrap();
+            assert!(extract(&d.join(n), &[]).is_err(), "{n}");
         }
     }
 

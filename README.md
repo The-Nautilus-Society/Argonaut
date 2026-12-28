@@ -391,6 +391,10 @@ a location you choose.
   post page with a Copy button. Downloaded zip, 7z and rar archives (split `.partN.rar` sets too)
   can be extracted from the post page into a folder next to the archive; the post's passwords are
   tried automatically, and you're asked for one if none of them work. Extraction isn't automatic.
+  RAR extraction uses a separately installed [7-Zip command-line tool](https://7-zip.org/download.html)
+  (`7z` or `7zz` with RAR support; not `7za`). The app looks in standard installation directories
+  and absolute PATH entries; set `ARGONAUT_7ZIP` to an absolute executable path to override detection.
+  ZIP and 7z archives use their existing built-in extractors and do not require this external tool.
   The passwords are also saved in the post's `post.json`, so they aren't lost with the database.
 - **Link files**: each post folder gets a `<post id>` link file and each creator folder a
   `<creator id>` one (`.url` on Windows, `.desktop` on Linux, `.webloc` on macOS). Double-click
