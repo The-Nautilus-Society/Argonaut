@@ -111,6 +111,9 @@ jobs:
         env:
           ARGONAUT_RAR_FIXTURES: ${{ runner.temp }}/argonaut-rar-fixtures
         working-directory: src-tauri
+      - name: Test My Creator Booru progress query on an upgraded database
+        working-directory: src-tauri
+        run: cargo test --locked managed_creators_uses_indexed_case_insensitive_booru_progress_after_upgrade
       - name: Test extensionless download and managed shortcut migration
         working-directory: src-tauri
         run: |

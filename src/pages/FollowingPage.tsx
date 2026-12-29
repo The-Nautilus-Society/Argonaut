@@ -125,7 +125,7 @@ export function FollowingPage() {
     qc.invalidateQueries({ queryKey: ["followed"] });
   };
   useTauriEvent("subscriptions-changed", refresh);
-  useTauriEvent("downloads-changed", () => qc.invalidateQueries({ queryKey: ["managedCreators"] }));
+  useTauriEvent("downloads-changed", () => qc.invalidateQueries({ queryKey: ["managedCreators"] }, { cancelRefetch: false }));
   useTauriEvent("creator-stats-ready", () => qc.invalidateQueries({ queryKey: ["managedCreators"] }));
 
   const syncAll = useMutation({ mutationFn: api.syncAll, onSuccess: () => notify("Checking all followed creators…") });
@@ -249,6 +249,12 @@ export function FollowingPage() {
       {filter === "hydrus" && settings.data && <HydrusCreatorsView all={all} q={q} settings={settings.data} />}
       {filter === "suggested" && <SuggestionsView q={q} />}
       {!own && data.isLoading && <div className="muted pad"><span className="spinner" /> Reading your library…</div>}
+      {!own && data.isError && (
+        <div className="error" role="alert">
+          Could not read your library: {String(data.error)}{" "}
+          <button className="btn small" disabled={data.isFetching} onClick={() => void data.refetch()}>Retry</button>
+        </div>
+      )}
       {!own && data.data && all.length === 0 && (
         <div className="empty">
           Nothing here yet. Follow a creator or download something, or import your favorites from the{" "}
