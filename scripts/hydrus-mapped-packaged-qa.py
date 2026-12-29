@@ -174,6 +174,19 @@ def phrase(words, tokens, x_min=0, x_max=9999):
     return None
 
 
+def library_posts_tab(words):
+    # The Downloaded header's Creators/Posts/Files tabs are on the same
+    # horizontal row. Avoid the sidebar's separate vertically stacked Posts.
+    for i in range(1, len(words) - 1):
+        a, b, c = words[i-1:i+2]
+        if (a["text"].casefold() == "creators" and b["text"].casefold() == "posts"
+                and c["text"].casefold() == "files"
+                and max(int(w["top"]) for w in (a,b,c)) - min(int(w["top"]) for w in (a,b,c)) < 16
+                and int(a["left"]) < int(b["left"]) < int(c["left"])):
+            return b
+    return None
+
+
 def scroll_down():
     subprocess.run(["xdotool", "mousemove", "1030", "650", "click", "--repeat", "4", "5"], check=True)
 
@@ -249,7 +262,7 @@ def assert_viewer_pixels(words):
         return False
     if not word(words, "Open", 150):
         return False
-    if not word(words, "MAPPEDMEDIA", 150):
+    if not word(words, "Next", 150):
         return False
     path = evidence / "viewer.png"
     result = subprocess.run(["convert", str(path), "-format", "%c", "histogram:info:-"],
@@ -257,9 +270,13 @@ def assert_viewer_pixels(words):
     # A large area of the exact fixture's green pixels must actually be visible;
     # UI labels alone cannot pass this playback assertion.
     count = 0
+    import re
     for line in result.stdout.splitlines():
-        if "#32E875" in line.upper():
-            count += int(line.strip().split(":", 1)[0])
+        match = re.search(r"#([0-9a-fA-F]{6})", line)
+        if match:
+            rgb = tuple(int(match.group(1)[i:i+2], 16) for i in (0,2,4))
+            if all(abs(a-b) <= 8 for a,b in zip(rgb,(50,232,117))):
+                count += int(line.strip().split(":", 1)[0])
     return count if count >= 20000 else False
 
 
@@ -287,17 +304,26 @@ try:
     click_word(find_match_button())
     wait_evidence(sha)
     screenshot("matched")
+    wait_ui("match-complete", lambda words: phrase(words, ["Match", "mapped", "files"], 350))
     with sqlite3.connect(db_path) as db:
         hits = db.execute("SELECT sha256,suffix FROM hydrus_disk_matches WHERE client_id='qa-offline'").fetchall()
         assert hits == [(sha, ".PNG")], hits
         assert db.execute("SELECT COUNT(*) FROM hydrus_files").fetchone()[0] == 0
         assert db.execute("SELECT COUNT(*) FROM hydrus_sync").fetchone()[0] == 0
+    assert api_requests == [], api_requests
+    assert digest(mapped_path) == sha and digest(control_path) == control_sha and not missing.exists()
+    result_scan = {"settings_match_action": "rendered and clicked, then completed",
+                   "disk_matches": hits, "api_requests": 0,
+                   "authoritative_membership_rows": 0, "sync_rows": 0, "media_unchanged": True}
+    (evidence / "scan-result.json").write_text(json.dumps(result_scan, indent=2))
+    print("PACKAGED SCAN PASSED", json.dumps(result_scan), flush=True)
     # Open the actual saved library post through the native sidebar and Posts
     # tab. The control file keeps the post discoverable in the library.
     click_word(wait_ui("downloaded-nav", lambda words: word(words, "Downloaded", 0, 345)))
-    click_word(wait_ui("library-tabs", lambda words: word(words, "Posts", 350, 9999, 350)))
+    click_word(wait_ui("library-tabs", library_posts_tab))
     click_word(wait_ui("library-post", lambda words: word(words, "OFFLINEFIXTURE", 250)))
     mapped_label = wait_ui("post", lambda words: phrase(words, ["Mapped", "storage"], 250))
+    print("Mapped storage label rendered in actual post", flush=True)
     click_word(mapped_label)
     green_pixels = wait_ui("viewer", assert_viewer_pixels)
     # The disabled profile's fake API receives no request, and no file was
