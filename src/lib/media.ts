@@ -65,6 +65,12 @@ export function localOnlyThumbSrc(id: number): string {
   return `${mediaBases[id % mediaBases.length]}/tl/${id}`;
 }
 
+/** Existing, read-only Hydrus thumbnail; the caller chooses its usual fallback on a miss. */
+export function hydrusThumbSrc(key: number | string): string {
+  const index = typeof key === "number" ? key : Number.parseInt(key.slice(0, 8), 16) || 0;
+  return `${mediaBases[index % mediaBases.length]}/ht/${encodeURIComponent(key)}`;
+}
+
 /** Existing preview only. Home does not open or decode the original file. */
 export function cachedLibraryThumb(sha: string | null): string | undefined {
   return sha && /^[0-9a-f]{64}$/i.test(sha) ? `${mediaBases[0]}/tc/${sha}` : undefined;

@@ -1221,8 +1221,21 @@ pub fn media_base(core: S<'_>) -> Vec<String> {
 #[tauri::command]
 pub async fn library_video_still(core: S<'_>, id: i64, key: Option<String>, frame: Option<String>) -> Result<Option<crate::media::VideoStillStatus>> {
     let core = core.inner().clone();
+    if crate::hydrus_thumbnails::preferred(&core, id.to_string()).await.is_some() {
+        return Ok(Some(crate::media::VideoStillStatus::hydrus(id)));
+    }
     tauri::async_runtime::spawn_blocking(move || crate::media::library_video_still(&core, id, key.as_deref(), frame.as_deref()))
         .await.map_err(|e| crate::error::Error::other(e.to_string()))?
+}
+
+#[tauri::command]
+pub async fn hydrus_process_thumbnails(core: S<'_>, id: String, reclaim: bool) -> Result<crate::hydrus_thumbnails::Report> {
+    blocking(core, move |core| crate::hydrus_thumbnails::process(core, &id, reclaim)).await
+}
+
+#[tauri::command]
+pub fn hydrus_cancel_thumbnails() {
+    crate::hydrus_thumbnails::cancel();
 }
 
 #[tauri::command]

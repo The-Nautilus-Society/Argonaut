@@ -328,6 +328,9 @@ fn post_cover_source(core: &Core, service: &str, post_id: &str) -> Option<PostCo
 }
 
 async fn post_cover(core: &Arc<Core>, service: String, post_id: String) -> Option<String> {
+    if let Some(path) = crate::hydrus_thumbnails::preferred_post_cover(core, service.clone(), post_id.clone()).await {
+        return Some(path);
+    }
     let owner = core.clone();
     match tokio::task::spawn_blocking(move || post_cover_source(&owner, &service, &post_id)).await.ok().flatten()? {
         PostCover::Cached(path) => Some(path.to_string_lossy().into_owned()),
@@ -391,10 +394,19 @@ async fn serve_conn(core: Arc<Core>, sock: TcpStream, token: &str) -> std::io::R
             }
             // A cache-only thumbnail deliberately avoids fetching or making
             // anything for the Home gallery.
-            (true, Some("tc")) => segs.next()
-                .and_then(|sha| sharded_thumbnail(&library_thumbs_dir(&core), sha))
-                .filter(|p| p.is_file())
-                .map(|p| p.to_string_lossy().into_owned()),
+            (true, Some("tc")) => match segs.next() {
+                Some(sha) => crate::hydrus_thumbnails::preferred(&core, sha.to_owned()).await.or_else(|| {
+                    sharded_thumbnail(&library_thumbs_dir(&core), sha).filter(|p| p.is_file())
+                        .map(|p| p.to_string_lossy().into_owned())
+                }),
+                None => None,
+            },
+            // Opt-in local-only Hydrus preferred thumbnail, with the caller's
+            // existing gallery fallback if the exact thumbnail is unavailable.
+            (true, Some("ht")) => match segs.next() {
+                Some(key) => crate::hydrus_thumbnails::preferred(&core, key.to_owned()).await,
+                None => None,
+            },
             // /x is the original; /xt is its gallery thumbnail.
             (true, Some(route @ ("x" | "xt"))) => {
                 let id = segs.next().and_then(|s| s.parse::<i64>().ok());
@@ -416,12 +428,16 @@ async fn serve_conn(core: Arc<Core>, sock: TcpStream, token: &str) -> std::io::R
             // or its API.
             (true, Some(route @ ("t" | "tl"))) => {
                 let id = segs.next().and_then(|s| s.parse::<i64>().ok());
-                let found = id.and_then(|id| {
+                let preferred = match id {
+                    Some(id) => crate::hydrus_thumbnails::preferred(&core, id.to_string()).await,
+                    None => None,
+                };
+                let found = preferred.clone().or_else(|| id.and_then(|id| {
                     dest_for_id(&core, id).or_else(|| match route {
-                        "t" => crate::hydrus_store::library_thumb_in_hydrus(&core, id),
+                        "t" if !core.settings().hydrus.prefer_thumbnails => crate::hydrus_store::library_thumb_in_hydrus(&core, id),
                         _ => None,
                     })
-                });
+                }));
                 if found.is_none() && route == "t" {
                     if let Some((api, sha)) =
                         id.and_then(|id| crate::hydrus_store::api_source_for_library(&core, id))
@@ -437,6 +453,7 @@ async fn serve_conn(core: Arc<Core>, sock: TcpStream, token: &str) -> std::io::R
                 // A large picture: a small copy of it (made once, kept
                 // with the thumbnails).
                 match (id, found) {
+                    (Some(_), Some(path)) if preferred.is_some() => Some(path),
                     (Some(id), Some(path)) => {
                         let saved = video_still_paths(&core, id, Path::new(&path))
                             .and_then(|(webp, flat, jpeg)| [webp, flat, jpeg].into_iter().find(|p| p.is_file()));
@@ -901,6 +918,10 @@ fn video_still_paths(core: &Core, id: i64, source: &Path) -> Option<(std::path::
 pub struct VideoStillStatus {
     key: String,
     ready: bool,
+}
+
+impl VideoStillStatus {
+    pub(crate) fn hydrus(id: i64) -> Self { Self { key: format!("hydrus:{id}"), ready: true } }
 }
 
 pub fn library_video_still(core: &Core, id: i64, key: Option<&str>, frame: Option<&str>) -> crate::error::Result<Option<VideoStillStatus>> {

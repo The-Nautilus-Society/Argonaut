@@ -313,6 +313,8 @@ impl Default for HydrusClient {
 #[serde(rename_all = "camelCase", default)]
 pub struct HydrusSettings {
     pub clients: Vec<HydrusClient>,
+    /// Prefer already-generated thumbnails in mapped Hydrus storage; no API needed.
+    pub prefer_thumbnails: bool,
     /// The client files go to unless a creator, post or site says otherwise.
     pub default_client: String,
     /// Send everything from My creators to Hydrus (the default client).
@@ -348,6 +350,7 @@ impl Default for HydrusSettings {
     fn default() -> Self {
         HydrusSettings {
             clients: Vec::new(),
+            prefer_thumbnails: false,
             default_client: String::new(),
             always_push: false,
             skip_deleted: true,

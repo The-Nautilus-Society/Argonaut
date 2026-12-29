@@ -1267,6 +1267,7 @@ export interface CreatorTags {
 
 export interface HydrusSettings {
   clients: HydrusClient[];
+  preferThumbnails: boolean;
   /** Id of the client files go to unless a creator, post or site says otherwise. */
   defaultClient: string;
   /** Send everything from My creators to the default client. */
@@ -2461,6 +2462,8 @@ export const api = {
   hydrusTest: (client: HydrusClient) => invoke<HydrusStatus>("hydrus_test", { client }),
   hydrusRequestAccess: (url: string, name: string) => invoke<string>("hydrus_request_access", { url, name }),
   hydrusRecheck: () => invoke<void>("hydrus_recheck"),
+  hydrusProcessThumbnails: (id: string, reclaim = false) => invoke<{ checked: number; matched: number; missing: number; unavailable: number; reclaimable: number; bytes: number; removed: number; failed: number; cancelled: boolean }>("hydrus_process_thumbnails", { id, reclaim }),
+  hydrusCancelThumbnails: () => invoke<void>("hydrus_cancel_thumbnails"),
   hydrusRebuildFolders: (id: string) => invoke<[number, number]>("hydrus_rebuild_folders", { id }),
   hydrusResend: (id: string) => invoke<void>("hydrus_resend", { id }),
   hydrusRecheckFiles: (id: string) => invoke<void>("hydrus_recheck_files", { id }),

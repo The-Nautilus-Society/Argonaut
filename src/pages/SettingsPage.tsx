@@ -1307,11 +1307,17 @@ function HydrusCard({ s, set }: { s: Settings; set: <K extends keyof Settings>(k
         While Hydrus is closed, files wait and go out once it is back.
       </p>
       <LocalHydrusWhilePaused />
+      <label className="check">
+        <input type="checkbox" checked={!!h.preferThumbnails} onChange={(e) => set("hydrus", { ...h, preferThumbnails: e.target.checked })} />
+        Prefer existing Hydrus thumbnails
+      </label>
+      <p className="muted small">Reads the matching SHA-256 thumbnail directly from your mapped folders, including while Hydrus is closed. No API key needed; otherwise uses the usual preview.</p>
       {h.clients.map((c, i) => (
         <HydrusClientRow
           key={c.id || `new-${i}`}
           client={c}
           saved={!!c.id && savedIds.has(c.id)}
+          preferThumbnails={!!saved.data?.hydrus.preferThumbnails}
           live={status.data?.find((x) => x.id === c.id)}
           isDefault={!!c.id && h.defaultClient === c.id}
           put={(patch) => put(i, patch)}
@@ -1486,6 +1492,7 @@ function HydrusCard({ s, set }: { s: Settings; set: <K extends keyof Settings>(k
 function HydrusClientRow({
   client: c,
   saved,
+  preferThumbnails,
   live,
   isDefault,
   put,
@@ -1494,13 +1501,14 @@ function HydrusClientRow({
 }: {
   client: HydrusClient;
   saved: boolean;
+  preferThumbnails: boolean;
   live?: HydrusStatus;
   isDefault: boolean;
   put: (patch: Partial<HydrusClient>) => void;
   remove: () => void;
   makeDefault: () => void;
 }) {
-  const [busy, setBusy] = useState<"test" | "request" | "find" | null>(null);
+  const [busy, setBusy] = useState<"test" | "request" | "find" | "thumbs" | null>(null);
   const [tested, setTested] = useState<HydrusStatus | null>(null);
   const [requestErr, setRequestErr] = useState<string | null>(null);
   // A test of the fields as typed wins until they're saved and checked again.
@@ -1547,6 +1555,22 @@ function HydrusClientRow({
       notify(n ? `${c.name}: ${n} storage folders known${off ? `, ${off} can't be reached right now` : ""}` : `${c.name}: no storage folders found yet`);
     } catch (e) {
       notify(String(e), "err");
+    }
+  };
+  const processThumbnails = async (offerCleanup: boolean) => {
+    setBusy("thumbs");
+    try {
+      const r = await api.hydrusProcessThumbnails(c.id);
+      const summary = `${r.cancelled ? "Stopped" : "Checked"} ${r.checked.toLocaleString()} known hashes · ${r.matched.toLocaleString()} readable · ${r.missing.toLocaleString()} missing/invalid · ${r.unavailable.toLocaleString()} unavailable. ${r.reclaimable.toLocaleString()} redundant regenerable previews (${formatBytes(r.bytes)}).`;
+      notify(summary);
+      if (!r.cancelled && offerCleanup && r.reclaimable && await ask(`${summary}\n\nRemove only redundant Argonaut-generated previews? Hydrus's files and originals will not change. The matching thumb and local original are checked again before cleanup.`)) {
+        const cleaned = await api.hydrusProcessThumbnails(c.id, true);
+        notify(`Reclaimed ${cleaned.removed.toLocaleString()} previews · ${cleaned.failed.toLocaleString()} skipped or failed${cleaned.cancelled ? " · stopped" : ""}.`);
+      }
+    } catch (e) {
+      notify(String(e), "err");
+    } finally {
+      setBusy(null);
     }
   };
   const resend = async () => {
@@ -1667,7 +1691,7 @@ function HydrusClientRow({
       <HydrusPageOption on={c.page} name={c.pageName} onChange={edit} />
       <HydrusConfigs client={c} services={shown?.services ?? []} onChange={(presets) => edit({ presets })} />
       <label>
-        Hydrus storage folders <span className="muted small">(optional, one per line: client_files, or where its f00…ff folders are; for playing files from Hydrus while it is closed)</span>
+        Hydrus storage folders <span className="muted small">(optional, one per line: client_files, or the roots containing its f00…ff and t00…ff folders; separate thumbnail drives can be listed too)</span>
         <textarea
           rows={2}
           value={roots}
@@ -1683,6 +1707,13 @@ function HydrusClientRow({
           <button className="btn" onClick={() => void rebuild()} title="Find Hydrus's storage folders again (after moving them)">
             Rebuild folder map
           </button>
+          <button className="btn" disabled={!!busy} onClick={() => void processThumbnails(false)} title="Check known SHA-256 thumbnail files read-only without Hydrus API access">
+            {busy === "thumbs" ? "Processing…" : "Process Hydrus thumbnail folders"}
+          </button>
+          <button className="btn" disabled={!!busy || !preferThumbnails} onClick={() => void processThumbnails(true)} title="Preview redundant regenerable Argonaut thumbnails before confirmation">
+            Reclaim redundant previews
+          </button>
+          {busy === "thumbs" && <button className="btn" onClick={() => void api.hydrusCancelThumbnails()}>Cancel processing</button>}
           <button className="btn" onClick={() => void resend()} title="Send all files and their tags, URLs and notes again">
             Send everything again
           </button>

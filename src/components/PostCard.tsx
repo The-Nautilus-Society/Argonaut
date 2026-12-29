@@ -7,7 +7,7 @@ import { ShareCard } from "./ShareDrag";
 import { api, isDm, ref, postDisplayTitle, type LowerVersion, type Post, type PostDownloadState, type PostNav, type SiteId } from "../lib/api";
 import { SiteDots } from "./CreatorSites";
 import { useQuery } from "@tanstack/react-query";
-import { cached, formatDate, formatDuration, localSrc, postCoverSrc } from "../lib/media";
+import { cached, formatDate, formatDuration, hydrusThumbSrc, localSrc, postCoverSrc } from "../lib/media";
 import { VideoStill } from "./VideoStill";
 import { LoopVideo } from "./LoopVideo";
 import { Thumb } from "./Thumb";
@@ -41,6 +41,9 @@ export function PostCard({ post, state, showCreator, onDownload, postNav, sites,
   const settings = useQuery({ queryKey: ["settings"], queryFn: api.settings, staleTime: Infinity });
   const playVideo = settings.data?.cardVideos && state?.coverVideo != null ? localSrc(state.coverVideo) : null;
   const [menu, setMenu] = useState<PostMenuState | null>(null);
+  const [missedHydrus, setMissedHydrus] = useState<string | null>();
+  const sha = cover?.sha256;
+  const hydrusCover = settings.data?.hydrus.preferThumbnails && sha && sha !== missedHydrus ? hydrusThumbSrc(sha) : undefined;
   const link = appPostPath(post.site, post.service, post.creatorId, post.id);
   return (
     <ShareCard
@@ -74,8 +77,10 @@ export function PostCard({ post, state, showCreator, onDownload, postNav, sites,
       <Link to={link} state={linkState} className="post-cover">
         {playVideo ? (
           <div className="thumb">
-            <LoopVideo src={playVideo} poster={cached(cover?.thumbUrl ?? post.coverUrl)} />
+            <LoopVideo src={playVideo} poster={hydrusCover ?? cached(cover?.thumbUrl ?? post.coverUrl)} />
           </div>
+        ) : hydrusCover ? (
+          <Thumb key={`hydrus:${sha}`} url={hydrusCover} direct retry={false} fallback={cover ? <FileIcon name={cover.name} kind={cover.kind} /> : null} onError={() => setMissedHydrus(sha)} />
         ) : !cover && !post.coverUrl ? (
           <TextPostCover key={`${post.service}:${post.id}:${state?.done ?? 0}:${state?.coverVideo ?? ""}`} post={post} state={state} />
         ) : (
