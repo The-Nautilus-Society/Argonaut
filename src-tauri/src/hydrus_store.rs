@@ -598,6 +598,22 @@ mod tests {
         assert!(!folders_in_root(tmp.path(), false).contains(&("3ab".to_string(), dir)));
     }
 
+    #[test]
+    fn offline_scan_large_shard() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let mut wanted = HashSet::new();
+        for n in 0..20_000u32 {
+            let sha = format!("3a{n:062x}");
+            std::fs::write(dir.join(format!("{sha}.jpg")), []).unwrap();
+            if n % 10 == 0 { wanted.insert(sha); }
+        }
+        let start = std::time::Instant::now();
+        let hits = scan_dir(dir, &wanted).unwrap();
+        assert_eq!(hits.len(), wanted.len());
+        eprintln!("20,000 filenames, 2,000 wanted hashes: {:?}", start.elapsed());
+    }
+
     #[tokio::test]
     async fn offline_storage_evidence_remains_separate_and_rechecked() {
         let tmp = tempfile::tempdir().unwrap();
@@ -648,14 +664,25 @@ mod tests {
         assert!(disk_match_on(&conn, &clients, &sha));
         assert_eq!(mapped_copy_on(&conn, &clients, &sha).as_deref(), actual.to_str());
         assert!(!known_in_hydrus_on(&conn, &clients, &sha));
+        let files = core.local_files(crate::sites::SiteId::Kemono, "patreon", "1", "1").unwrap();
+        let mapped = files.iter().find(|f| f.sha256.as_deref() == Some(sha.as_str())).unwrap();
+        assert!(mapped.mapped_hydrus && mapped.hydrus_only && !mapped.in_hydrus && !mapped.unreachable);
+        assert_eq!(library_file_in_hydrus(&core, mapped.id).as_deref(), actual.to_str());
         assert!(!known_in_hydrus_on(&conn, &clients, &trash));
         let count: i64 = conn.query_row("SELECT count(*) FROM hydrus_files", [], |r| r.get(0)).unwrap();
         assert_eq!(count, 1);
         let sync_count: i64 = conn.query_row("SELECT count(*) FROM hydrus_sync", [], |r| r.get(0)).unwrap();
         assert_eq!(sync_count, 0);
+        // Exact hash with a changed extension: evidence becomes stale until rescan.
+        let alias = shard.join(format!("{sha}.jpg"));
+        std::fs::rename(&actual, &alias).unwrap();
+        assert!(mapped_copy_on(&conn, &clients, &sha).is_none());
+        let report = match_mapped_files(&core, &c).unwrap();
+        assert_eq!(report.matched, 2);
+        assert_eq!(mapped_copy_on(&conn, &clients, &sha).as_deref(), alias.to_str());
         // Drive unavailable retains evidence but will not supply a missing path.
         std::fs::rename(&second, tmp.path().join("unplugged")).unwrap();
-        std::fs::remove_file(&actual).unwrap();
+        std::fs::remove_file(&alias).unwrap();
         assert!(mapped_copy_on(&conn, &clients, &sha).is_none());
         let removed = match_mapped_files(&core, &c).unwrap();
         assert_eq!((removed.checked, removed.matched, removed.unavailable), (2, 0, 2));
