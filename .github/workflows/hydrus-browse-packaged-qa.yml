@@ -1,0 +1,78 @@
+name: Hydrus Browse packaged client QA (nonpublishing)
+
+on:
+  push:
+    branches: [dot/hydrus-browse-226-qa]
+
+concurrency:
+  group: hydrus-browse-packaged-qa
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  native-qa:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 35
+    steps:
+      - name: Checkout test-only branch
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git init -q --object-format=sha256 .
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}"
+          AUTH=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')
+          git -c http.extraheader="AUTHORIZATION: basic $AUTH" fetch -q --no-tags --depth=1 origin "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
+      - name: Install disposable display and native runtime
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-0 libgtk-3-0 libayatana-appindicator3-1 libxdo3 libfuse2 gnome-keyring xvfb xdotool openbox imagemagick tesseract-ocr dbus-x11
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install modern SQLite for disposable fixture only
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '%s\n' 'pysqlite3-binary==0.5.4 --hash=sha256:bf257ca54a0b94dce14324b29960fae5b1d57a669ce327b92fe245049abf2854' > "$RUNNER_TEMP/qa-requirements.txt"
+          python -m pip install --require-hashes --only-binary=:all: --no-deps -r "$RUNNER_TEMP/qa-requirements.txt"
+          python -c 'import pysqlite3 as s; print(s.sqlite_version); assert s.sqlite_version_info >= (3,45,0)'
+      - name: Download exact candidate PR package
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: '52632724455'
+          HEAD: '23776ee8c893c643885c60c40db82e55e53a6f15bf4eeab9a6e5bbf4d0c77250'
+          BASE: 'd1d2460360d27b067782d0aeb13fd6ee76e5e594cc2c75fba63b4aedd31f7c00'
+          TREE: 'a499ef3ca6f9fda6f5271d940972b39f58b1f6f472b47481ec73d2b1236dc0e2'
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/git/commits/$HEAD" | jq -e --arg tree "$TREE" --arg head "$HEAD" '.sha == $head and .tree.sha == $tree'
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN" | jq -e --arg head "$HEAD" --arg base "$BASE" '.head_sha == $head and .event == "pull_request" and any(.pull_requests[]; .base.sha == $base and .head.sha == $head)'
+          for i in {1..120}; do
+            if gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/artifacts" | jq -e '.artifacts[] | select(.name == "Argonaut-linux" and .expired == false)' >/dev/null; then break; fi
+            sleep 10
+          done
+          gh run download "$RUN" -R "$GITHUB_REPOSITORY" -n Argonaut-linux -D "$RUNNER_TEMP/argonaut-package"
+          mapfile -t apps < <(find "$RUNNER_TEMP/argonaut-package" -type f -name '*.AppImage')
+          [ "${#apps[@]}" -eq 1 ]
+          mkdir -p "$RUNNER_TEMP/argonaut-evidence"
+          sha256sum "${apps[0]}" | tee "$RUNNER_TEMP/argonaut-evidence/package.sha256"
+          echo "APPIMAGE=${apps[0]}" >> "$GITHUB_ENV"
+      - name: Open actual packaged Hydrus Browse view
+        shell: bash
+        run: |
+          set -euo pipefail
+          xvfb-run -a -s '-screen 0 1440x900x24' dbus-run-session -- bash -c 'dbus-update-activation-environment DISPLAY XAUTHORITY; openbox & exec python scripts/hydrus-browse-packaged-qa.py "$APPIMAGE" "$RUNNER_TEMP/argonaut-evidence"'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: HydrusBrowse-native-evidence
+          path: ${{ runner.temp }}/argonaut-evidence
+          if-no-files-found: warn
+          retention-days: 7
