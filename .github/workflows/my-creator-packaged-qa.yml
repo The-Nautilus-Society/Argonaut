@@ -4,6 +4,10 @@ on:
   push:
     branches: [dot/my-creator-230-qa]
 
+concurrency:
+  group: my-creator-packaged-qa
+  cancel-in-progress: true
+
 permissions:
   contents: read
   actions: read

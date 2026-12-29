@@ -22,9 +22,9 @@ app = root / "TheArgonaut.AppImage"
 shutil.copyfile(appimage, app)
 app.chmod(0o700)
 (root / "portable").touch()
-for folder in ("Argonaut-data", "home", "cache", "config", "data", "tmp", "Downloads"):
+for folder in ("StashDDL-data", "home", "cache", "config", "data", "tmp", "Downloads"):
     (root / folder).mkdir()
-db_path = root / "Argonaut-data" / "argonaut.db"
+db_path = root / "StashDDL-data" / "stashddl.db"
 with sqlite3.connect(db_path) as db:
     db.execute("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
     db.execute("INSERT INTO settings VALUES ('app', ?)", (json.dumps({
