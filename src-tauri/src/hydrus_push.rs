@@ -1609,12 +1609,10 @@ async fn send_one(
                     }))
                 }
             }
-            if let Some(h) = r.hash.as_deref() {
-                if h != sha {
-                    log::warn!("hydrus: {file_name} imported as {h}, expected {sha}");
-                }
+            if !r.hash.as_deref().is_some_and(|hash| hash.eq_ignore_ascii_case(sha)) {
+                return Err(Error::other("Hydrus did not confirm the expected SHA-256; metadata was not changed"));
             }
-            show_in_pages(api, c, session, &configs, r.hash.as_deref().unwrap_or(sha)).await;
+            show_in_pages(api, c, session, &configs, sha).await;
         }
     }
     confirm_domains(api, sha, &domains).await?;
@@ -1653,6 +1651,13 @@ async fn send_one(
     } else {
         Vec::new()
     };
+    // A tag service rejecting its mappings must not suppress the file's URLs.
+    // Also keep tags/notes working when an individual URL is rejected; the
+    // row remains retryable until both parts have succeeded.
+    let url_result = send_urls(core, api, c, session, row, sha, &booru_posts).await;
+    if matches!(&url_result, Err(Error::NetworkPaused | Error::Unreachable(_))) {
+        return url_result.map(|_| "done");
+    }
     if core.db.conn().ok().is_some_and(|conn| crate::boorus::stored_hash_mismatch(&conn, row.id)) {
         tags.push(("booru mismatch", crate::boorus::HASH_MISMATCH_TAG.into()));
     }
@@ -1751,54 +1756,6 @@ async fn send_one(
         }
     }
 
-    let mut urls: Vec<String> = Vec::new();
-    if !booru_file {
-        if let Some(s) = site {
-            urls.push(core.post_url(s, &row.service, &row.creator_id, &row.post_id));
-        }
-        if let Some(u) = original_post_url(&row.service, &row.creator_id, &row.post_id) {
-            urls.push(u);
-        }
-    }
-    for bp in &booru_posts {
-        if !urls.contains(&bp.url) {
-            urls.push(bp.url.clone());
-        }
-    }
-    if (row.url.starts_with("http://") || row.url.starts_with("https://"))
-        && crate::external::detect(&row.url) != Some(crate::external::Host::Filen) {
-        urls.push(row.url.clone());
-    }
-    urls.dedup();
-    let app_link =
-        site.filter(|_| !booru_file).map(|s| crate::deeplink::post_link(s, &row.service, &row.creator_id, &row.post_id));
-    match app_link {
-        Some(link) if !session.no_app_links => {
-            let mut all = urls.clone();
-            all.push(link.clone());
-            match api.associate_urls(sha, &all).await {
-                Ok(()) => {}
-                Err(Error::Api {
-                    status: 400,
-                    message,
-                    ..
-                }) => {
-                    // Its http stand-in instead, served by The Argonaut itself.
-                    log::info!("hydrus {}: no argonaut:// links ({message})", c.name);
-                    session.no_app_links = true;
-                    crate::deeplink::want_http_links(&core.app, &core.db);
-                    urls.extend(crate::deeplink::http_link(&link));
-                    api.associate_urls(sha, &urls).await?;
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        Some(link) => {
-            urls.extend(crate::deeplink::http_link(&link));
-            api.associate_urls(sha, &urls).await?
-        }
-        None => api.associate_urls(sha, &urls).await?,
-    }
     let mut notes = notes_for(&row.service, post.as_ref());
     for (k, v) in &extra.notes {
         notes.insert(k.clone(), Value::String(v.clone()));
@@ -1833,14 +1790,121 @@ async fn send_one(
             }
         }
     }
+    url_result?;
     Ok("done")
+}
+
+/// Do not persist expiring download authorisation or credentials as known
+/// URLs. The owning public post still gets its own independently built link.
+fn association_web_url(raw: &str) -> bool {
+    if raw.chars().any(char::is_control) {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(raw) else { return false };
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host().is_none()
+        || !parsed.username().is_empty() || parsed.password().is_some()
+        || matches!(crate::external::detect(raw), Some(crate::external::Host::Filen | crate::external::Host::Patreon)) {
+        return false;
+    }
+    // A fragment can carry an access key (for example a private share link).
+    // Hydrus also strips fragments when normalising ordinary web URLs.
+    if parsed.fragment().is_some() {
+        return false;
+    }
+    !parsed.query_pairs().any(|(key, _)| {
+        let key = key.to_ascii_lowercase();
+        key.starts_with("x-amz-") || key.starts_with("x-goog-")
+            || ["token", "signature", "password", "secret", "session", "credential"]
+                .iter().any(|word| key.contains(*word))
+            || matches!(key.as_str(), "auth" | "authorization" | "key" | "api_key" | "apikey" | "access_key" | "sig" | "sid" | "expires" | "policy" | "rlkey" | "hm")
+    })
+}
+
+/// A successful mixed batch costs just one request. When Hydrus refuses it,
+/// retry the app link by itself (without normalisation), then the web links.
+async fn send_urls(
+    core: &Core,
+    api: &Api,
+    c: &HydrusClient,
+    session: &mut Session,
+    row: &Row,
+    sha: &str,
+    booru_posts: &[crate::boorus::BooruPost],
+) -> Result<()> {
+    let site = SiteId::parse(&row.site).ok().filter(|_| !crate::boorus::is_booru_post(&row.post_id));
+    let mut urls = Vec::new();
+    if let Some(site) = site {
+        urls.push(core.post_url(site, &row.service, &row.creator_id, &row.post_id));
+    }
+    if !crate::boorus::is_booru_post(&row.post_id) {
+        urls.extend(original_post_url(&row.service, &row.creator_id, &row.post_id));
+    }
+    urls.extend(booru_posts.iter().map(|bp| bp.url.clone()));
+    urls.push(row.url.clone());
+    let mut seen = HashSet::new();
+    urls.retain(|url| association_web_url(url) && seen.insert(url.clone()));
+
+    if let Some(site) = site {
+        let link = crate::deeplink::post_link(site, &row.service, &row.creator_id, &row.post_id);
+        if session.no_app_links {
+            urls.extend(crate::deeplink::http_link(&link));
+        } else {
+            let mut all = urls.clone();
+            all.push(link.clone());
+            match api.associate_urls(sha, &all, true).await {
+                Ok(()) => return Ok(()),
+                Err(Error::Api { status: 400, .. }) => {}
+                Err(e) => return Err(e),
+            }
+            match api.associate_urls(sha, std::slice::from_ref(&link), false).await {
+                Ok(()) => {}
+                Err(Error::Api { status: 400, .. }) => {
+                    // Only a refusal of the app link itself triggers the HTTP
+                    // stand-in; a failing web URL cannot disable app links.
+                    log::info!("hydrus {}: using HTTP stand-in for app links", c.name);
+                    crate::deeplink::want_http_links(&core.app, &core.db);
+                    let stand_in = crate::deeplink::http_link(&link).ok_or_else(|| Error::other("Invalid Argonaut app link"))?;
+                    api.associate_urls(sha, &[stand_in], false).await?;
+                    session.no_app_links = true;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    match api.associate_urls(sha, &urls, true).await {
+        Ok(()) => Ok(()),
+        Err(Error::Api { status: 400, .. }) => {
+            // Hydrus normalises the entire list before writing anything.
+            // Isolate URL class failures so one bad link doesn't lose all of
+            // them. The row must remain retryable, not marked "done".
+            let mut failed = urls.len() == 1;
+            if urls.len() > 1 {
+                for url in &urls {
+                    match api.associate_urls(sha, std::slice::from_ref(url), true).await {
+                        Ok(()) => {}
+                        Err(Error::Api { status: 400, .. }) => failed = true,
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+            if failed {
+                // Never put the rejected URL (which may be echoed by Hydrus)
+                // into the queue's stored error or a log.
+                Err(Error::other("Hydrus rejected a URL; other valid URLs were sent"))
+            } else {
+                Ok(())
+            }
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// The booru posts known for a library file (by its MD5 and SHA-256).
 fn booru_posts_of(core: &Core, library_id: i64, sha: &str) -> Vec<crate::boorus::BooruPost> {
     let Ok(conn) = core.db.conn() else { return Vec::new() };
     let md5: Option<String> = conn
-        .query_row("SELECT md5 FROM library_files WHERE id = ?1", [library_id], |r| r.get(0))
+        .query_row("SELECT md5 FROM library_files WHERE id = ?1 AND sha256 = ?2 COLLATE NOCASE", params![library_id, sha], |r| r.get(0))
         .ok()
         .flatten();
     crate::boorus::posts_by_hash(&conn, md5.as_deref(), Some(sha))
@@ -2701,6 +2765,95 @@ fn drop_media_archive(core: &Core, row: &Row) {
         Ok(false) => {}
         Err(e) => log::warn!("hydrus: deleting {}: {e}", row.name),
     }
+}
+
+/// A URL-only repair of already-known files. No files are hashed, imported,
+/// moved, or deleted, and the normal sync queue's completion state is unchanged.
+#[derive(Debug, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UrlRepair {
+    pub checked: usize,
+    pub refreshed: usize,
+    pub failed: usize,
+}
+
+pub async fn repair_urls(core: &Arc<Core>, client_id: &str) -> Result<UrlRepair> {
+    let c = core.settings().hydrus.clients.into_iter()
+        .find(|c| c.id == client_id && c.enabled).ok_or(Error::NotFound)?;
+    let api = Api::for_core(core, &c)?;
+    let targets = Targets::load(core);
+    let job = crate::activity::start("hydrus", "Repairing Hydrus URL associations");
+    let mut result = UrlRepair::default();
+    let mut session = Session::default();
+    let mut after = 0i64;
+    let valid_sha = |hash: &str| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit());
+    loop {
+        let candidates = {
+            let conn = core.db.conn()?;
+            let mut st = conn.prepare_cached(
+                "SELECT id, site, service, creator_id, post_id, url, dest, name, sha256
+                 FROM library_files WHERE id > ?1 AND quality IS NULL
+                 ORDER BY id LIMIT 100",
+            )?;
+            let rows = st.query_map([after], |r| Ok(Row {
+                id: r.get(0)?,
+                site: r.get(1)?,
+                service: r.get(2)?,
+                creator_id: r.get(3)?,
+                post_id: r.get(4)?,
+                url: r.get(5)?,
+                dest: r.get(6)?,
+                name: r.get(7)?,
+                sha256: r.get(8)?,
+            }))?.collect::<std::result::Result<Vec<_>, _>>()?;
+            let Some(last) = rows.last() else { break };
+            after = last.id;
+            let mut candidates = Vec::new();
+            for row in rows {
+                if !targets.ids(&row.site, &row.service, &row.creator_id, &row.post_id)
+                    .iter().any(|id| id == client_id) {
+                    continue;
+                }
+                // Archive members are indexed when extracted; use those
+                // hashes as well, without opening or re-extracting anything.
+                let mut hashes: HashSet<String> = row.sha256.iter()
+                    .filter(|hash| valid_sha(hash))
+                    .map(|hash| hash.to_ascii_lowercase()).collect();
+                hashes.extend(sort_members(read_members(&conn, row.id)?).media
+                    .into_iter().filter(|m| valid_sha(&m.sha)).map(|m| m.sha));
+                candidates.extend(hashes.into_iter().map(|hash| (row.clone(), hash)));
+            }
+            candidates
+        };
+        for chunk in candidates.chunks(100) {
+            let hashes: Vec<String> = chunk.iter().map(|(_, hash)| hash.clone()).collect::<HashSet<_>>().into_iter().collect();
+            // Never trust the local storage filename or old API state as
+            // current Hydrus membership for a metadata write.
+            let present: HashSet<String> = api.file_states(&hashes).await?.into_iter()
+                .filter(|state| state.state == "present").map(|state| state.hash).collect();
+            for (row, sha) in chunk {
+                result.checked += 1;
+                if present.contains(sha) {
+                    let booru_posts = if crate::boorus::is_booru_post(&row.post_id)
+                        || core.settings().boorus.send_to_hydrus {
+                        booru_posts_of(core, row.id, sha)
+                    } else {
+                        Vec::new()
+                    };
+                    match send_urls(core, &api, &c, &mut session, row, sha, &booru_posts).await {
+                        Ok(()) => result.refreshed += 1,
+                        Err(Error::Other(_)) => result.failed += 1,
+                        Err(e) => return Err(e),
+                    }
+                    if core.hydrus.is_busy(client_id) {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    }
+                }
+                job.detail(format!("{} · {} checked, {} refreshed, {} failed", c.name, result.checked, result.refreshed, result.failed));
+            }
+        }
+    }
+    Ok(result)
 }
 
 /// What "Find files Hydrus has" found.
@@ -3839,6 +3992,8 @@ mod tests {
         url: String,
         /// Files it has (remove one to "delete" it in Hydrus).
         have: Arc<parking_lot::Mutex<HashSet<String>>>,
+        urls: Arc<parking_lot::Mutex<HashMap<String, HashSet<String>>>>,
+        accept_app: Arc<std::sync::atomic::AtomicBool>,
     }
 
     async fn fake_hydrus(
@@ -3852,15 +4007,18 @@ mod tests {
             Arc::new(parking_lot::Mutex::new(had.into_iter().collect()));
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
-        let (log2, deleted, have2) = (log.clone(), Arc::new(deleted), have.clone());
+        let urls: Arc<parking_lot::Mutex<HashMap<String, HashSet<String>>>> = Default::default();
+        let accept_app = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (log2, deleted, have2, urls2, accept_app2) =
+            (log.clone(), Arc::new(deleted), have.clone(), urls.clone(), accept_app.clone());
         tokio::spawn(async move {
             let have = have2;
             loop {
                 let Ok((sock, _)) = l.accept().await else {
                     return;
                 };
-                let (log, have, deleted, storage) =
-                    (log2.clone(), have.clone(), deleted.clone(), storage.clone());
+                let (log, have, deleted, storage, urls, accept_app) =
+                    (log2.clone(), have.clone(), deleted.clone(), storage.clone(), urls2.clone(), accept_app2.clone());
                 tokio::spawn(async move {
                     let (rd, mut w) = sock.into_split();
                     let mut rd = BufReader::new(rd);
@@ -3906,9 +4064,11 @@ mod tests {
                                     .iter()
                                     .map(|h| {
                                         if have.lock().contains(h) {
+                                            let mut known = vec![format!("https://danbooru.donmai.us/posts/{}", u32::from_str_radix(&h[..6], 16).unwrap())];
+                                            known.extend(urls.lock().get(h).into_iter().flatten().cloned());
                                             serde_json::json!({"hash": h, "file_id": 1, "ext": ".png", "is_local": true, "is_trashed": false, "is_deleted": false,
                                                 "time_modified_details": {"patreon.com": 1_500_000_000, "local": 1_800_000_000},
-                                                "known_urls": [format!("https://danbooru.donmai.us/posts/{}", u32::from_str_radix(&h[..6], 16).unwrap())]})
+                                                "known_urls": known})
                                         } else if deleted.contains(h) {
                                             serde_json::json!({"hash": h, "file_id": 2, "ext": ".png", "is_local": false, "is_trashed": false, "is_deleted": true})
                                         } else {
@@ -3931,9 +4091,26 @@ mod tests {
                             "/add_files/migrate_files" if body.contains("invalid-domain") => {
                                 (400, r#"{"error":"unknown file service"}"#.to_string())
                             }
-                            "/add_urls/associate_url" if body.contains("argonaut://") => {
-                                (400, r#"{"error": "unrecognised url"}"#.to_string())
+                            // Test rejection of a custom scheme for the old
+                            // compatibility fixture, and independent URL class
+                            // failures for the regression fixture.
+                            "/add_urls/associate_url" if body.contains("bad-url.example.invalid") =>
+                                (400, r#"{"error":"URL class rejected the input"}"#.into()),
+                            "/add_urls/associate_url" if body.contains("argonaut://") && !accept_app.load(std::sync::atomic::Ordering::Relaxed) =>
+                                (400, r#"{"error": "unrecognised url"}"#.to_string()),
+                            "/add_urls/associate_url" => {
+                                let body: Value = serde_json::from_str(&body).unwrap();
+                                for hash in body["hashes"].as_array().unwrap() {
+                                    let hash = hash.as_str().unwrap();
+                                    assert!(have.lock().contains(hash), "associated URLs to a file not held by Hydrus");
+                                    for url in body["urls_to_add"].as_array().unwrap() {
+                                        urls.lock().entry(hash.to_owned()).or_default().insert(url.as_str().unwrap().to_owned());
+                                    }
+                                }
+                                (200, "{}".into())
                             }
+                            "/add_tags/add_tags" if body.contains("invalid-tag") =>
+                                (400, r#"{"error":"unknown tag service"}"#.into()),
                             "/add_urls/get_url_files" => {
                                 let st = if query.contains("example.org/had") {
                                     let h = have.lock().iter().next().cloned().unwrap();
@@ -3950,7 +4127,6 @@ mod tests {
                             }
                             "/add_tags/add_tags"
                             | "/add_files/migrate_files"
-                            | "/add_urls/associate_url"
                             | "/add_notes/set_notes"
                             | "/edit_times/set_time" => (200, "{}".to_string()),
                             "/get_files/file_path" => {
@@ -3977,7 +4153,7 @@ mod tests {
                 });
             }
         });
-        Fake { log, url, have }
+        Fake { log, url, have, urls, accept_app }
     }
 
     /// A tiny BMP of one colour: Hydrus imports it as a real image.
@@ -4275,6 +4451,113 @@ mod tests {
         }));
     }
 
+    #[test]
+    fn association_urls_exclude_private_and_expiring_download_links() {
+        for url in [
+            "https://www.patreon.com/posts/7",
+            "https://gelbooru.com/index.php?page=post&s=view&id=123",
+            "https://example.invalid/file.png",
+        ] {
+            assert!(association_web_url(url), "{url}");
+        }
+        for url in [
+            "https://name:pass@example.invalid/file.png",
+            "https://example.invalid/file.png?download_token=fixture",
+            "https://example.invalid/file.png?X-Amz-Signature=fixture",
+            "https://example.invalid/file.png#private-key",
+            "https://filen.io/f/fixture",
+            "https://cdn.patreonusercontent.com/file.png",
+            "file:///tmp/user-file",
+        ] {
+            assert!(!association_web_url(url), "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn url_sync_survives_tag_and_url_class_failures_and_repair_never_imports() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tauri::test::mock_app();
+        let db = crate::db::Db::open(&tmp.path().join("fixture.db")).unwrap();
+        let http = Arc::new(crate::http::Http::new(db.clone()).unwrap());
+        let core = Arc::new(Core::new(
+            app.handle().clone(), db, http, crate::settings::Settings::default(),
+            crate::storage::Dirs::for_test(tmp.path()),
+        ));
+        let new_file = tmp.path().join("new.png");
+        let had_file = tmp.path().join("had.png");
+        std::fs::write(&new_file, b"new fixture").unwrap();
+        std::fs::write(&had_file, b"existing fixture").unwrap();
+        let new = sha256_of(&new_file).unwrap();
+        let had = sha256_of(&had_file).unwrap();
+        {
+            let conn = core.db.conn().unwrap();
+            for (path, hash, url) in [
+                (&new_file, &new, "https://bad-url.example.invalid/test.png"),
+                (&had_file, &had, "https://example.invalid/had.png"),
+            ] {
+                conn.execute(
+                    "INSERT INTO library_files (site, service, creator_id, post_id, url, dest, name, sha256, completed_at)
+                     VALUES ('kemono','patreon','42','8',?1,?2,?3,?4,0)",
+                    params![url, path.to_string_lossy(), path.file_name().unwrap().to_string_lossy(), hash],
+                ).unwrap();
+            }
+        }
+        let fake = fake_hydrus(tmp.path().join("storage"), vec![had.clone()], vec![]).await;
+        fake.accept_app.store(true, std::sync::atomic::Ordering::Relaxed);
+        let c = HydrusClient {
+            id: "h1".into(), url: fake.url.clone(), access_key: "fixture".into(),
+            tag_service: "invalid-tag".into(), ..Default::default()
+        };
+        let mut settings = core.settings();
+        settings.hydrus.clients = vec![c.clone()];
+        settings.hydrus.default_client = c.id.clone();
+        settings.hydrus.always_push = true;
+        core.update_settings(settings).unwrap();
+        let mut session = Session::default();
+        while round(&core, &c, &mut session).await.unwrap() {}
+        assert!(!session.no_app_links, "a bad web URL cannot trigger the stand-in");
+        for hash in [&new, &had] {
+            let known = fake.urls.lock().get(hash).cloned().unwrap();
+            assert!(known.contains("argonaut://post/kemono/patreon/42/8"));
+            assert!(known.contains("https://www.patreon.com/posts/8"));
+            assert!(!known.contains("https://bad-url.example.invalid/test.png"));
+        }
+        let conn = core.db.conn().unwrap();
+        let retries: i64 = conn.query_row("SELECT COUNT(*) FROM hydrus_sync WHERE state = 'retry'", [], |r| r.get(0)).unwrap();
+        assert_eq!(retries, 2, "tag/URL failures stay retryable");
+        drop(conn);
+        let imports = fake.log.lock().iter().filter(|(p, _)| p == "/add_files/add_file").count();
+        assert_eq!(imports, 1);
+        // Correcting the tag config lets the good file finish. A bad URL
+        // alone still leaves the other row retryable, with its other
+        // associations intact and no duplicate upload.
+        let c = HydrusClient { tag_service: String::new(), ..c };
+        let mut settings = core.settings();
+        settings.hydrus.clients = vec![c.clone()];
+        core.update_settings(settings).unwrap();
+        core.db.conn().unwrap().execute("UPDATE hydrus_sync SET next_attempt_at = 0 WHERE state = 'retry'", []).unwrap();
+        while round(&core, &c, &mut session).await.unwrap() {}
+        let retries: i64 = core.db.conn().unwrap().query_row("SELECT COUNT(*) FROM hydrus_sync WHERE state = 'retry'", [], |r| r.get(0)).unwrap();
+        assert_eq!(retries, 1);
+        assert_eq!(fake.log.lock().iter().filter(|(p, _)| p == "/add_files/add_file").count(), 1);
+        // The older file was cleaned up locally. A repair still consults
+        // fresh Hydrus membership and never uploads or retags a file.
+        std::fs::remove_file(&had_file).unwrap();
+        fake.urls.lock().clear();
+        fake.log.lock().clear();
+        let result = repair_urls(&core, "h1").await.unwrap();
+        assert_eq!((result.checked, result.refreshed, result.failed), (2, 1, 1));
+        assert!(fake.urls.lock().get(&had).unwrap().contains("argonaut://post/kemono/patreon/42/8"));
+        assert!(fake.log.lock().iter().all(|(path, _)| matches!(path.as_str(), "/get_files/file_metadata" | "/add_urls/associate_url")));
+        // Membership disappeared: repair skips, even though the local row
+        // still has the hash and was once in Hydrus.
+        fake.have.lock().remove(&had);
+        fake.urls.lock().clear();
+        let result = repair_urls(&core, "h1").await.unwrap();
+        assert_eq!((result.checked, result.refreshed, result.failed), (2, 0, 1));
+        assert!(!fake.urls.lock().contains_key(&had));
+    }
+
     #[tokio::test]
     async fn sends_files_and_metadata() {
         let tmp = std::env::temp_dir().join(format!("stashddl-hydrus-push-{}", std::process::id()));
@@ -4383,10 +4666,12 @@ mod tests {
             .any(|u| u.contains("https://www.patreon.com/posts/7") && !u.contains("argonaut://")));
         // Its http stand-in instead, from then on.
         let stand_in = format!("127.0.0.1:{}/open/post/", crate::deeplink::HTTP_PORT);
-        assert!(urls
-            .iter()
-            .filter(|u| !u.contains("argonaut://"))
-            .all(|u| u.contains(&stand_in)));
+        assert!(urls.iter().any(|u| u.contains(&stand_in)));
+        for hash in [sha256_of(&tmp.join("dl/new.png")).unwrap(), had.clone()] {
+            let known = fake.urls.lock().get(&hash).cloned().unwrap();
+            assert!(known.iter().any(|u| u.contains(&stand_in)));
+            assert!(known.contains("https://www.patreon.com/posts/7"));
+        }
         let notes = calls("/add_notes/set_notes");
         assert!(notes[0].contains("patreon post") && notes[0].contains("Post text"));
         // Dates: only ones older than Hydrus has. had.png's patreon.com time

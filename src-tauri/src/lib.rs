@@ -421,6 +421,7 @@ pub fn run() {
             commands::hydrus_recheck,
             commands::hydrus_rebuild_folders,
             commands::hydrus_resend,
+            commands::hydrus_repair_urls,
             commands::hydrus_cleanup_preview,
             commands::hydrus_cleanup_run,
             commands::hydrus_picks,

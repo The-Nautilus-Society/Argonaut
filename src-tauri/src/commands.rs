@@ -1013,6 +1013,13 @@ pub async fn hydrus_resend(core: S<'_>, id: String) -> Result<()> {
     Ok(())
 }
 
+/// Refresh URL associations on files this client already holds. No upload,
+/// rehash, domain migration or tag changes.
+#[tauri::command]
+pub async fn hydrus_repair_urls(core: S<'_>, id: String) -> Result<crate::hydrus_push::UrlRepair> {
+    crate::hydrus_push::repair_urls(&core, &id).await
+}
+
 /// Creators' and posts' own Hydrus clients.
 #[tauri::command]
 pub async fn hydrus_picks(core: S<'_>) -> Result<Vec<crate::hydrus_push::TargetPick>> {

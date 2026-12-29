@@ -1194,16 +1194,23 @@ impl Api {
         .map(|_| ())
     }
 
-    pub async fn associate_urls(&self, hash: &str, urls: &[String]) -> Result<()> {
+    pub async fn associate_urls(&self, hash: &str, urls: &[String], normalise: bool) -> Result<()> {
         if urls.is_empty() {
             return Ok(());
         }
         self.post_json(
             "/add_urls/associate_url",
-            &serde_json::json!({ "urls_to_add": urls, "hashes": [hash] }),
+            &serde_json::json!({ "urls_to_add": urls, "hashes": [hash], "normalise_urls": normalise }),
         )
         .await
         .map(|_| ())
+        .map_err(|e| match e {
+            // The API can echo the rejected URL. Don't persist it in a sync
+            // error, even when a user's URL contains unexpected private data.
+            Error::Api { site, status, .. } => Error::Api { site, status, message: "URL association failed".into() },
+            Error::Unauthorized(_) => Error::Unauthorized(format!("{}: allow URL association for the access key", self.name)),
+            e => e,
+        })
     }
 
     /// Add notes, keeping notes the user changed in Hydrus: an existing note

@@ -2463,6 +2463,7 @@ export const api = {
   hydrusRecheck: () => invoke<void>("hydrus_recheck"),
   hydrusRebuildFolders: (id: string) => invoke<[number, number]>("hydrus_rebuild_folders", { id }),
   hydrusResend: (id: string) => invoke<void>("hydrus_resend", { id }),
+  hydrusRepairUrls: (id: string) => invoke<{ checked: number; refreshed: number; failed: number }>("hydrus_repair_urls", { id }),
   hydrusRecheckFiles: (id: string) => invoke<void>("hydrus_recheck_files", { id }),
   hydrusFindFiles: (id: string) => invoke<FoundInHydrus>("hydrus_find_files", { id }),
   hydrusTagKinds: () => invoke<TagKind[]>("hydrus_tag_kinds"),

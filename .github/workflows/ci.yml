@@ -111,6 +111,12 @@ jobs:
         env:
           ARGONAUT_RAR_FIXTURES: ${{ runner.temp }}/argonaut-rar-fixtures
         working-directory: src-tauri
+      - name: Test Hydrus URL associations, fallback and repair
+        working-directory: src-tauri
+        run: |
+          cargo test --locked url_sync_survives_tag_and_url_class_failures_and_repair_never_imports
+          cargo test --locked sends_files_and_metadata
+          cargo test --locked association_urls_exclude_private_and_expiring_download_links
       - name: Test extensionless download and managed shortcut migration
         working-directory: src-tauri
         run: |

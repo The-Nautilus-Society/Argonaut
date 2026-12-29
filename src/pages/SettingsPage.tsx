@@ -1500,7 +1500,7 @@ function HydrusClientRow({
   remove: () => void;
   makeDefault: () => void;
 }) {
-  const [busy, setBusy] = useState<"test" | "request" | "find" | null>(null);
+  const [busy, setBusy] = useState<"test" | "request" | "find" | "repair-urls" | null>(null);
   const [tested, setTested] = useState<HydrusStatus | null>(null);
   const [requestErr, setRequestErr] = useState<string | null>(null);
   // A test of the fields as typed wins until they're saved and checked again.
@@ -1688,6 +1688,25 @@ function HydrusClientRow({
           </button>
           <button
             className="btn"
+            disabled={busy !== null}
+            title="Refresh known URLs for exact-hash matches already held by this Hydrus client. No files are uploaded or tags changed."
+            onClick={async () => {
+              if (!(await ask(`Refresh URL associations in “${c.name}”? Only files this Hydrus client already has are affected. No file uploads or tag changes.`))) return;
+              setBusy("repair-urls");
+              try {
+                const r = await api.hydrusRepairUrls(c.id);
+                notify(`${c.name}: ${r.refreshed.toLocaleString()} file links refreshed (${r.checked.toLocaleString()} checked)${r.failed ? `; ${r.failed.toLocaleString()} failed — retry after correcting the rejected URLs` : ""}`, r.failed ? "err" : undefined);
+              } catch (e) {
+                notify(String(e), "err");
+              } finally {
+                setBusy(null);
+              }
+            }}
+          >
+            {busy === "repair-urls" ? "Refreshing URLs…" : "Refresh URL associations"}
+          </button>
+          <button
+            className="btn"
             title="Look up every file in this client again (deleted or imported in Hydrus since). Also happens daily on its own."
             onClick={() =>
               void api
@@ -1700,7 +1719,7 @@ function HydrusClientRow({
           </button>
           <button
             className="btn"
-            disabled={busy === "find"}
+            disabled={busy !== null}
             title="Look up the files of posts The Argonaut knows but hasn't downloaded (by hash, else by URL). Ones Hydrus has already, e.g. from its own downloaders, count as downloaded and won't be fetched."
             onClick={async () => {
               setBusy("find");
