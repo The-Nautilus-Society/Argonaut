@@ -118,4 +118,4 @@ jobs:
           cargo test --locked shortcut
       - name: Test local Hydrus filename matching (no API)
         working-directory: src-tauri
-        run: cargo test --locked hydrus_store::tests:: -- --nocapture
+        run: 'cargo test --locked hydrus_store::tests:: -- --nocapture'
