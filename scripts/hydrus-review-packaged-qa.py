@@ -10,7 +10,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
-import sqlite3
+import pysqlite3 as sqlite3
 import struct
 import subprocess
 import sys
@@ -20,6 +20,7 @@ import time
 import urllib.parse
 import zipfile
 
+assert sqlite3.sqlite_version_info >= (3,45,0), sqlite3.sqlite_version
 appimage = Path(sys.argv[1]).resolve()
 evidence = Path(sys.argv[2]).resolve()
 evidence.mkdir(parents=True, exist_ok=True)
@@ -202,7 +203,8 @@ def migrated():
         with sqlite3.connect(db_path, timeout=1) as db:
             return db.execute("PRAGMA user_version").fetchone()[0] > 0 and bool(
                 db.execute("SELECT 1 FROM sqlite_master WHERE name='hydrus_sync'").fetchone())
-    except sqlite3.Error:
+    except sqlite3.Error as exc:
+        print("Migration probe:", exc, flush=True)
         return False
 
 
@@ -222,9 +224,14 @@ def screenshot(name):
     path = evidence / f"{name}.png"
     subprocess.run(["import", "-window", "root", str(path)], check=True, timeout=10)
     # OCR the actual rendered client; preserve raw screenshot/text alongside results.
-    result = subprocess.run(["tesseract", str(path), "stdout", "--psm", "11", "tsv"],
+    processed = path.with_suffix(".ocr.png")
+    subprocess.run(["convert", str(path), "-colorspace", "gray", "-negate", "-resize", "200%", str(processed)], check=True, timeout=10)
+    result = subprocess.run(["tesseract", str(processed), "stdout", "--psm", "11", "tsv"],
                             check=True, text=True, capture_output=True, timeout=15)
     words = [r for r in csv.DictReader(io.StringIO(result.stdout), delimiter="\t") if r["text"].strip()]
+    for word in words:
+        for field in ("left", "top", "width", "height"):
+            word[field] = str(int(word[field]) // 2)
     (evidence / f"{name}.txt").write_text(" ".join(r["text"] for r in words))
     return words
 
@@ -313,7 +320,12 @@ try:
         counts = {name: len(hs) for name,hs in pages.items()}
     # Open Settings / Hydrus and capture the three new configuration controls.
     click_word(wait_ui("sidebar", lambda words: find_word(words,"Settings",320)))
-    click_word(wait_ui("settings", lambda words: find_word(words,"Hydrus",700)))
+    def hydrus_nav(words):
+        for i, word in enumerate(words[:-1]):
+            if word["text"].casefold() == "hydrus" and words[i+1]["text"].casefold() == "network" and int(word["left"]) < 650:
+                return word
+        return None
+    click_word(wait_ui("settings", hydrus_nav))
     def controls(words):
         t=text_of(words).lower()
         return "new imports" in t and "inbox" in t and "archived" in t
