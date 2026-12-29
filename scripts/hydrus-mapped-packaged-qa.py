@@ -24,7 +24,7 @@ app = root / "TheArgonaut.AppImage"
 shutil.copyfile(appimage, app)
 app.chmod(0o700)
 (root / "portable").touch()
-for folder in ("Argonaut-data", "home", "cache", "config", "data", "tmp", "Downloads", "client_files"):
+for folder in ("StashDDL-data", "home", "cache", "config", "data", "tmp", "Downloads", "client_files"):
     (root / folder).mkdir()
 # A disabled Hydrus profile must remain entirely local while this scan runs.
 api_requests = []
@@ -40,7 +40,7 @@ server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), CountAPI)
 threading.Thread(target=server.serve_forever, daemon=True).start()
 api_url = f"http://127.0.0.1:{server.server_address[1]}"
 mapped_root = root / "client_files"
-db_path = root / "Argonaut-data" / "argonaut.db"
+db_path = root / "StashDDL-data" / "stashddl.db"
 with sqlite3.connect(db_path) as db:
     db.execute("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
     db.execute("INSERT INTO settings VALUES ('app', ?)", (json.dumps({
@@ -297,6 +297,11 @@ try:
               "authoritative_membership_rows": 0, "sync_rows": 0, "media_unchanged": True}
     (evidence / "result.json").write_text(json.dumps(result, indent=2))
     print(json.dumps(result))
+except Exception:
+    for log_path in sorted(evidence.glob('*.log')):
+        print(f'--- disposable client log: {log_path.name} ---', flush=True)
+        print(log_path.read_text(errors='replace')[-12000:], flush=True)
+    raise
 finally:
     stop()
     server.shutdown()

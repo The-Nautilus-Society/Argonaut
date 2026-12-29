@@ -8,6 +8,10 @@ permissions:
   contents: read
   actions: read
 
+concurrency:
+  group: hydrus-mapped-packaged-qa
+  cancel-in-progress: true
+
 jobs:
   native-qa:
     runs-on: ubuntu-22.04
@@ -52,7 +56,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          dbus-run-session -- xvfb-run -a -s '-screen 0 1440x900x24' bash -c 'openbox & exec python3 scripts/hydrus-mapped-packaged-qa.py "$APPIMAGE" "$RUNNER_TEMP/argonaut-evidence"'
+          xvfb-run -a -s '-screen 0 1440x900x24' dbus-run-session -- bash -c 'dbus-update-activation-environment DISPLAY XAUTHORITY; openbox & exec python3 scripts/hydrus-mapped-packaged-qa.py "$APPIMAGE" "$RUNNER_TEMP/argonaut-evidence"'
       - uses: actions/upload-artifact@v4
         if: always()
         with:
