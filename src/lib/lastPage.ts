@@ -3,7 +3,7 @@ import { isSiteId, isSource, type Source } from "./site";
 
 const KEY = "last-page";
 const APP_ORIGIN = "https://stashddl.invalid";
-const SECTIONS = new Set(["/", "/following", "/downloads", "/accounts", "/settings", "/blacklist", "/library", "/boorus"]);
+const SECTIONS = new Set(["/", "/following", "/downloads", "/accounts", "/settings", "/blacklist", "/library", "/boorus", "/hydrus"]);
 
 export function routeSite(pathname: string): Source | undefined {
   const [kind, site] = pathname.split("/").slice(1);

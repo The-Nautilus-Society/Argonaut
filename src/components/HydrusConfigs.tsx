@@ -121,7 +121,7 @@ export function HydrusConfigs({
               {p.tagService && !localTags.some((t) => t.key === p.tagService) && <option value={p.tagService}>(saved service)</option>}
             </select>
           </label>
-          <HydrusPageOption on={p.page} name={p.pageName} onChange={(x) => put(i, x)} />
+          <HydrusPageOption value={p} onChange={(x) => put(i, x)} />
           <details className="hydrus-tag-details">
             <summary>Tag kinds: namespaces and tag services</summary>
             <HydrusTagRules
@@ -143,38 +143,44 @@ export function HydrusConfigs({
   );
 }
 
-/**
- * Show the files a config sends in a page (tab) of Hydrus: one with that
- * name is used, or made when missing.
- */
+/** A config's three independent review destinations; same names share a tab. */
+type ReviewPages = Pick<HydrusPreset, "page" | "pageName" | "inboxPage" | "inboxPageName" | "archivedPage" | "archivedPageName">;
+const pageOptions = [
+  { enabled: "page", name: "pageName", label: "New imports", fallback: "The Argonaut" },
+  { enabled: "inboxPage", name: "inboxPageName", label: "Inbox", fallback: "The Argonaut - Inbox" },
+  { enabled: "archivedPage", name: "archivedPageName", label: "Archived", fallback: "The Argonaut - Archived" },
+] as const;
+
 export function HydrusPageOption({
-  on,
-  name,
+  value,
   onChange,
 }: {
-  on: boolean;
-  name: string;
-  onChange: (x: { page?: boolean; pageName?: string }) => void;
+  value: ReviewPages;
+  onChange: (x: Partial<ReviewPages>) => void;
 }) {
   return (
-    <div className="row gap wrap">
-      <label className="check" title="Each file sent is added to this page in Hydrus, for reviewing new files. A page with this name is used, or made when there's none (or it was closed).">
-        <input type="checkbox" checked={on} onChange={(e) => onChange({ page: e.target.checked })} />
-        Show new files in a Hydrus page
-      </label>
-      {on && (
-        <>
-          <input
-            value={name}
-            placeholder="The Argonaut"
-            spellCheck={false}
-            style={{ width: 180 }}
-            onChange={(e) => onChange({ pageName: e.target.value })}
-            onBlur={() => !name.trim() && onChange({ pageName: "The Argonaut" })}
-          />
-          <span className="muted small">Needs the access key's "manage pages" permission (Request access gives it).</span>
-        </>
-      )}
+    <div className="hydrus-configs">
+      <span>Show files in Hydrus review tabs</span>
+      {pageOptions.map((option) => (
+        <div className="row gap wrap" key={option.enabled}>
+          <label className="check">
+            <input type="checkbox" checked={!!value[option.enabled]} onChange={(e) => onChange({ [option.enabled]: e.target.checked })} />
+            {option.label}
+          </label>
+          {!!value[option.enabled] && (
+            <input
+              aria-label={option.label + " tab name"}
+              value={value[option.name] ?? option.fallback}
+              placeholder={option.fallback}
+              spellCheck={false}
+              style={{ width: 180 }}
+              onChange={(e) => onChange({ [option.name]: e.target.value })}
+              onBlur={() => !value[option.name]?.trim() && onChange({ [option.name]: option.fallback })}
+            />
+          )}
+        </div>
+      ))}
+      <span className="muted small">Inbox and Archived use Hydrus's file status, including existing files. Give categories the same name to share a tab. Needs the access key's "manage pages" permission.</span>
     </div>
   );
 }

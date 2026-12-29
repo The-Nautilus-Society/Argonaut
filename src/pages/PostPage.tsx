@@ -13,7 +13,7 @@ import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/rea
 import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
 import { api, BLOCKED_FILE, BLOCKED_POST, externalHost, isArchiveName, isDm, postDisplayTitle, ref, isTextOnly, postCopyKey, type ArchiveOverlap, type AutoTags, type JobEvent, type LocalFile, type MediaFile, type MergedPostDetail, type Post, type PostCopy, type PostEmbed, type PostNav, type SiteId, type TwinPair } from "../lib/api";
 import { isSiteId, postPath, siteUrl, useSites } from "../lib/site";
-import { cached, formatBytes, formatDate, formatDateTime, formatDuration, localSrc, remote, thumbSrc, viewKind } from "../lib/media";
+import { cached, formatBytes, formatDate, formatDateTime, formatDuration, hydrusThumbSrc, localSrc, remote, thumbSrc, viewKind } from "../lib/media";
 import { LoopVideo } from "../components/LoopVideo";
 import { JustifiedRows } from "../components/JustifiedRows";
 import { ExtractedView } from "../components/ExtractedView";
@@ -1136,6 +1136,8 @@ export function PostPage() {
           showVideos={postVideos}
           loadVideo={loadPreviewVideo(g, i)}
           still={g.local?.hydrusOnly && !g.local.unreachable ? thumbSrc(g.local.id) : null}
+          libraryId={g.local?.id}
+          preferHydrus={!!settings.data?.hydrus.preferThumbnails}
         />
         {sourceBadge(g)}
         {archiveBadge(g)}
@@ -1641,7 +1643,8 @@ export function PostPage() {
                   showVideos={postVideos}
                   loadVideo={activeVideos.has(previewKey(g as FileGroup, i, true) ?? "")}
                   still={g.local && !g.local.unreachable && (g.file.kind !== "video" || g.local.hydrusOnly) ? thumbSrc(g.local.id) : null}
-                  libraryId={g.local && !g.local.unreachable && !g.local.hydrusOnly ? g.local.id : undefined}
+                  libraryId={g.local?.id}
+                  preferHydrus={!!settings.data?.hydrus.preferThumbnails}
                 />
               )}
             />
@@ -1746,20 +1749,26 @@ function useHostPicture(f: MediaFile, src: string | null, showVideos: boolean): 
 
 /** A gallery tile's picture: the site's thumbnail, else the file itself
  * (a video shows a frame from 30% in). */
-function FileThumb({ f, src, play, showVideos, loadVideo, still, libraryId }: {
+function FileThumb({ f, src, play, showVideos, loadVideo, still, libraryId, preferHydrus }: {
   f: MediaFile; src: string | null; play?: boolean; showVideos: boolean; loadVideo?: boolean;
-  still?: string | null; libraryId?: number;
+  still?: string | null; libraryId?: number; preferHydrus?: boolean;
 }) {
   const icon = <FileIcon name={f.name} kind={f.kind} />;
-  const picture = useHostPicture(f, src, showVideos);
+  const hashKey = libraryId ?? f.sha256;
+  const [missedHydrus, setMissedHydrus] = useState<number | string | null>();
+  const preferred = !!preferHydrus && hashKey != null && missedHydrus !== hashKey
+    && (f.kind === "image" || f.kind === "video");
+  // Avoid requesting a remote host picture before the local Hydrus lookup finishes.
+  const picture = useHostPicture(f, preferred ? "local thumbnail" : src, showVideos);
   if (f.kind === "video" && !showVideos) return <Thumb url={null} fallback={icon} />;
   // Downloaded videos with a preview slot play muted.
   if (f.kind === "video" && loadVideo && play && src)
     return (
       <div className="thumb playing">
-        <LoopVideo src={remote(src)} poster={cached(f.thumbUrl) ?? still ?? undefined} />
+        <LoopVideo src={remote(src)} poster={preferred ? hydrusThumbSrc(hashKey!) : cached(f.thumbUrl) ?? still ?? undefined} />
       </div>
     );
+  if (preferred) return <Thumb key={`hydrus:${hashKey}`} url={hydrusThumbSrc(hashKey!)} direct retry={false} thumbhash={f.thumbhash} fallback={icon} onError={() => setMissedHydrus(hashKey!)} />;
   if (f.thumbUrl) return <Thumb url={f.thumbUrl} thumbhash={f.thumbhash} fallback={icon} />;
   // Only Hydrus has it: its thumbnail (from its storage or API).
   if (still) return <Thumb url={still} direct thumbhash={f.thumbhash} fallback={icon} />;

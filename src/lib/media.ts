@@ -25,6 +25,12 @@ export function relayed(url: string): string {
   return `${mediaBases[0]}/r/${encodeURIComponent(url)}`;
 }
 
+/** An ephemeral Hydrus Browse grant, never a remote URL or local path. */
+export function hydrusBrowseSrc(session: number, hash: string, thumbnail: boolean): string {
+  const port = parseInt(hash.slice(0, 8), 16) % mediaBases.length;
+  return `${mediaBases[port]}/${thumbnail ? "hbt" : "hb"}/${session}/${hash}`;
+}
+
 /** A booru file its list left out, fetched from the booru when played. */
 export function booruFileSrc(booru: string, postId: string): string {
   return `${mediaBases[0]}/f/${encodeURIComponent(booru)}/${encodeURIComponent(postId)}`;
@@ -63,6 +69,12 @@ export function postCoverSrc(service: string, postId: string): string {
 /** Local-only library preview: never falls back to a Hydrus request. */
 export function localOnlyThumbSrc(id: number): string {
   return `${mediaBases[id % mediaBases.length]}/tl/${id}`;
+}
+
+/** Existing, read-only Hydrus thumbnail; the caller chooses its usual fallback on a miss. */
+export function hydrusThumbSrc(key: number | string): string {
+  const index = typeof key === "number" ? key : Number.parseInt(key.slice(0, 8), 16) || 0;
+  return `${mediaBases[index % mediaBases.length]}/ht/${encodeURIComponent(key)}`;
 }
 
 /** Existing preview only. Home does not open or decode the original file. */

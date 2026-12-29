@@ -26,6 +26,8 @@ const KEY_HEADER: &str = "Hydrus-Client-API-Access-Key";
 pub const DEFAULT_URL: &str = "http://127.0.0.1:45869";
 /// The page (tab) in Hydrus that sent files are shown in.
 pub const DEFAULT_PAGE: &str = "StashDDL";
+pub const DEFAULT_INBOX_PAGE: &str = "The Argonaut - Inbox";
+pub const DEFAULT_ARCHIVED_PAGE: &str = "The Argonaut - Archived";
 /// How long one request may take before the client counts as unreachable.
 const TIMEOUT: Duration = Duration::from_secs(15);
 /// Slower than this, the client is up but busy (heavy database work,
@@ -85,6 +87,12 @@ pub struct HydrusClient {
     pub page: bool,
     /// That page's name; empty: "StashDDL".
     pub page_name: String,
+    /// Independently opt into reviewing files currently in Hydrus's inbox
+    /// or archived (not archive file formats).
+    pub inbox_page: bool,
+    pub inbox_page_name: String,
+    pub archived_page: bool,
+    pub archived_page_name: String,
 }
 
 /// A config of a client for files from some sites and services: its own
@@ -109,6 +117,12 @@ pub struct HydrusPreset {
     pub page: bool,
     /// That page's name; empty: "StashDDL".
     pub page_name: String,
+    /// Independently opt into reviewing files currently in Hydrus's inbox
+    /// or archived (not archive file formats).
+    pub inbox_page: bool,
+    pub inbox_page_name: String,
+    pub archived_page: bool,
+    pub archived_page_name: String,
 }
 
 impl HydrusPreset {
@@ -121,9 +135,9 @@ impl HydrusPreset {
     }
 }
 
-fn page_name(name: &str) -> String {
+fn page_name(name: &str, default: &str) -> String {
     match name.trim() {
-        "" => DEFAULT_PAGE.into(),
+        "" => default.into(),
         n => n.into(),
     }
 }
@@ -142,6 +156,8 @@ fn normalize_tag_rules(rules: &mut std::collections::BTreeMap<String, TagRule>) 
             let mut seen = std::collections::HashSet::new();
             v.retain(|s| !s.trim().is_empty() && seen.insert(s.clone()));
         }
+        r.public_services = clean_keys(&r.public_services);
+        r.public_services.retain(|key| kind.public && r.services.as_ref().is_some_and(|services| services.contains(key)));
     }
     rules.retain(|_, r| r.services.is_some() || r.namespace.is_some());
 }
@@ -161,6 +177,10 @@ pub struct TagRule {
     /// Tag services (keys) it goes to; `None`: the client's tag service;
     /// empty: not sent.
     pub services: Option<Vec<String>>,
+    /// Explicitly approved public repositories for newly eligible tag kinds.
+    /// Older rules without this list do not acquire new public destinations.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub public_services: Vec<String>,
     /// Its namespace, when not the usual one.
     pub namespace: Option<String>,
 }
@@ -173,8 +193,10 @@ pub struct TagKind {
     pub label: &'static str,
     /// Its usual namespace; empty: none, or one that can't be renamed.
     pub namespace: &'static str,
-    /// Objective enough for a public tag repository (the PTR).
+    /// May be explicitly pended to a public tag repository.
     pub public: bool,
+    /// Previously private kind; a saved service key is not consent.
+    pub requires_public_opt_in: bool,
     pub example: &'static str,
 }
 
@@ -185,13 +207,15 @@ pub const TAG_KINDS: &[TagKind] = &[
         label: "Creator id",
         namespace: "",
         public: true,
+        requires_public_opt_in: false,
         example: "patreon id:43543630",
     },
     TagKind {
         id: "creator",
         label: "Creator name",
         namespace: "creator",
-        public: false,
+        public: true,
+        requires_public_opt_in: true,
         example: "creator:some artist",
     },
     TagKind {
@@ -199,20 +223,23 @@ pub const TAG_KINDS: &[TagKind] = &[
         label: "Post title",
         namespace: "title",
         public: true,
+        requires_public_opt_in: false,
         example: "title:my comic part 2",
     },
     TagKind {
         id: "post tags",
         label: "The post's own tags",
         namespace: "",
-        public: false,
+        public: true,
+        requires_public_opt_in: true,
         example: "comic",
     },
     TagKind {
         id: "booru tags",
         label: "Booru tags (the boorus' posts of the file)",
         namespace: "",
-        public: false,
+        public: true,
+        requires_public_opt_in: true,
         example: "character:nami",
     },
     TagKind {
@@ -220,13 +247,15 @@ pub const TAG_KINDS: &[TagKind] = &[
         label: "Booru file MD5 mismatch",
         namespace: "stashddl",
         public: false,
+        requires_public_opt_in: false,
         example: crate::boorus::HASH_MISMATCH_TAG,
     },
     TagKind {
         id: "filename",
         label: "Original filename",
         namespace: "filename",
-        public: false,
+        public: true,
+        requires_public_opt_in: true,
         example: "filename:page 05",
     },
     TagKind {
@@ -234,13 +263,15 @@ pub const TAG_KINDS: &[TagKind] = &[
         label: "Page (from the filename)",
         namespace: "page",
         public: true,
+        requires_public_opt_in: false,
         example: "page:5",
     },
     TagKind {
         id: "archive",
         label: "Archive and path inside it",
         namespace: "archive",
-        public: false,
+        public: true,
+        requires_public_opt_in: true,
         example: "archive:pack.zip",
     },
     TagKind {
@@ -248,27 +279,31 @@ pub const TAG_KINDS: &[TagKind] = &[
         label: "Archive password",
         namespace: "password hex",
         public: false,
+        requires_public_opt_in: false,
         example: "password hex:68756e74657232",
     },
     TagKind {
         id: "version",
         label: "Version (the word a file rule's twin line pairs it by)",
         namespace: "version",
-        public: false,
+        public: true,
+        requires_public_opt_in: true,
         example: "version:black",
     },
     TagKind {
         id: "tag rules",
         label: "Your tag rules",
         namespace: "",
-        public: false,
+        public: true,
+        requires_public_opt_in: true,
         example: "character:nami",
     },
     TagKind {
         id: "extra",
         label: "A creator's extra tags",
         namespace: "",
-        public: false,
+        public: true,
+        requires_public_opt_in: true,
         example: "my tag",
     },
 ];
@@ -304,6 +339,10 @@ impl Default for HydrusClient {
             presets: Vec::new(),
             page: false,
             page_name: DEFAULT_PAGE.into(),
+            inbox_page: false,
+            inbox_page_name: DEFAULT_INBOX_PAGE.into(),
+            archived_page: false,
+            archived_page_name: DEFAULT_ARCHIVED_PAGE.into(),
         }
     }
 }
@@ -313,6 +352,8 @@ impl Default for HydrusClient {
 #[serde(rename_all = "camelCase", default)]
 pub struct HydrusSettings {
     pub clients: Vec<HydrusClient>,
+    /// Prefer already-generated thumbnails in mapped Hydrus storage; no API needed.
+    pub prefer_thumbnails: bool,
     /// The client files go to unless a creator, post or site says otherwise.
     pub default_client: String,
     /// Send everything from My creators to Hydrus (the default client).
@@ -348,6 +389,7 @@ impl Default for HydrusSettings {
     fn default() -> Self {
         HydrusSettings {
             clients: Vec::new(),
+            prefer_thumbnails: false,
             default_client: String::new(),
             always_push: false,
             skip_deleted: true,
@@ -447,7 +489,9 @@ impl HydrusSettings {
                 .collect();
             normalize_tag_rules(&mut c.tag_rules);
             c.file_domains = clean_keys(&c.file_domains);
-            c.page_name = page_name(&c.page_name);
+            c.page_name = page_name(&c.page_name, DEFAULT_PAGE);
+            c.inbox_page_name = page_name(&c.inbox_page_name, DEFAULT_INBOX_PAGE);
+            c.archived_page_name = page_name(&c.archived_page_name, DEFAULT_ARCHIVED_PAGE);
             for (j, p) in c.presets.iter_mut().enumerate() {
                 if p.id.trim().is_empty() {
                     p.id = format!("{}-{}", new_id(i), j + 1);
@@ -460,7 +504,9 @@ impl HydrusSettings {
                 p.services = clean_keys(&p.services);
                 p.file_domains = clean_keys(&p.file_domains);
                 p.tag_service = p.tag_service.trim().to_string();
-                p.page_name = page_name(&p.page_name);
+                p.page_name = page_name(&p.page_name, DEFAULT_PAGE);
+                p.inbox_page_name = page_name(&p.inbox_page_name, DEFAULT_INBOX_PAGE);
+                p.archived_page_name = page_name(&p.archived_page_name, DEFAULT_ARCHIVED_PAGE);
                 normalize_tag_rules(&mut p.tag_rules);
             }
         }
@@ -669,6 +715,13 @@ impl Hydrus {
             .insert(c.id.clone(), HydrusStatus::new(c, "online", "test"));
     }
 
+    #[cfg(test)]
+    pub fn set_services_for_test(&self, c: &HydrusClient, services: Vec<HydrusService>) {
+        let mut status = HydrusStatus::new(c, "online", "test");
+        status.services = services;
+        self.status.write().insert(c.id.clone(), status);
+    }
+
     /// Whether a client answered its last check (online or busy).
     pub fn is_online(&self, id: &str) -> bool {
         self.status.read().get(id).is_some_and(|s| s.is_online())
@@ -812,6 +865,13 @@ impl Api {
         self.send(req).await
     }
 
+    /// Interactive Browse has bounded responses, even if a server ignores
+    /// the requested result limit. It otherwise uses the ordinary gated API.
+    pub(crate) async fn get_bounded(&self, path: &str, query: &[(&str, String)], max_bytes: usize) -> Result<Value> {
+        let req = self.http.get(format!("{}{path}", self.base)).query(query).header(KEY_HEADER, &self.key);
+        self.send_limited(req, Some(max_bytes)).await
+    }
+
     /// A request for a file's bytes (`/get_files/file`), for streaming it on.
     pub fn thumbnail_request(&self, hash: &str) -> reqwest::RequestBuilder {
         self.http
@@ -837,8 +897,12 @@ impl Api {
     }
 
     async fn send(&self, req: reqwest::RequestBuilder) -> Result<Value> {
+        self.send_limited(req, None).await
+    }
+
+    async fn send_limited(&self, req: reqwest::RequestBuilder, max_bytes: Option<usize>) -> Result<Value> {
         let mut network = self.network.enter()?;
-        let resp = network.run(req.tracked_send()).await?.map_err(|e| {
+        let mut resp = network.run(req.tracked_send()).await?.map_err(|e| {
             if e.is_connect() || e.is_timeout() {
                 Error::Unreachable(format!("{} can't be reached at {}", self.name, self.base))
             } else {
@@ -846,7 +910,18 @@ impl Api {
             }
         })?;
         let status = resp.status();
-        let body = network.run(resp.text()).await??;
+        let body = if let Some(max) = max_bytes {
+            let too_large = || Error::other("Hydrus response exceeds the Browse limit. Narrow the search.");
+            if resp.content_length().is_some_and(|n| n > max as u64) { return Err(too_large()); }
+            let mut bytes = Vec::new();
+            while let Some(part) = network.run(resp.chunk()).await?? {
+                if part.len() > max.saturating_sub(bytes.len()) { return Err(too_large()); }
+                bytes.extend_from_slice(&part);
+            }
+            String::from_utf8_lossy(&bytes).into_owned()
+        } else {
+            network.run(resp.text()).await??
+        };
         if !status.is_success() {
             let message = serde_json::from_str::<Value>(&body)
                 .ok()
@@ -1194,16 +1269,23 @@ impl Api {
         .map(|_| ())
     }
 
-    pub async fn associate_urls(&self, hash: &str, urls: &[String]) -> Result<()> {
+    pub async fn associate_urls(&self, hash: &str, urls: &[String], normalise: bool) -> Result<()> {
         if urls.is_empty() {
             return Ok(());
         }
         self.post_json(
             "/add_urls/associate_url",
-            &serde_json::json!({ "urls_to_add": urls, "hashes": [hash] }),
+            &serde_json::json!({ "urls_to_add": urls, "hashes": [hash], "normalise_urls": normalise }),
         )
         .await
         .map(|_| ())
+        .map_err(|e| match e {
+            // The API can echo the rejected URL. Don't persist it in a sync
+            // error, even when a user's URL contains unexpected private data.
+            Error::Api { site, status, .. } => Error::Api { site, status, message: "URL association failed".into() },
+            Error::Unauthorized(_) => Error::Unauthorized(format!("{}: allow URL association for the access key", self.name)),
+            e => e,
+        })
     }
 
     /// Add notes, keeping notes the user changed in Hydrus: an existing note
@@ -1442,6 +1524,8 @@ pub struct FileState {
     pub state: &'static str,
     /// File extension with the dot (".jpg"), as Hydrus stores it.
     pub ext: Option<String>,
+    /// None when the API cannot identify inbox/archive status.
+    pub inbox: Option<bool>,
 }
 
 /// `time_modified_details` of each file: web domains (and "local", the
@@ -1504,7 +1588,8 @@ fn parse_file_states(v: &Value) -> Vec<FileState> {
                         format!(".{e}")
                     }
                 });
-            Some(FileState { hash, state, ext })
+            let inbox = m.get("is_inbox").and_then(Value::as_bool);
+            Some(FileState { hash, state, ext, inbox })
         })
         .collect()
 }
@@ -1693,6 +1778,27 @@ pub fn spawn(core: Arc<Core>) {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn old_tag_rules_stay_private_and_consent_only_applies_to_selected_keys() {
+        let old = serde_json::json!({
+            "creator": {"services":["local","ptr"]},
+            "password": {"services":["ptr"], "publicServices":["ptr"]},
+            "archive": {"services":["local","ptr"], "publicServices":["ptr","other","ptr"]},
+            "post tags": {"services":null, "publicServices":["ptr"]}
+        });
+        let mut rules: std::collections::BTreeMap<String, TagRule> = serde_json::from_value(old).unwrap();
+        normalize_tag_rules(&mut rules);
+        assert!(rules["creator"].public_services.is_empty());
+        assert_eq!(rules["creator"].services.as_ref().unwrap(), &["local", "ptr"]);
+        assert!(rules["password"].public_services.is_empty());
+        assert_eq!(rules["archive"].public_services, vec!["ptr"]);
+        rules.get_mut("archive").unwrap().namespace = Some("bundle".into());
+        normalize_tag_rules(&mut rules);
+        assert_eq!(rules["archive"].public_services, vec!["ptr"]);
+        assert!(!rules.contains_key("post tags"));
+        assert!(serde_json::to_value(&rules).unwrap()["creator"].get("publicServices").is_none());
+    }
 
     #[test]
     fn normalizes_settings() {

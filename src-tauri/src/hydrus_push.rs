@@ -14,10 +14,10 @@
 //!
 //! Work goes one file at a time and slows down when Hydrus answers slowly.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use r2d2_sqlite::rusqlite::params;
 use serde_json::Value;
@@ -381,6 +381,10 @@ pub fn configs_for(c: &HydrusClient, own: &CreatorTags, site: &str, service: &st
         x.tag_rules = p.tag_rules.clone();
         x.page = p.page;
         x.page_name = p.page_name.clone();
+        x.inbox_page = p.inbox_page;
+        x.inbox_page_name = p.inbox_page_name.clone();
+        x.archived_page = p.archived_page;
+        x.archived_page_name = p.archived_page_name.clone();
         x
     };
     match own.presets.get(&c.id).map(String::as_str) {
@@ -847,6 +851,7 @@ async fn precheck_url(core: &Core, targets: &[HydrusClient], url: &str, any: boo
                         hash: h.clone(),
                         state: st,
                         ext: None,
+                        inbox: None,
                     }],
                 );
                 found.push((st, h, c.name.clone()));
@@ -904,8 +909,9 @@ const SEND_CANDIDATES: &str = "FROM library_files l
 
 fn send_plan(core: &Core, targets: &Targets, client_id: &str) -> Result<u64> {
     let conn = core.db.conn()?;
+    let candidates = SEND_CANDIDATES.replace("(s.state = 'retry' AND s.next_attempt_at <= ?2)", "s.state = 'retry'");
     let mut stmt = conn.prepare_cached(&format!(
-        "SELECT l.site, l.service, l.creator_id, l.post_id {SEND_CANDIDATES}"
+        "SELECT l.site, l.service, l.creator_id, l.post_id {candidates}"
     ))?;
     let mut rows = stmt.query(params![client_id, now(), META_VERSION])?;
     let mut count = 0;
@@ -1239,23 +1245,34 @@ fn renamed(kind: &crate::hydrus::TagKind, tag: &str, ns: &str) -> String {
 /// the client's (or the creator's) tag service unless the rule says
 /// otherwise. Kinds that aren't objective never go to a tag repository,
 /// whatever the rules say, nor to a service not known to be local.
+/// Known writable tag services only. The built-in local tag key is the
+/// safe default while the client has not reported a service list.
+fn tag_repository(key: &str, known: &[crate::hydrus::HydrusService]) -> Option<bool> {
+    match known.iter().find(|service| service.key == key) {
+        Some(service) if service.kind == 5 && service.tag_service && !service.tag_repository => Some(false),
+        Some(service) if service.kind == 0 && service.tag_service && service.tag_repository => Some(true),
+        None if known.is_empty() && key == MY_TAGS => Some(false),
+        _ => None,
+    }
+}
+
+/// User-defined rules may also produce reserved credential namespaces. Never
+/// pend those to a repository, regardless of the kind or renamed namespace.
+fn private_tag_namespace(tag: &str) -> bool {
+    let namespace = tag.split_once(':').map(|(ns, _)| ns.trim()).unwrap_or("");
+    matches!(namespace, "password" | "password hex" | "credential" | "credentials" | "api key" | "access key" | "access token" | "token" | "secret" | "private key" | "session cookie")
+}
+
 fn route_tags(
     c: &HydrusClient,
     known: &[crate::hydrus::HydrusService],
     default_service: &str,
     tags: &[(&'static str, String)],
-) -> std::collections::BTreeMap<String, Vec<String>> {
-    let local = |key: &str| {
-        key == MY_TAGS
-            || known
-                .iter()
-                .any(|s| s.key == key && s.tag_service && !s.tag_repository)
-    };
+) -> (std::collections::BTreeMap<String, Vec<String>>, bool) {
     let mut out: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    let mut unavailable = false;
     for (kind_id, tag) in tags {
-        let Some(kind) = crate::hydrus::tag_kind(kind_id) else {
-            continue;
-        };
+        let Some(kind) = crate::hydrus::tag_kind(kind_id) else { continue };
         let rule = c.tag_rules.get(*kind_id);
         let tag = match rule.and_then(|r| r.namespace.as_deref()) {
             Some(ns) => renamed(kind, tag, ns),
@@ -1267,8 +1284,22 @@ fn route_tags(
             None => vec![default_service.to_string()],
         };
         for s in services {
-            if !kind.public && !local(&s) {
-                continue;
+            match tag_repository(&s, known) {
+                Some(false) => {}
+                Some(true) => {
+                    if !kind.public || private_tag_namespace(&tag) {
+                        continue;
+                    }
+                    if kind.requires_public_opt_in && !rule.is_some_and(|r| {
+                        r.services.is_some() && r.public_services.contains(&s)
+                    }) {
+                        continue;
+                    }
+                }
+                None => {
+                    unavailable = true;
+                    continue;
+                }
             }
             let list = out.entry(s).or_default();
             if !list.contains(&tag) {
@@ -1276,7 +1307,7 @@ fn route_tags(
             }
         }
     }
-    out
+    (out, unavailable)
 }
 
 /// The tags of the kinds that can be taken back, as last sent.
@@ -1397,92 +1428,229 @@ struct Session {
     no_times: bool,
     /// This Hydrus (or its API key) can't set file relationships.
     no_relationships: bool,
-    /// This Hydrus (or its API key) can't manage pages.
-    no_pages: bool,
-    /// Pages found or made, by name.
-    page_keys: HashMap<String, String>,
+    review: ReviewPages,
     send_progress: SendProgress,
+    job: Option<Arc<crate::activity::Running>>,
 }
 
-/// One pass through the current send queue. A source archive is one item,
-/// even if Hydrus imports several of its entries.
+/// A pass counts source queue items separately from actual files confirmed
+/// in Hydrus (an archive may contain hundreds of files).
 #[derive(Default)]
 struct SendProgress {
     done: u64,
     total: u64,
+    // Compact exact hash keys: duplicate sources, presets and retries are
+    // counted only once per client's pass.
+    confirmed: HashSet<[u8; 32]>,
+    imported: u64,
+    skipped: u64,
+    deferred: HashSet<i64>,
 }
 
 impl SendProgress {
     fn needs_plan(&self, batch: u64) -> bool {
-        self.total - self.done < batch
+        self.total.saturating_sub(self.done) < batch
     }
 
     fn plan(&mut self, remaining: u64) {
         self.total = self.done + remaining;
     }
 
-    fn settle(&mut self, processed: bool, job: &crate::activity::Running) {
-        if self.total == 0 {
-            return;
+    fn confirm(&mut self, sha: &str, new: bool) {
+        let mut hash = [0u8; 32];
+        if hex::decode_to_slice(sha, &mut hash).is_ok() && self.confirmed.insert(hash) && new {
+            self.imported += 1;
         }
-        if processed {
+    }
+
+    fn summary(&self) -> String {
+        format!("{} confirmed ({} new, {} already present) · {} skipped · {} retrying",
+            self.confirmed.len(), self.imported,
+            self.confirmed.len() as u64 - self.imported, self.skipped, self.deferred.len())
+    }
+
+    fn detail(&self, job: &crate::activity::Running, client: &str, stage: &str) {
+        job.detail(format!("{client} · {stage} · {}", self.summary()));
+    }
+
+    fn settle(&mut self, id: i64, state: Option<&str>, job: &crate::activity::Running) {
+        if let Some(state) = state {
+            self.deferred.remove(&id);
             self.done += 1;
+            self.total = self.total.max(self.done);
+            if state != "done" {
+                self.skipped += 1;
+            }
         } else {
-            // Deferred files will count next time they're due, not as sent.
-            self.total -= 1;
+            // Keep retrying items in the denominator. They aren't processed
+            // just because their next attempt is deferred for a while.
+            self.deferred.insert(id);
         }
         job.progress(self.done, self.total);
     }
 }
 
-/// Show a file just sent in the configs' pages, making ones that are
-/// missing (or were closed).
-async fn show_in_pages(api: &Api, c: &HydrusClient, session: &mut Session, configs: &[HydrusClient], sha: &str) {
-    if session.no_pages {
-        return;
+const PAGE_NEW: u8 = 1;
+const PAGE_INBOX: u8 = 2;
+const PAGE_ARCHIVED: u8 = 4;
+const PAGE_BATCH: usize = 16;
+const PAGE_RETRY: Duration = Duration::from_secs(30);
+const PAGE_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Page delivery is independent of imports and metadata. Each destination
+/// has its own short batch and retry timer; one broken page does not hold
+/// up the others. Pending review deliveries are in memory for this session.
+#[derive(Default)]
+struct ReviewPages {
+    pages: BTreeMap<String, PageQueue>,
+    // A saved config change must not continue delivering to an old tab.
+    config: Vec<(String, [(bool, String); 3])>,
+    endpoint: String,
+}
+
+#[derive(Default)]
+struct PageQueue {
+    pending: BTreeMap<String, u8>,
+    key: Option<String>,
+    last_flush: Option<Instant>,
+    retry_after: Option<Instant>,
+    warning: Option<&'static str>,
+}
+
+impl PageQueue {
+    fn due(&self, force: bool, now: Instant) -> bool {
+        !self.pending.is_empty()
+            && self.retry_after.is_none_or(|t| now >= t)
+            && (force || self.pending.len() >= PAGE_BATCH
+                || self.last_flush.is_none_or(|t| now.duration_since(t) >= PAGE_INTERVAL))
     }
-    let mut names: Vec<&str> = Vec::new();
-    for x in configs.iter().filter(|x| x.page) {
-        let n = if x.page_name.trim().is_empty() { crate::hydrus::DEFAULT_PAGE } else { x.page_name.trim() };
-        if !names.contains(&n) {
-            names.push(n);
+
+    async fn append(&mut self, api: &Api, name: &str, hashes: &[String]) -> Result<()> {
+        if let Some(key) = self.key.clone() {
+            match api.add_to_page(&key, hashes).await {
+                Err(Error::Api { status: 404 | 400, .. }) => { self.key = None; }
+                r => return r,
+            }
+        }
+        let key = if let Some(key) = api.find_page(name).await? {
+            api.add_to_page(&key, hashes).await?;
+            key
+        } else {
+            api.new_page(name, hashes).await?
+        };
+        self.key = Some(key);
+        Ok(())
+    }
+
+    fn retry(&mut self, c: &HydrusClient, e: &Error) {
+        // No raw API response, URLs or access keys in warnings. A transient
+        // 404/403 is not a permanent reason to disable all page delivery.
+        let why = match e {
+            Error::Unauthorized(_) => "manage pages permission missing; check the API key",
+            Error::Api { status: 404, .. } => "review tab unavailable; check Hydrus version",
+            Error::NetworkPaused => "network paused",
+            _ => "Hydrus busy or review tab temporarily unavailable",
+        };
+        log::warn!("hydrus {}: review tabs: {why}; will retry", c.name);
+        self.warning = Some(why);
+        self.retry_after = Some(Instant::now() + PAGE_RETRY);
+    }
+}
+
+impl ReviewPages {
+    fn sync_config(&mut self, c: &HydrusClient) {
+        let config: Vec<_> = std::iter::once((String::new(), [
+            (c.page, c.page_name.clone()), (c.inbox_page, c.inbox_page_name.clone()), (c.archived_page, c.archived_page_name.clone()),
+        ])).chain(c.presets.iter().map(|p| (p.id.clone(), [
+            (p.page, p.page_name.clone()), (p.inbox_page, p.inbox_page_name.clone()), (p.archived_page, p.archived_page_name.clone()),
+        ]))).collect();
+        if self.config != config || self.endpoint != c.url {
+            self.pages.clear();
+            self.config = config;
+            self.endpoint = c.url.clone();
         }
     }
-    let hashes = [sha.to_string()];
-    for name in names {
-        let r: Result<()> = async {
-            if let Some(key) = session.page_keys.get(name).cloned() {
-                match api.add_to_page(&key, &hashes).await {
-                    Err(Error::Api { status: 404 | 400, .. }) => {
-                        session.page_keys.remove(name);
+
+    fn enqueue(&mut self, configs: &[HydrusClient], sha: &str, new: bool) {
+        for c in configs {
+            for (enabled, name, fallback, flag) in [
+                (c.page && new, &c.page_name, crate::hydrus::DEFAULT_PAGE, PAGE_NEW),
+                (c.inbox_page, &c.inbox_page_name, crate::hydrus::DEFAULT_INBOX_PAGE, PAGE_INBOX),
+                (c.archived_page, &c.archived_page_name, crate::hydrus::DEFAULT_ARCHIVED_PAGE, PAGE_ARCHIVED),
+            ] {
+                if !enabled { continue; }
+                let name = if name.trim().is_empty() { fallback } else { name.trim() };
+                *self.pages.entry(name.to_owned()).or_default().pending.entry(sha.to_owned()).or_default() |= flag;
+            }
+        }
+    }
+
+    fn pending(&self) -> usize {
+        self.pages.values().map(|p| p.pending.len()).sum()
+    }
+
+    fn status(&self) -> String {
+        let pending = self.pending();
+        let mut text = format!("{pending} review tab deliveries pending");
+        if let Some(why) = self.pages.values().find_map(|p| p.warning) {
+            text.push_str(&format!(" · {why}"));
+        }
+        text
+    }
+
+    fn ready(&self) -> bool {
+        self.pages.values().any(|p| p.due(true, Instant::now()))
+    }
+
+    async fn flush(&mut self, api: &Api, c: &HydrusClient, force: bool) {
+        if api.network.is_paused() { return; }
+        let now = Instant::now();
+        let batches: Vec<(String, Vec<String>)> = self.pages.iter_mut()
+            .filter(|(_, page)| page.due(force, now))
+            .map(|(name, page)| {
+                page.last_flush = Some(now);
+                page.retry_after = None;
+                page.warning = None;
+                (name.clone(), page.pending.keys().take(PAGE_BATCH).cloned().collect())
+            }).collect();
+        if batches.is_empty() { return; }
+        // Recheck current membership/inbox status, especially after a
+        // retry. Deduplicate metadata lookups across all ready destinations.
+        let hashes: Vec<String> = batches.iter().flat_map(|(_, hashes)| hashes.iter().cloned())
+            .collect::<HashSet<_>>().into_iter().collect();
+        let mut states = HashMap::new();
+        for chunk in hashes.chunks(50) {
+            match api.file_states(chunk).await {
+                Ok(found) => states.extend(found.into_iter().map(|s| (s.hash.clone(), s))),
+                Err(e) => {
+                    for (name, _) in &batches {
+                        if let Some(page) = self.pages.get_mut(name) { page.retry(c, &e); }
                     }
-                    r => return r,
+                    return;
                 }
             }
-            if let Some(key) = api.find_page(name).await? {
-                api.add_to_page(&key, &hashes).await?;
-                session.page_keys.insert(name.to_string(), key);
-                return Ok(());
-            }
-            let key = api.new_page(name, &hashes).await?;
-            session.page_keys.insert(name.to_string(), key);
-            Ok(())
         }
-        .await;
-        match r {
-            Ok(()) => {}
-            Err(Error::Unauthorized(m)) => {
-                log::warn!("hydrus {}: can't show files in a page; allow \"manage pages\" for the access key ({m})", c.name);
-                session.no_pages = true;
+        for (name, hashes) in batches {
+            let Some(page) = self.pages.get_mut(&name) else { continue };
+            let (eligible, discarded): (Vec<_>, Vec<_>) = hashes.into_iter().partition(|hash|
+                page.pending.get(hash).is_some_and(|flags| review_matches(states.get(hash), *flags))
+            );
+            for hash in discarded { page.pending.remove(&hash); }
+            if eligible.is_empty() { continue; }
+            match page.append(api, &name, &eligible).await {
+                Ok(()) => for hash in eligible { page.pending.remove(&hash); },
+                Err(e) => page.retry(c, &e),
             }
-            // Too old for making pages.
-            Err(Error::Api { status: 404, message, .. }) => {
-                log::warn!("hydrus {}: can't make pages; update Hydrus ({message})", c.name);
-                session.no_pages = true;
-            }
-            Err(e) => log::warn!("hydrus {}: showing a file in page {name}: {e}", c.name),
         }
     }
+}
+
+fn review_matches(state: Option<&FileState>, flags: u8) -> bool {
+    state.is_some_and(|s| s.state == "present" && (
+        flags & PAGE_NEW != 0
+        || (s.inbox == Some(true) && flags & PAGE_INBOX != 0)
+        || (s.inbox == Some(false) && flags & PAGE_ARCHIVED != 0)
+    ))
 }
 
 /// Confirm placement before allowing a local copy to be cleaned up. Older
@@ -1577,6 +1745,7 @@ async fn send_one(
     known: Option<&FileState>,
     times: Option<&HashMap<String, i64>>,
     extra: &Extra,
+    job: &crate::activity::Running,
 ) -> Result<&'static str> {
     let path = extra.path.as_deref().unwrap_or(&row.dest);
     // The creator's own options: their name in Hydrus, their tag service
@@ -1585,6 +1754,7 @@ async fn send_one(
     let configs = configs_for(c, &own, &row.site, &row.service);
     let domains = domains_of(&configs);
     let file_name = extra.name.as_deref().unwrap_or(&row.name);
+    let mut newly_imported = false;
     match known.map(|k| k.state) {
         Some("deleted") | Some("trashed") => return Ok("deleted"),
         Some("present") => {}
@@ -1609,15 +1779,22 @@ async fn send_one(
                     }))
                 }
             }
-            if let Some(h) = r.hash.as_deref() {
-                if h != sha {
-                    log::warn!("hydrus: {file_name} imported as {h}, expected {sha}");
-                }
+            if !r.hash.as_deref().is_some_and(|hash| hash.eq_ignore_ascii_case(sha)) {
+                return Err(Error::other("Hydrus did not confirm the expected SHA-256; metadata was not changed"));
             }
-            show_in_pages(api, c, session, &configs, r.hash.as_deref().unwrap_or(sha)).await;
+            newly_imported = r.status == 1;
         }
     }
     confirm_domains(api, sha, &domains).await?;
+    // The file is genuinely in Hydrus now, even when later metadata work
+    // needs a retry. Show live numbers and route review tabs independently.
+    session.send_progress.confirm(sha, newly_imported);
+    session.review.enqueue(&configs, sha, newly_imported);
+    session.send_progress.detail(job, &c.name, &format!("Sending {file_name}"));
+    session.review.flush(api, c, false).await;
+    if session.review.pending() > 0 {
+        session.send_progress.detail(job, &c.name, &format!("Sending {file_name} · {}", session.review.status()));
+    }
     let site = SiteId::parse(&row.site).ok();
     // A booru post's file (queued for a creator, or from Browse): no post
     // of the site's, so no site post, link or app link; its tags and link
@@ -1653,6 +1830,13 @@ async fn send_one(
     } else {
         Vec::new()
     };
+    // A tag service rejecting its mappings must not suppress the file's URLs.
+    // Also keep tags/notes working when an individual URL is rejected; the
+    // row remains retryable until both parts have succeeded.
+    let url_result = send_urls(core, api, c, session, row, sha, &booru_posts).await;
+    if matches!(&url_result, Err(Error::NetworkPaused | Error::Unreachable(_))) {
+        return url_result.map(|_| "done");
+    }
     if core.db.conn().ok().is_some_and(|conn| crate::boorus::stored_hash_mismatch(&conn, row.id)) {
         tags.push(("booru mismatch", crate::boorus::HASH_MISMATCH_TAG.into()));
     }
@@ -1687,6 +1871,7 @@ async fn send_one(
     // and rules; the default config's tag service is `tag_service`.
     let known_services = core.hydrus.services(&c.id);
     let mut by_service: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    let mut unavailable_service = false;
     // Those of the kinds that can change under a file (tag rules, post
     // tags), to take back the ones no longer given.
     let changing: Vec<(&'static str, String)> =
@@ -1705,7 +1890,9 @@ async fn send_one(
             .filter(|s| !s.is_empty())
             .cloned()
             .unwrap_or(cfg_service);
-        for (svc, list) in route_tags(cfg, &known_services, &default_service, &tags) {
+        let (routes, unavailable) = route_tags(cfg, &known_services, &default_service, &tags);
+        unavailable_service |= unavailable;
+        for (svc, list) in routes {
             let into = by_service.entry(svc).or_default();
             for t in list {
                 if !into.contains(&t) {
@@ -1714,7 +1901,7 @@ async fn send_one(
             }
         }
         for (into, from) in [(&mut tracked, &changing), (&mut untracked, &site_tags)] {
-            for (svc, list) in route_tags(cfg, &known_services, &default_service, from) {
+            for (svc, list) in route_tags(cfg, &known_services, &default_service, from).0 {
                 let into = into.entry(svc).or_default();
                 for t in list {
                     if !into.contains(&t) {
@@ -1726,9 +1913,12 @@ async fn send_one(
     }
     let before = sent_tags(core, &c.id, row.id).unwrap_or(untracked);
     api.add_tags(sha, &by_service).await?;
-    let gone = taken_back(&before, &tracked, |key| {
-        key == MY_TAGS || known_services.iter().any(|s| s.key == key && s.tag_service && !s.tag_repository)
-    });
+    if unavailable_service {
+        // Send valid selections, but do not remove any previously tracked
+        // tags or mark this row done while a saved service is unavailable.
+        return Err(Error::other("A configured Hydrus tag service is unavailable or not writable; check the client tag settings"));
+    }
+    let gone = taken_back(&before, &tracked, |key| tag_repository(key, &known_services) == Some(false));
     if !gone.is_empty() {
         api.remove_tags(sha, &gone).await?;
     }
@@ -1751,54 +1941,6 @@ async fn send_one(
         }
     }
 
-    let mut urls: Vec<String> = Vec::new();
-    if !booru_file {
-        if let Some(s) = site {
-            urls.push(core.post_url(s, &row.service, &row.creator_id, &row.post_id));
-        }
-        if let Some(u) = original_post_url(&row.service, &row.creator_id, &row.post_id) {
-            urls.push(u);
-        }
-    }
-    for bp in &booru_posts {
-        if !urls.contains(&bp.url) {
-            urls.push(bp.url.clone());
-        }
-    }
-    if (row.url.starts_with("http://") || row.url.starts_with("https://"))
-        && crate::external::detect(&row.url) != Some(crate::external::Host::Filen) {
-        urls.push(row.url.clone());
-    }
-    urls.dedup();
-    let app_link =
-        site.filter(|_| !booru_file).map(|s| crate::deeplink::post_link(s, &row.service, &row.creator_id, &row.post_id));
-    match app_link {
-        Some(link) if !session.no_app_links => {
-            let mut all = urls.clone();
-            all.push(link.clone());
-            match api.associate_urls(sha, &all).await {
-                Ok(()) => {}
-                Err(Error::Api {
-                    status: 400,
-                    message,
-                    ..
-                }) => {
-                    // Its http stand-in instead, served by The Argonaut itself.
-                    log::info!("hydrus {}: no argonaut:// links ({message})", c.name);
-                    session.no_app_links = true;
-                    crate::deeplink::want_http_links(&core.app, &core.db);
-                    urls.extend(crate::deeplink::http_link(&link));
-                    api.associate_urls(sha, &urls).await?;
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        Some(link) => {
-            urls.extend(crate::deeplink::http_link(&link));
-            api.associate_urls(sha, &urls).await?
-        }
-        None => api.associate_urls(sha, &urls).await?,
-    }
     let mut notes = notes_for(&row.service, post.as_ref());
     for (k, v) in &extra.notes {
         notes.insert(k.clone(), Value::String(v.clone()));
@@ -1833,14 +1975,121 @@ async fn send_one(
             }
         }
     }
+    url_result?;
     Ok("done")
+}
+
+/// Do not persist expiring download authorisation or credentials as known
+/// URLs. The owning public post still gets its own independently built link.
+fn association_web_url(raw: &str) -> bool {
+    if raw.chars().any(char::is_control) {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(raw) else { return false };
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host().is_none()
+        || !parsed.username().is_empty() || parsed.password().is_some()
+        || matches!(crate::external::detect(raw), Some(crate::external::Host::Filen | crate::external::Host::Patreon)) {
+        return false;
+    }
+    // A fragment can carry an access key (for example a private share link).
+    // Hydrus also strips fragments when normalising ordinary web URLs.
+    if parsed.fragment().is_some() {
+        return false;
+    }
+    !parsed.query_pairs().any(|(key, _)| {
+        let key = key.to_ascii_lowercase();
+        key.starts_with("x-amz-") || key.starts_with("x-goog-")
+            || ["token", "signature", "password", "secret", "session", "credential"]
+                .iter().any(|word| key.contains(*word))
+            || matches!(key.as_str(), "auth" | "authorization" | "key" | "api_key" | "apikey" | "access_key" | "sig" | "sid" | "expires" | "policy" | "rlkey" | "hm")
+    })
+}
+
+/// A successful mixed batch costs just one request. When Hydrus refuses it,
+/// retry the app link by itself (without normalisation), then the web links.
+async fn send_urls(
+    core: &Core,
+    api: &Api,
+    c: &HydrusClient,
+    session: &mut Session,
+    row: &Row,
+    sha: &str,
+    booru_posts: &[crate::boorus::BooruPost],
+) -> Result<()> {
+    let site = SiteId::parse(&row.site).ok().filter(|_| !crate::boorus::is_booru_post(&row.post_id));
+    let mut urls = Vec::new();
+    if let Some(site) = site {
+        urls.push(core.post_url(site, &row.service, &row.creator_id, &row.post_id));
+    }
+    if !crate::boorus::is_booru_post(&row.post_id) {
+        urls.extend(original_post_url(&row.service, &row.creator_id, &row.post_id));
+    }
+    urls.extend(booru_posts.iter().map(|bp| bp.url.clone()));
+    urls.push(row.url.clone());
+    let mut seen = HashSet::new();
+    urls.retain(|url| association_web_url(url) && seen.insert(url.clone()));
+
+    if let Some(site) = site {
+        let link = crate::deeplink::post_link(site, &row.service, &row.creator_id, &row.post_id);
+        if session.no_app_links {
+            urls.extend(crate::deeplink::http_link(&link));
+        } else {
+            let mut all = urls.clone();
+            all.push(link.clone());
+            match api.associate_urls(sha, &all, true).await {
+                Ok(()) => return Ok(()),
+                Err(Error::Api { status: 400, .. }) => {}
+                Err(e) => return Err(e),
+            }
+            match api.associate_urls(sha, std::slice::from_ref(&link), false).await {
+                Ok(()) => {}
+                Err(Error::Api { status: 400, .. }) => {
+                    // Only a refusal of the app link itself triggers the HTTP
+                    // stand-in; a failing web URL cannot disable app links.
+                    log::info!("hydrus {}: using HTTP stand-in for app links", c.name);
+                    crate::deeplink::want_http_links(&core.app, &core.db);
+                    let stand_in = crate::deeplink::http_link(&link).ok_or_else(|| Error::other("Invalid Argonaut app link"))?;
+                    api.associate_urls(sha, &[stand_in], false).await?;
+                    session.no_app_links = true;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    match api.associate_urls(sha, &urls, true).await {
+        Ok(()) => Ok(()),
+        Err(Error::Api { status: 400, .. }) => {
+            // Hydrus normalises the entire list before writing anything.
+            // Isolate URL class failures so one bad link doesn't lose all of
+            // them. The row must remain retryable, not marked "done".
+            let mut failed = urls.len() == 1;
+            if urls.len() > 1 {
+                for url in &urls {
+                    match api.associate_urls(sha, std::slice::from_ref(url), true).await {
+                        Ok(()) => {}
+                        Err(Error::Api { status: 400, .. }) => failed = true,
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+            if failed {
+                // Never put the rejected URL (which may be echoed by Hydrus)
+                // into the queue's stored error or a log.
+                Err(Error::other("Hydrus rejected a URL; other valid URLs were sent"))
+            } else {
+                Ok(())
+            }
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// The booru posts known for a library file (by its MD5 and SHA-256).
 fn booru_posts_of(core: &Core, library_id: i64, sha: &str) -> Vec<crate::boorus::BooruPost> {
     let Ok(conn) = core.db.conn() else { return Vec::new() };
     let md5: Option<String> = conn
-        .query_row("SELECT md5 FROM library_files WHERE id = ?1", [library_id], |r| r.get(0))
+        .query_row("SELECT md5 FROM library_files WHERE id = ?1 AND sha256 = ?2 COLLATE NOCASE", params![library_id, sha], |r| r.get(0))
         .ok()
         .flatten();
     crate::boorus::posts_by_hash(&conn, md5.as_deref(), Some(sha))
@@ -2048,16 +2297,21 @@ fn update_counts(core: &Arc<Core>, id: &str) {
 async fn round(core: &Arc<Core>, c: &HydrusClient, session: &mut Session) -> Result<bool> {
     let busy = core.hydrus.is_busy(&c.id);
     let targets = Targets::load(core);
+    let api = Api::for_core(core, c)?;
+    session.review.sync_config(c);
+    session.review.flush(&api, c, true).await;
     let rows = pending(core, &targets, &c.id, if busy { BATCH_BUSY } else { BATCH })?;
     if rows.is_empty() {
-        session.send_progress = SendProgress::default();
-        return Ok(false);
+        if counts(core, &c.id).is_ok_and(|(waiting, _)| waiting == 0) && session.review.pending() == 0 {
+            session.send_progress = SendProgress::default();
+            session.job = None;
+        }
+        return Ok(session.review.ready());
     }
-    let api = Api::for_core(core, c)?;
     let tag_service = tag_service_of(core, c);
 
-    let job = crate::activity::start("hydrus", "Sending to Hydrus");
-    job.detail(format!("{} · Preparing files", c.name));
+    let job = session.job.get_or_insert_with(|| Arc::new(crate::activity::start("hydrus-send", "Sending to Hydrus"))).clone();
+    session.send_progress.detail(&job, &c.name, "Planning queue");
     let batch = rows.len() as u64;
     if session.send_progress.needs_plan(batch) {
         let core = core.clone();
@@ -2065,19 +2319,16 @@ async fn round(core: &Arc<Core>, c: &HydrusClient, session: &mut Session) -> Res
         let count = tokio::task::spawn_blocking(move || send_plan(&core, &targets, &id)).await;
         match count {
             Ok(Ok(remaining)) => session.send_progress.plan(remaining.max(batch)),
-            _ => session.send_progress = SendProgress::default(),
+            _ => session.send_progress.plan(batch),
         }
     }
     job.progress(session.send_progress.done, session.send_progress.total);
-    let sending = |detail: String| {
-        job.detail(format!("{} · {detail}", c.name));
-        set_activity(core, &c.id, detail);
-    };
 
     // Files that can be sent, with their hashes; archives on their own.
     let mut ready: Vec<(Row, String)> = Vec::new();
     let mut archives: Vec<Row> = Vec::new();
-    for row in rows {
+    for (i, row) in rows.into_iter().enumerate() {
+        session.send_progress.detail(&job, &c.name, &format!("Preparing files {}/{batch}", i + 1));
         let p = Path::new(&row.dest);
         // An archive, or one deleted after extracting (`dest` is its folder).
         if p.is_dir() || is_archive(&row.name) || is_archive(&row.dest) {
@@ -2097,7 +2348,7 @@ async fn round(core: &Arc<Core>, c: &HydrusClient, session: &mut Session) -> Res
                 ready.push((row, sha));
             } else {
                 mark(core, &c.id, row.id, "skipped", Some("not on disk"))?;
-                session.send_progress.settle(true, &job);
+                session.send_progress.settle(row.id, Some("skipped"), &job);
             }
             continue;
         }
@@ -2115,7 +2366,7 @@ async fn round(core: &Arc<Core>, c: &HydrusClient, session: &mut Session) -> Res
                     }
                     _ => {
                         retry_later(core, &c.id, row.id, "couldn't read the file")?;
-                        session.send_progress.settle(false, &job);
+                        session.send_progress.settle(row.id, None, &job);
                         continue;
                     }
                 }
@@ -2124,11 +2375,12 @@ async fn round(core: &Arc<Core>, c: &HydrusClient, session: &mut Session) -> Res
         ready.push((row, sha));
     }
     for row in &archives {
-        sending(format!("Sending what's in {}", row.name));
-        match send_archive(core, &api, c, &tag_service, session, row).await {
+        session.send_progress.detail(&job, &c.name, &format!("Sending what's in {}", row.name));
+        set_activity(core, &c.id, format!("Sending what's in {}", row.name));
+        match send_archive(core, &api, c, &tag_service, session, row, &job).await {
             Ok((state, note)) => {
                 mark(core, &c.id, row.id, state, note.as_deref())?;
-                session.send_progress.settle(true, &job);
+                session.send_progress.settle(row.id, Some(state), &job);
                 if state == "done" {
                     drop_media_archive(core, row);
                 }
@@ -2145,16 +2397,17 @@ async fn round(core: &Arc<Core>, c: &HydrusClient, session: &mut Session) -> Res
             Err(e) => {
                 log::warn!("hydrus {}: {}: {e}", c.name, row.name);
                 retry_later(core, &c.id, row.id, &e.to_string())?;
-                session.send_progress.settle(false, &job);
+                session.send_progress.settle(row.id, None, &job);
             }
         }
     }
     if ready.is_empty() {
+        session.review.flush(&api, c, true).await;
         update_counts(core, &c.id);
         return Ok(true);
     }
 
-    job.detail(format!("{} · Checking files", c.name));
+    session.send_progress.detail(&job, &c.name, &format!("Checking {} files", ready.len()));
     let hashes: Vec<String> = {
         let mut seen = HashSet::new();
         ready
@@ -2182,7 +2435,7 @@ async fn round(core: &Arc<Core>, c: &HydrusClient, session: &mut Session) -> Res
     let mut imported: Vec<String> = Vec::new();
     let mut left = counts(core, &c.id).map(|x| x.0).unwrap_or(0);
     for (row, sha) in &ready {
-        job.detail(format!("{} · Sending {}", c.name, row.name));
+        session.send_progress.detail(&job, &c.name, &format!("Sending {}", row.name));
         set_activity(core, &c.id, format!("Sending {} ({left} left)", row.name));
         left = (left - 1).max(0);
         match send_one(
@@ -2196,12 +2449,13 @@ async fn round(core: &Arc<Core>, c: &HydrusClient, session: &mut Session) -> Res
             known.get(sha),
             times.get(sha),
             &Extra::default(),
+            &job,
         )
         .await
         {
             Ok(state) => {
                 mark(core, &c.id, row.id, state, None)?;
-                session.send_progress.settle(true, &job);
+                session.send_progress.settle(row.id, Some(state), &job);
                 if state == "done" && known.get(sha).map(|k| k.state) != Some("present") {
                     imported.push(sha.clone());
                 }
@@ -2217,12 +2471,12 @@ async fn round(core: &Arc<Core>, c: &HydrusClient, session: &mut Session) -> Res
             }
             Err(Error::Other(m)) if m.starts_with("vetoed: ") => {
                 mark(core, &c.id, row.id, "skipped", Some(&m))?;
-                session.send_progress.settle(true, &job);
+                session.send_progress.settle(row.id, Some("skipped"), &job);
             }
             Err(e) => {
                 log::warn!("hydrus {}: {}: {e}", c.name, row.name);
                 retry_later(core, &c.id, row.id, &e.to_string())?;
-                session.send_progress.settle(false, &job);
+                session.send_progress.settle(row.id, None, &job);
             }
         }
         if busy {
@@ -2230,7 +2484,8 @@ async fn round(core: &Arc<Core>, c: &HydrusClient, session: &mut Session) -> Res
         }
     }
 
-    job.detail(format!("{} · Finishing up", c.name));
+    session.send_progress.detail(&job, &c.name, "Finishing up");
+    session.review.flush(&api, c, true).await;
     // What the new imports are stored as, and where.
     refresh_import_states(core, &api, &c.id, &imported).await?;
     learn_folders(core, &api, c, &hashes).await;
@@ -2457,6 +2712,7 @@ async fn send_archive(
     tag_service: &str,
     session: &mut Session,
     row: &Row,
+    job: &crate::activity::Running,
 ) -> Result<(&'static str, Option<String>)> {
     let skipped = |why: String| Ok(("skipped", Some(why)));
     if crate::extract::split_part(&row.name).is_some_and(|(_, _, part)| part > 1) || crate::extract::spanned_zip_part(&row.name).is_some() {
@@ -2535,7 +2791,8 @@ async fn send_archive(
     let mut sent = 0usize;
     let mut imported = Vec::new();
     let mut failed: Vec<String> = Vec::new();
-    for m in &contents.media {
+    for (i, m) in contents.media.iter().enumerate() {
+        session.send_progress.detail(job, &c.name, &format!("{} · Member {}/{}", row.name, i+1, contents.media.len()));
         let file = folder
             .as_ref()
             .map(|f| f.join(&m.rel))
@@ -2568,6 +2825,7 @@ async fn send_archive(
             known.get(&m.sha),
             times.get(&m.sha),
             &extra,
+            job,
         )
         .await
         {
@@ -2631,6 +2889,7 @@ async fn send_archive(
                 states.first(),
                 None,
                 &extra,
+                job,
             )
             .await?;
             if state == "done" && states.first().map(|k| k.state) != Some("present") {
@@ -2701,6 +2960,95 @@ fn drop_media_archive(core: &Core, row: &Row) {
         Ok(false) => {}
         Err(e) => log::warn!("hydrus: deleting {}: {e}", row.name),
     }
+}
+
+/// A URL-only repair of already-known files. No files are hashed, imported,
+/// moved, or deleted, and the normal sync queue's completion state is unchanged.
+#[derive(Debug, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UrlRepair {
+    pub checked: usize,
+    pub refreshed: usize,
+    pub failed: usize,
+}
+
+pub async fn repair_urls(core: &Arc<Core>, client_id: &str) -> Result<UrlRepair> {
+    let c = core.settings().hydrus.clients.into_iter()
+        .find(|c| c.id == client_id && c.enabled).ok_or(Error::NotFound)?;
+    let api = Api::for_core(core, &c)?;
+    let targets = Targets::load(core);
+    let job = crate::activity::start("hydrus", "Repairing Hydrus URL associations");
+    let mut result = UrlRepair::default();
+    let mut session = Session::default();
+    let mut after = 0i64;
+    let valid_sha = |hash: &str| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit());
+    loop {
+        let candidates = {
+            let conn = core.db.conn()?;
+            let mut st = conn.prepare_cached(
+                "SELECT id, site, service, creator_id, post_id, url, dest, name, sha256
+                 FROM library_files WHERE id > ?1 AND quality IS NULL
+                 ORDER BY id LIMIT 100",
+            )?;
+            let rows = st.query_map([after], |r| Ok(Row {
+                id: r.get(0)?,
+                site: r.get(1)?,
+                service: r.get(2)?,
+                creator_id: r.get(3)?,
+                post_id: r.get(4)?,
+                url: r.get(5)?,
+                dest: r.get(6)?,
+                name: r.get(7)?,
+                sha256: r.get(8)?,
+            }))?.collect::<std::result::Result<Vec<_>, _>>()?;
+            let Some(last) = rows.last() else { break };
+            after = last.id;
+            let mut candidates = Vec::new();
+            for row in rows {
+                if !targets.ids(&row.site, &row.service, &row.creator_id, &row.post_id)
+                    .iter().any(|id| id == client_id) {
+                    continue;
+                }
+                // Archive members are indexed when extracted; use those
+                // hashes as well, without opening or re-extracting anything.
+                let mut hashes: HashSet<String> = row.sha256.iter()
+                    .filter(|hash| valid_sha(hash))
+                    .map(|hash| hash.to_ascii_lowercase()).collect();
+                hashes.extend(sort_members(read_members(&conn, row.id)?).media
+                    .into_iter().filter(|m| valid_sha(&m.sha)).map(|m| m.sha));
+                candidates.extend(hashes.into_iter().map(|hash| (row.clone(), hash)));
+            }
+            candidates
+        };
+        for chunk in candidates.chunks(100) {
+            let hashes: Vec<String> = chunk.iter().map(|(_, hash)| hash.clone()).collect::<HashSet<_>>().into_iter().collect();
+            // Never trust the local storage filename or old API state as
+            // current Hydrus membership for a metadata write.
+            let present: HashSet<String> = api.file_states(&hashes).await?.into_iter()
+                .filter(|state| state.state == "present").map(|state| state.hash).collect();
+            for (row, sha) in chunk {
+                result.checked += 1;
+                if present.contains(sha) {
+                    let booru_posts = if crate::boorus::is_booru_post(&row.post_id)
+                        || core.settings().boorus.send_to_hydrus {
+                        booru_posts_of(core, row.id, sha)
+                    } else {
+                        Vec::new()
+                    };
+                    match send_urls(core, &api, &c, &mut session, row, sha, &booru_posts).await {
+                        Ok(()) => result.refreshed += 1,
+                        Err(Error::Other(_)) => result.failed += 1,
+                        Err(e) => return Err(e),
+                    }
+                    if core.hydrus.is_busy(client_id) {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    }
+                }
+                job.detail(format!("{} · {} checked, {} refreshed, {} failed", c.name, result.checked, result.refreshed, result.failed));
+            }
+        }
+    }
+    Ok(result)
 }
 
 /// What "Find files Hydrus has" found.
@@ -2852,6 +3200,7 @@ pub async fn find_in_hydrus(core: &Arc<Core>, client_id: &str) -> Result<FoundIn
                     hash: sha.clone(),
                     state: "present",
                     ext: None,
+                    inbox: None,
                 }],
             )?;
             if in_all(core, post, &sha) {
@@ -3055,7 +3404,7 @@ async fn sync_deletions(core: &Arc<Core>, c: &HydrusClient) -> Result<()> {
                 log::info!("hydrus {}: moved {} files deleted here to its trash", c.name, here.len());
                 let trashed: Vec<FileState> = here
                     .iter()
-                    .map(|h| FileState { hash: h.clone(), state: "trashed", ext: None })
+                    .map(|h| FileState { hash: h.clone(), state: "trashed", ext: None, inbox: None })
                     .collect();
                 record_states(core, &c.id, &trashed)?;
             }
@@ -3074,7 +3423,7 @@ async fn sync_deletions(core: &Arc<Core>, c: &HydrusClient) -> Result<()> {
         if !newly.is_empty() {
             let states: Vec<FileState> = newly
                 .iter()
-                .map(|h| FileState { hash: h.clone(), state: "trashed", ext: None })
+                .map(|h| FileState { hash: h.clone(), state: "trashed", ext: None, inbox: None })
                 .collect();
             record_states(core, &c.id, &states)?;
             let conn = core.db.conn()?;
@@ -3159,8 +3508,17 @@ pub fn spawn(core: Arc<Core>) {
         loop {
             let mut more = false;
             let used = Targets::load(&core).used_clients();
+            sessions.retain(|id, _| used.iter().any(|c| &c.id == id && c.enabled));
             for c in used.iter().filter(|c| c.enabled) {
-                if Api::for_core(&core, c).is_ok_and(|api| api.network.is_paused()) { continue; }
+                if Api::for_core(&core, c).is_ok_and(|api| api.network.is_paused()) {
+                    if let Some(session) = sessions.get(&c.id) {
+                        if let Some(job) = &session.job {
+                            session.send_progress.detail(job, &c.name, "Paused");
+                        }
+                    }
+                    set_activity(&core, &c.id, "Paused".into());
+                    continue;
+                }
 
                 update_counts(&core, &c.id);
                 let mut client_more = false;
@@ -3169,7 +3527,6 @@ pub fn spawn(core: Arc<Core>) {
                     match round(&core, c, session).await {
                         Ok(m) => client_more = m,
                         Err(e) => {
-                            session.send_progress = SendProgress::default();
                             log::warn!("hydrus {}: sending paused: {e}", c.name);
                         }
                     }
@@ -3195,13 +3552,27 @@ pub fn spawn(core: Arc<Core>) {
                 more |= client_more;
                 if !client_more {
                     let waiting = counts(&core, &c.id).map(|x| x.0).unwrap_or(0);
-                    let activity = if waiting == 0 {
-                        String::new()
-                    } else if core.hydrus.is_online(&c.id) {
-                        format!("{waiting} files to send")
+                    let mut activity = if !core.hydrus.is_online(&c.id) {
+                        format!("{waiting} items waiting for Hydrus")
+                    } else if waiting > 0 {
+                        format!("{waiting} items waiting to send or retry")
                     } else {
-                        format!("{waiting} files waiting for Hydrus")
+                        String::new()
                     };
+                    if let Some(session) = sessions.get_mut(&c.id) {
+                        let deliveries = session.review.pending();
+                        if deliveries > 0 {
+                            if !activity.is_empty() { activity.push_str(" · "); }
+                            activity.push_str(&session.review.status());
+                        }
+                        if !activity.is_empty() {
+                            if let Some(job) = &session.job {
+                                session.send_progress.detail(job, &c.name, &activity);
+                            }
+                        } else {
+                            session.job = None;
+                        }
+                    }
                     set_activity(&core, &c.id, activity);
                 }
             }
@@ -3247,24 +3618,86 @@ mod tests {
     use super::*;
 
     #[test]
-    fn send_progress_spans_batches_and_leaves_retries_out() {
+    fn send_progress_tracks_archives_and_retries_without_double_counting() {
         let job = crate::activity::start("test", "Hydrus progress test");
         let mut progress = SendProgress::default();
         assert!(progress.needs_plan(25));
         progress.plan(30);
-        for _ in 0..25 {
-            progress.settle(true, &job);
+        for id in 0..25 {
+            progress.settle(id, Some("done"), &job);
         }
         assert!(!progress.needs_plan(5));
-        progress.settle(false, &job);
-        for _ in 0..4 {
-            progress.settle(true, &job);
+        // One archive member starts showing progress before the source item
+        // finishes. Repeated sources and metadata retries don't inflate it.
+        let new = "aa".repeat(32);
+        let had = "bb".repeat(32);
+        progress.confirm(&new, true);
+        progress.confirm(&new, false);
+        progress.confirm(&had, false);
+        assert_eq!(progress.confirmed.len(), 2);
+        assert_eq!(progress.imported, 1);
+        progress.settle(25, None, &job);
+        progress.settle(25, None, &job);
+        for id in 26..30 {
+            progress.settle(id, Some("skipped"), &job);
         }
-        assert_eq!((progress.done, progress.total), (29, 29));
+        assert_eq!((progress.done, progress.total), (29, 30));
+        assert_eq!((progress.skipped, progress.deferred.len()), (4, 1));
+        progress.settle(25, Some("done"), &job);
+        assert_eq!((progress.done, progress.total, progress.deferred.len()), (30, 30, 0));
         assert!(progress.needs_plan(1));
-        progress.plan(2);
-        progress.settle(true, &job);
-        assert_eq!((progress.done, progress.total), (30, 31));
+        assert!(progress.summary().contains("2 confirmed (1 new, 1 already present)"));
+        // Representative queue: distinct exact SHA keys, overlapping sources
+        // and many retries, without storing a second per-file DB record.
+        for n in 0..62_848u64 {
+            let hash = format!("{n:064x}");
+            progress.confirm(&hash, true);
+            progress.confirm(&hash, false);
+        }
+        assert_eq!(progress.confirmed.len(), 62_850);
+        assert_eq!(progress.imported, 62_849);
+    }
+
+    #[test]
+    fn review_settings_preserve_legacy_and_merge_names() {
+        let old: HydrusClient = serde_json::from_value(serde_json::json!({
+            "page": true, "pageName": "Legacy"
+        })).unwrap();
+        assert!(old.page && !old.inbox_page && !old.archived_page);
+        let c = HydrusClient {
+            page: true, page_name: " Shared ".into(),
+            inbox_page: true, inbox_page_name: "Shared".into(),
+            archived_page: true, archived_page_name: "Archive".into(),
+            ..Default::default()
+        };
+        let mut review = ReviewPages::default();
+        let sha = "ab".repeat(32);
+        review.sync_config(&c);
+        review.enqueue(&[c.clone(), c.clone()], &sha, true);
+        assert_eq!(review.pages["Shared"].pending[&sha], PAGE_NEW | PAGE_INBOX);
+        assert_eq!(review.pages["Archive"].pending[&sha], PAGE_ARCHIVED);
+        review.enqueue(&[c.clone()], &("cd".repeat(32)), false);
+        assert_eq!(review.pages["Shared"].pending[&"cd".repeat(32)], PAGE_INBOX);
+        let mut present = FileState { hash: sha, state: "present", ext: None, inbox: Some(true) };
+        assert!(review_matches(Some(&present), PAGE_INBOX));
+        assert!(!review_matches(Some(&present), PAGE_ARCHIVED));
+        present.inbox = Some(false);
+        assert!(review_matches(Some(&present), PAGE_ARCHIVED));
+        assert!(!review_matches(Some(&present), PAGE_INBOX));
+        present.inbox = None;
+        assert!(review_matches(Some(&present), PAGE_NEW));
+        assert!(!review_matches(Some(&present), PAGE_INBOX | PAGE_ARCHIVED));
+        for state in ["deleted", "trashed", "absent"] {
+            present.state = state;
+            assert!(!review_matches(Some(&present), PAGE_NEW | PAGE_INBOX | PAGE_ARCHIVED));
+        }
+        assert!(!review_matches(None, PAGE_NEW));
+        // Disable old routes before the next send pass; no stale pending tab.
+        let changed = HydrusClient { page: false, inbox_page: false, archived_page: false, ..c };
+        review.sync_config(&changed);
+        assert_eq!(review.pending(), 0);
+        review.enqueue(&[changed], &"ee".repeat(32), true);
+        assert_eq!(review.pending(), 0);
     }
 
     #[test]
@@ -3361,14 +3794,16 @@ mod tests {
             TagRule {
                 services: Some(vec![MY_TAGS.into(), "ptr".into()]),
                 namespace: Some("name".into()),
+                public_services: vec![],
             },
         );
         c.tag_rules.insert(
             "filename".into(),
             TagRule {
-                // Not objective: never to the PTR, whatever the rule says.
+                // A legacy private rule with a repository key has not opted in.
                 services: Some(vec!["ptr".into(), "mine2".into()]),
                 namespace: None,
+                public_services: vec![],
             },
         );
         c.tag_rules.insert(
@@ -3376,6 +3811,7 @@ mod tests {
             TagRule {
                 services: Some(vec![]),
                 namespace: None,
+                public_services: vec![],
             },
         );
         c.tag_rules.insert(
@@ -3383,6 +3819,7 @@ mod tests {
             TagRule {
                 services: None,
                 namespace: Some("zip".into()),
+                public_services: vec![],
             },
         );
         let tags = vec![
@@ -3394,7 +3831,8 @@ mod tests {
             ("archive", "archive path:sub/b.png".to_string()),
             ("extra", "my tag".to_string()),
         ];
-        let r = route_tags(&c, &known, MY_TAGS, &tags);
+        let (r, unavailable) = route_tags(&c, &known, MY_TAGS, &tags);
+        assert!(!unavailable);
         assert_eq!(
             r[MY_TAGS],
             vec![
@@ -3408,17 +3846,78 @@ mod tests {
         assert_eq!(r["ptr"], vec!["name:hello"]);
         assert_eq!(r["mine2"], vec!["filename:page 05"]);
         let mismatch = [("booru mismatch", crate::boorus::HASH_MISMATCH_TAG.to_string())];
-        assert_eq!(route_tags(&c, &known, MY_TAGS, &mismatch)[MY_TAGS], vec![crate::boorus::HASH_MISMATCH_TAG]);
+        assert_eq!(route_tags(&c, &known, MY_TAGS, &mismatch).0[MY_TAGS], vec![crate::boorus::HASH_MISMATCH_TAG]);
         c.tag_rules.insert(
             "booru mismatch".into(),
-            TagRule { services: Some(vec!["ptr".into(), "mine2".into()]), namespace: None },
+            TagRule { services: Some(vec!["ptr".into(), "mine2".into()]), namespace: None, public_services: vec!["ptr".into()] },
         );
-        let routed = route_tags(&c, &known, MY_TAGS, &mismatch);
+        let (routed, unavailable) = route_tags(&c, &known, MY_TAGS, &mismatch);
+        assert!(!unavailable);
         assert!(!routed.contains_key("ptr"));
         assert_eq!(routed["mine2"], vec![crate::boorus::HASH_MISMATCH_TAG]);
-        // A service not known to be local gets objective kinds only.
-        let r = route_tags(&HydrusClient::default(), &[], "unknown", &tags);
-        assert_eq!(r["unknown"], vec!["patreon id:1", "title:hello", "page:5"]);
+        // Unknown, file and rating services cannot receive any kind.
+        let (r, unavailable) = route_tags(&HydrusClient::default(), &[], "unknown", &tags);
+        assert!(r.is_empty() && unavailable);
+    }
+
+    #[test]
+    fn public_tag_routing_requires_new_consent_and_known_writable_services() {
+        use crate::hydrus::HydrusService;
+        let service = |key: &str, kind: i64| HydrusService {
+            key: key.into(), name: key.into(), kind, kind_name: String::new(),
+            tag_service: matches!(kind, 0 | 5), tag_repository: kind == 0, file_domain: kind == 2,
+        };
+        let known = vec![service(MY_TAGS, 5), service("mine2", 5), service("ptr", 0), service("ptr2", 0), service("files", 2), service("rating", 7)];
+        // Existing settings may contain a previously blocked repository key.
+        // Deserializing them must not opt the creator / filename into PTR.
+        let mut c: HydrusClient = serde_json::from_value(serde_json::json!({
+            "tagRules": {
+                "creator": { "services": [MY_TAGS,"ptr","ptr2"] },
+                "title": { "services": [MY_TAGS,"ptr"] },
+                "post tags": { "services": ["mine2","ptr"] },
+                "filename": { "services": ["ptr"] },
+                "password": { "services": [MY_TAGS,"ptr"], "publicServices": ["ptr"] },
+                "extra": { "services": [MY_TAGS,"ptr"], "publicServices": ["ptr"] }
+            }
+        })).unwrap();
+        let tags = vec![
+            ("creator", "creator:fixture".into()),
+            ("title", "title:fixture".into()),
+            ("post tags", "comic".into()),
+            ("booru tags", "character:sample".into()),
+            ("filename", "filename:fixture.png".into()),
+            ("password", "password hex:73796e746865746963".into()),
+            ("extra", "password:fixture secret".into()),
+            ("extra", "character:public sample".into()),
+        ];
+        let (r, unavailable) = route_tags(&c, &known, MY_TAGS, &tags);
+        assert!(!unavailable);
+        assert_eq!(r["ptr"], vec!["title:fixture", "character:public sample"]);
+        assert!(!r.contains_key("ptr2"));
+        assert!(r[MY_TAGS].contains(&"password hex:73796e746865746963".into()));
+        assert!(r[MY_TAGS].contains(&"password:fixture secret".into()));
+        assert_eq!(r["mine2"], vec!["comic"]);
+        let stored = serde_json::to_value(&c).unwrap();
+        assert!(stored["tagRules"]["creator"].get("publicServices").is_none());
+        // Consent is per repository and per kind, not inherited from a
+        // configured default service or from another approved repository.
+        for id in ["creator", "post tags", "filename"] {
+            c.tag_rules.get_mut(id).unwrap().public_services = vec!["ptr".into()];
+        }
+        let (r, unavailable) = route_tags(&c, &known, MY_TAGS, &tags);
+        assert!(!unavailable);
+        assert_eq!(r["ptr"], vec!["creator:fixture", "title:fixture", "comic", "filename:fixture.png", "character:public sample"]);
+        assert!(!r.contains_key("ptr2"));
+        let (r, unavailable) = route_tags(&HydrusClient::default(), &known, "ptr", &tags);
+        assert!(!unavailable);
+        assert_eq!(r["ptr"], vec!["title:fixture"]);
+        let rule = c.tag_rules.get_mut("post tags").unwrap();
+        rule.services = Some(vec!["mine2".into(), "files".into(), "rating".into(), "removed".into(), "ptr".into()]);
+        let (r, unavailable) = route_tags(&c, &known, MY_TAGS, &tags);
+        assert!(unavailable);
+        assert_eq!(r["mine2"], vec!["comic"]);
+        assert!(r["ptr"].contains(&"comic".into()));
+        assert!(!r.contains_key("files") && !r.contains_key("rating") && !r.contains_key("removed"));
     }
 
     #[test]
@@ -3839,6 +4338,11 @@ mod tests {
         url: String,
         /// Files it has (remove one to "delete" it in Hydrus).
         have: Arc<parking_lot::Mutex<HashSet<String>>>,
+        urls: Arc<parking_lot::Mutex<HashMap<String, HashSet<String>>>>,
+        accept_app: Arc<std::sync::atomic::AtomicBool>,
+        pages: Arc<parking_lot::Mutex<HashMap<String, HashSet<String>>>>,
+        inbox: Arc<parking_lot::Mutex<HashSet<String>>>,
+        failed_pages: Arc<parking_lot::Mutex<HashMap<String, u16>>>,
     }
 
     async fn fake_hydrus(
@@ -3852,15 +4356,23 @@ mod tests {
             Arc::new(parking_lot::Mutex::new(had.into_iter().collect()));
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
-        let (log2, deleted, have2) = (log.clone(), Arc::new(deleted), have.clone());
+        let urls: Arc<parking_lot::Mutex<HashMap<String, HashSet<String>>>> = Default::default();
+        let accept_app = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let pages: Arc<parking_lot::Mutex<HashMap<String, HashSet<String>>>> = Default::default();
+        let inbox: Arc<parking_lot::Mutex<HashSet<String>>> = Default::default();
+        let failed_pages: Arc<parking_lot::Mutex<HashMap<String, u16>>> = Default::default();
+        let (pages2, inbox2, failed_pages2) = (pages.clone(), inbox.clone(), failed_pages.clone());
+        let (log2, deleted, have2, urls2, accept_app2) =
+            (log.clone(), Arc::new(deleted), have.clone(), urls.clone(), accept_app.clone());
         tokio::spawn(async move {
             let have = have2;
             loop {
                 let Ok((sock, _)) = l.accept().await else {
                     return;
                 };
-                let (log, have, deleted, storage) =
-                    (log2.clone(), have.clone(), deleted.clone(), storage.clone());
+                let (log, have, deleted, storage, urls, accept_app) =
+                    (log2.clone(), have.clone(), deleted.clone(), storage.clone(), urls2.clone(), accept_app2.clone());
+                let (pages, inbox, failed_pages) = (pages2.clone(), inbox2.clone(), failed_pages2.clone());
                 tokio::spawn(async move {
                     let (rd, mut w) = sock.into_split();
                     let mut rd = BufReader::new(rd);
@@ -3906,9 +4418,11 @@ mod tests {
                                     .iter()
                                     .map(|h| {
                                         if have.lock().contains(h) {
-                                            serde_json::json!({"hash": h, "file_id": 1, "ext": ".png", "is_local": true, "is_trashed": false, "is_deleted": false,
+                                            let mut known = vec![format!("https://danbooru.donmai.us/posts/{}", u32::from_str_radix(&h[..6], 16).unwrap())];
+                                            known.extend(urls.lock().get(h).into_iter().flatten().cloned());
+                                            serde_json::json!({"hash": h, "file_id": 1, "ext": ".png", "is_local": true, "is_trashed": false, "is_deleted": false, "is_inbox": inbox.lock().contains(h),
                                                 "time_modified_details": {"patreon.com": 1_500_000_000, "local": 1_800_000_000},
-                                                "known_urls": [format!("https://danbooru.donmai.us/posts/{}", u32::from_str_radix(&h[..6], 16).unwrap())]})
+                                                "known_urls": known})
                                         } else if deleted.contains(h) {
                                             serde_json::json!({"hash": h, "file_id": 2, "ext": ".png", "is_local": false, "is_trashed": false, "is_deleted": true})
                                         } else {
@@ -3922,18 +4436,67 @@ mod tests {
                                 let v: Value = serde_json::from_str(&body).unwrap();
                                 let h = sha256_of(Path::new(v["path"].as_str().unwrap())).unwrap();
                                 have.lock().insert(h.clone());
+                                inbox.lock().insert(h.clone());
                                 (
                                     200,
                                     serde_json::json!({"status": 1, "hash": h, "note": ""})
                                         .to_string(),
                                 )
                             }
+                            "/manage_pages/get_pages" => {
+                                let list: Vec<_> = pages.lock().keys().map(|name| serde_json::json!({
+                                    "name": name, "page_key": name, "is_media_page": true, "page_type": 6
+                                })).collect();
+                                (200, serde_json::json!({"pages":{"pages": list}}).to_string())
+                            }
+                            "/manage_pages/new_page" => {
+                                let v: Value = serde_json::from_str(&body).unwrap();
+                                let name = v["page_name"].as_str().unwrap().to_owned();
+                                assert_eq!(v["focus_page"], false);
+                                if let Some(code) = failed_pages.lock().get(&name).copied() {
+                                    (code, r#"{"error":"test page failure"}"#.into())
+                                } else {
+                                    let hs: Vec<String> = serde_json::from_value(v["hashes"].clone()).unwrap();
+                                    pages.lock().entry(name.clone()).or_default().extend(hs);
+                                    (200, serde_json::json!({"page_key": name}).to_string())
+                                }
+                            }
+                            "/manage_pages/add_files" => {
+                                let v: Value = serde_json::from_str(&body).unwrap();
+                                let key = v["page_key"].as_str().unwrap();
+                                let hs: Vec<String> = serde_json::from_value(v["hashes"].clone()).unwrap();
+                                if let Some(code) = failed_pages.lock().get(key).copied() {
+                                    (code, r#"{"error":"test page failure"}"#.into())
+                                } else if let Some(files) = pages.lock().get_mut(key) {
+                                    files.extend(hs);
+                                    (200, "{}".into())
+                                } else {
+                                    (404, r#"{"error":"page gone"}"#.into())
+                                }
+                            }
                             "/add_files/migrate_files" if body.contains("invalid-domain") => {
                                 (400, r#"{"error":"unknown file service"}"#.to_string())
                             }
-                            "/add_urls/associate_url" if body.contains("argonaut://") => {
-                                (400, r#"{"error": "unrecognised url"}"#.to_string())
+                            // Test rejection of a custom scheme for the old
+                            // compatibility fixture, and independent URL class
+                            // failures for the regression fixture.
+                            "/add_urls/associate_url" if body.contains("bad-url.example.invalid") =>
+                                (400, r#"{"error":"URL class rejected the input"}"#.into()),
+                            "/add_urls/associate_url" if body.contains("argonaut://") && !accept_app.load(std::sync::atomic::Ordering::Relaxed) =>
+                                (400, r#"{"error": "unrecognised url"}"#.to_string()),
+                            "/add_urls/associate_url" => {
+                                let body: Value = serde_json::from_str(&body).unwrap();
+                                for hash in body["hashes"].as_array().unwrap() {
+                                    let hash = hash.as_str().unwrap();
+                                    assert!(have.lock().contains(hash), "associated URLs to a file not held by Hydrus");
+                                    for url in body["urls_to_add"].as_array().unwrap() {
+                                        urls.lock().entry(hash.to_owned()).or_default().insert(url.as_str().unwrap().to_owned());
+                                    }
+                                }
+                                (200, "{}".into())
                             }
+                            "/add_tags/add_tags" if body.contains("invalid-tag") =>
+                                (400, r#"{"error":"unknown tag service"}"#.into()),
                             "/add_urls/get_url_files" => {
                                 let st = if query.contains("example.org/had") {
                                     let h = have.lock().iter().next().cloned().unwrap();
@@ -3950,7 +4513,6 @@ mod tests {
                             }
                             "/add_tags/add_tags"
                             | "/add_files/migrate_files"
-                            | "/add_urls/associate_url"
                             | "/add_notes/set_notes"
                             | "/edit_times/set_time" => (200, "{}".to_string()),
                             "/get_files/file_path" => {
@@ -3977,7 +4539,70 @@ mod tests {
                 });
             }
         });
-        Fake { log, url, have }
+        Fake { log, url, have, urls, accept_app, pages, inbox, failed_pages }
+    }
+
+    #[tokio::test]
+    async fn review_pages_retries_only_failed_destinations_without_focus_or_duplicates() {
+        let inbox_hash = "11".repeat(32);
+        let archive_hash = "22".repeat(32);
+        let gone = "33".repeat(32);
+        let fake = fake_hydrus(PathBuf::new(), vec![inbox_hash.clone(), archive_hash.clone()], vec![gone.clone()]).await;
+        fake.inbox.lock().insert(inbox_hash.clone());
+        let c = HydrusClient {
+            url: fake.url.clone(), access_key: "test".into(),
+            page: true, page_name: "Shared".into(),
+            inbox_page: true, inbox_page_name: "Shared".into(),
+            archived_page: true, archived_page_name: "Archived".into(),
+            ..Default::default()
+        };
+        let api = Api::new(&c).unwrap();
+        let mut review = ReviewPages::default();
+        review.sync_config(&c);
+        review.enqueue(&[c.clone(), c.clone()], &inbox_hash, true);
+        review.enqueue(&[c.clone()], &archive_hash, false);
+        review.enqueue(&[c.clone()], &gone, true);
+        fake.failed_pages.lock().insert("Shared".into(), 503);
+        api.network.set_paused(true);
+        review.flush(&api, &c, true).await;
+        assert!(fake.log.lock().is_empty());
+        api.network.set_paused(false);
+        review.flush(&api, &c, true).await;
+        assert_eq!(fake.pages.lock()["Archived"], HashSet::from([archive_hash.clone()]));
+        assert!(!fake.pages.lock().contains_key("Shared"));
+        assert_eq!(review.pages["Shared"].pending.len(), 1);
+        assert!(review.status().contains("busy"));
+        let calls = fake.log.lock().len();
+        review.flush(&api, &c, true).await; // backed off, even on forced batch end
+        assert_eq!(fake.log.lock().len(), calls);
+
+        fake.failed_pages.lock().insert("Shared".into(), 403);
+        review.pages.get_mut("Shared").unwrap().retry_after = None;
+        review.flush(&api, &c, true).await;
+        assert_eq!(review.pages["Shared"].pending.len(), 1);
+        assert!(review.status().contains("manage pages permission"));
+        fake.failed_pages.lock().clear();
+        review.pages.get_mut("Shared").unwrap().retry_after = None;
+        review.flush(&api, &c, true).await;
+        assert_eq!(fake.pages.lock()["Shared"], HashSet::from([inbox_hash.clone()]));
+        assert_eq!(review.pending(), 0);
+
+        // Cached page key becomes stale after the user closes the tab.
+        // Find/create a new one without focusing it and append idempotently.
+        fake.pages.lock().remove("Shared");
+        review.enqueue(&[c.clone()], &inbox_hash, false);
+        review.flush(&api, &c, true).await;
+        assert_eq!(fake.pages.lock()["Shared"], HashSet::from([inbox_hash.clone()]));
+        assert_eq!(review.pending(), 0);
+        review.enqueue(&[c.clone()], &inbox_hash, false);
+        review.flush(&api, &c, true).await;
+        assert_eq!(fake.pages.lock()["Shared"].len(), 1);
+        assert!(!fake.log.lock().iter().any(|(p, _)| p == "/manage_pages/focus_page" || p == "/add_files/add_file"));
+        // Separate client queue cannot inherit the first client's keys.
+        let second = Session::default();
+        assert!(second.review.pages.is_empty());
+        assert!(second.send_progress.confirmed.is_empty());
+        assert_eq!(second.send_progress.done, 0);
     }
 
     /// A tiny BMP of one colour: Hydrus imports it as a real image.
@@ -4275,6 +4900,118 @@ mod tests {
         }));
     }
 
+    #[test]
+    fn association_urls_exclude_private_and_expiring_download_links() {
+        for url in [
+            "https://www.patreon.com/posts/7",
+            "https://gelbooru.com/index.php?page=post&s=view&id=123",
+            "https://example.invalid/file.png",
+        ] {
+            assert!(association_web_url(url), "{url}");
+        }
+        for url in [
+            "https://name:pass@example.invalid/file.png",
+            "https://example.invalid/file.png?download_token=fixture",
+            "https://example.invalid/file.png?X-Amz-Signature=fixture",
+            "https://example.invalid/file.png#private-key",
+            "https://filen.io/f/fixture",
+            "https://cdn.patreonusercontent.com/file.png",
+            "file:///tmp/user-file",
+        ] {
+            assert!(!association_web_url(url), "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn url_sync_survives_tag_and_url_class_failures_and_repair_never_imports() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tauri::test::mock_app();
+        let db = crate::db::Db::open(&tmp.path().join("fixture.db")).unwrap();
+        let http = Arc::new(crate::http::Http::new(db.clone()).unwrap());
+        let core = Arc::new(Core::new(
+            app.handle().clone(), db, http, crate::settings::Settings::default(),
+            crate::storage::Dirs::for_test(tmp.path()),
+        ));
+        let new_file = tmp.path().join("new.png");
+        let had_file = tmp.path().join("had.png");
+        std::fs::write(&new_file, b"new fixture").unwrap();
+        std::fs::write(&had_file, b"existing fixture").unwrap();
+        let new = sha256_of(&new_file).unwrap();
+        let had = sha256_of(&had_file).unwrap();
+        {
+            let conn = core.db.conn().unwrap();
+            for (path, hash, url) in [
+                (&new_file, &new, "https://bad-url.example.invalid/test.png"),
+                (&had_file, &had, "https://example.invalid/had.png"),
+            ] {
+                conn.execute(
+                    "INSERT INTO library_files (site, service, creator_id, post_id, url, dest, name, sha256, completed_at)
+                     VALUES ('kemono','patreon','42','8',?1,?2,?3,?4,0)",
+                    params![url, path.to_string_lossy(), path.file_name().unwrap().to_string_lossy(), hash],
+                ).unwrap();
+            }
+        }
+        let fake = fake_hydrus(tmp.path().join("storage"), vec![had.clone()], vec![]).await;
+        fake.accept_app.store(true, std::sync::atomic::Ordering::Relaxed);
+        let c = HydrusClient {
+            id: "h1".into(), url: fake.url.clone(), access_key: "fixture".into(),
+            tag_service: "invalid-tag".into(), ..Default::default()
+        };
+        let mut settings = core.settings();
+        settings.hydrus.clients = vec![c.clone()];
+        settings.hydrus.default_client = c.id.clone();
+        settings.hydrus.always_push = true;
+        core.update_settings(settings).unwrap();
+        core.hydrus.set_services_for_test(&c, vec![crate::hydrus::HydrusService {
+            key: "invalid-tag".into(), name: "Fixture local service".into(), kind: 5, kind_name: String::new(),
+            tag_service: true, tag_repository: false, file_domain: false,
+        }]);
+        let mut session = Session::default();
+        while round(&core, &c, &mut session).await.unwrap() {}
+        assert!(!session.no_app_links, "a bad web URL cannot trigger the stand-in");
+        for hash in [&new, &had] {
+            let known = fake.urls.lock().get(hash).cloned().unwrap();
+            assert!(known.contains("argonaut://post/kemono/patreon/42/8"));
+            assert!(known.contains("https://www.patreon.com/posts/8"));
+            assert!(!known.contains("https://bad-url.example.invalid/test.png"));
+        }
+        let conn = core.db.conn().unwrap();
+        let retries: i64 = conn.query_row("SELECT COUNT(*) FROM hydrus_sync WHERE state = 'retry'", [], |r| r.get(0)).unwrap();
+        assert_eq!(retries, 2, "tag/URL failures stay retryable");
+        drop(conn);
+        let imports = fake.log.lock().iter().filter(|(p, _)| p == "/add_files/add_file").count();
+        assert_eq!(imports, 1);
+        // Correcting the tag config lets the good file finish. A bad URL
+        // alone still leaves the other row retryable, with its other
+        // associations intact and no duplicate upload.
+        let c = HydrusClient { tag_service: String::new(), ..c };
+        let mut settings = core.settings();
+        settings.hydrus.clients = vec![c.clone()];
+        core.update_settings(settings).unwrap();
+        core.hydrus.set_online_for_test(&c);
+        core.db.conn().unwrap().execute("UPDATE hydrus_sync SET next_attempt_at = 0 WHERE state = 'retry'", []).unwrap();
+        while round(&core, &c, &mut session).await.unwrap() {}
+        let retries: i64 = core.db.conn().unwrap().query_row("SELECT COUNT(*) FROM hydrus_sync WHERE state = 'retry'", [], |r| r.get(0)).unwrap();
+        assert_eq!(retries, 1);
+        assert_eq!(fake.log.lock().iter().filter(|(p, _)| p == "/add_files/add_file").count(), 1);
+        // The older file was cleaned up locally. A repair still consults
+        // fresh Hydrus membership and never uploads or retags a file.
+        std::fs::remove_file(&had_file).unwrap();
+        fake.urls.lock().clear();
+        fake.log.lock().clear();
+        let result = repair_urls(&core, "h1").await.unwrap();
+        assert_eq!((result.checked, result.refreshed, result.failed), (2, 1, 1));
+        assert!(fake.urls.lock().get(&had).unwrap().contains("argonaut://post/kemono/patreon/42/8"));
+        assert!(fake.log.lock().iter().all(|(path, _)| matches!(path.as_str(), "/get_files/file_metadata" | "/add_urls/associate_url")));
+        // Membership disappeared: repair skips, even though the local row
+        // still has the hash and was once in Hydrus.
+        fake.have.lock().remove(&had);
+        fake.urls.lock().clear();
+        let result = repair_urls(&core, "h1").await.unwrap();
+        assert_eq!((result.checked, result.refreshed, result.failed), (2, 0, 1));
+        assert!(!fake.urls.lock().contains_key(&had));
+    }
+
     #[tokio::test]
     async fn sends_files_and_metadata() {
         let tmp = std::env::temp_dir().join(format!("stashddl-hydrus-push-{}", std::process::id()));
@@ -4333,6 +5070,9 @@ mod tests {
             url: fake.url.clone(),
             access_key: "k".into(),
             file_domains: vec!["d1".into()],
+            page: true, page_name: "New".into(),
+            inbox_page: true, inbox_page_name: "Inbox".into(),
+            archived_page: true, archived_page_name: "Archived".into(),
             ..Default::default()
         };
         let mut s = core.settings();
@@ -4341,6 +5081,12 @@ mod tests {
         s.hydrus.always_push = true;
         core.update_settings(s).unwrap();
         let mut session = Session::default();
+        assert!(round(&core, &c, &mut session).await.unwrap());
+        let new = sha256_of(&tmp.join("dl/new.png")).unwrap();
+        assert_eq!((session.send_progress.done, session.send_progress.confirmed.len(), session.send_progress.imported), (4, 2, 1));
+        assert_eq!(fake.pages.lock()["New"], HashSet::from([new.clone()]));
+        assert_eq!(fake.pages.lock()["Inbox"], HashSet::from([new]));
+        assert_eq!(fake.pages.lock()["Archived"], HashSet::from([had.clone()]));
         while round(&core, &c, &mut session).await.unwrap() {}
 
         let log = fake.log.lock().clone();
@@ -4383,10 +5129,12 @@ mod tests {
             .any(|u| u.contains("https://www.patreon.com/posts/7") && !u.contains("argonaut://")));
         // Its http stand-in instead, from then on.
         let stand_in = format!("127.0.0.1:{}/open/post/", crate::deeplink::HTTP_PORT);
-        assert!(urls
-            .iter()
-            .filter(|u| !u.contains("argonaut://"))
-            .all(|u| u.contains(&stand_in)));
+        assert!(urls.iter().any(|u| u.contains(&stand_in)));
+        for hash in [sha256_of(&tmp.join("dl/new.png")).unwrap(), had.clone()] {
+            let known = fake.urls.lock().get(&hash).cloned().unwrap();
+            assert!(known.iter().any(|u| u.contains(&stand_in)));
+            assert!(known.contains("https://www.patreon.com/posts/7"));
+        }
         let notes = calls("/add_notes/set_notes");
         assert!(notes[0].contains("patreon post") && notes[0].contains("Post text"));
         // Dates: only ones older than Hydrus has. had.png's patreon.com time

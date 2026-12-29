@@ -138,6 +138,7 @@ pub struct Core {
     pub mirrors: crate::mirrors::Mirrors,
     /// Hydrus clients' statuses.
     pub hydrus: crate::hydrus::Hydrus,
+    pub(crate) hydrus_browse: crate::hydrus_browse::Browse,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -628,6 +629,7 @@ impl Core {
             holds: Default::default(),
             mirrors: Default::default(),
             hydrus: Default::default(),
+            hydrus_browse: Default::default(),
         }
     }
 

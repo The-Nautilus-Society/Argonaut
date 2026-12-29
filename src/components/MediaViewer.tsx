@@ -47,6 +47,8 @@ export interface ViewerItem {
   /** Cached filename match, not a Hydrus membership claim. */
   mappedHydrus?: boolean;
   hydrusOnly?: boolean;
+  /** Read-only Hydrus Browse grants must not be exported or shared. */
+  readOnly?: boolean;
   /** Only Hydrus has it and it can't be read now: shown from the site instead. */
   unreachable?: boolean;
   /** Lower-quality streams of a remote file, best first (cum.st variants). */
@@ -897,7 +899,7 @@ function Viewer({ items, index, onIndex, onClose, onTagSearch, onPrevPost, onNex
         {pageNote?.key === galleryKey && <span className="muted" role="status">{pageNote.text}</span>}
         {actions?.(index)}
         {f.localId != null && f.archiveFolder == null && <button onClick={() => api.openLocalFile(f.localId!).catch((e) => notify(String(e), "err"))}>Open</button>}
-        {f.archiveFolder == null && <ShareDrag key={`${f.localId ?? ""}:${f.name}`} items={[{
+        {f.archiveFolder == null && !f.readOnly && <ShareDrag key={`${f.localId ?? ""}:${f.name}`} items={[{
           id: f.hydrusOnly || f.unreachable ? null : f.localId,
           size: f.details?.file.local?.size,
           url: f.booru?.fileUrl ?? f.details?.file.file.url ?? (f.localId == null ? f.src : null),

@@ -111,6 +111,33 @@ jobs:
         env:
           ARGONAUT_RAR_FIXTURES: ${{ runner.temp }}/argonaut-rar-fixtures
         working-directory: src-tauri
+      - name: Test My Creator Booru progress query on an upgraded database
+        working-directory: src-tauri
+        run: cargo test --locked managed_creators_uses_indexed_case_insensitive_booru_progress_after_upgrade
+      - name: Test local Hydrus thumbnail matching
+        working-directory: src-tauri
+        run: 'cargo test --locked hydrus_thumbnails::tests:: -- --nocapture'
+      - name: Test read-only Hydrus Browse and media grants
+        working-directory: src-tauri
+        run: cargo test --locked hydrus_browse -- --nocapture
+      - name: Test Hydrus URL associations, fallback and repair
+        working-directory: src-tauri
+        run: |
+          cargo test --locked url_sync_survives_tag_and_url_class_failures_and_repair_never_imports
+          cargo test --locked sends_files_and_metadata
+          cargo test --locked association_urls_exclude_private_and_expiring_download_links
+      - name: Test Hydrus review routing and send progress
+        working-directory: src-tauri
+        run: |
+          cargo test --locked review_pages_retries_only_failed_destinations_without_focus_or_duplicates
+          cargo test --locked review_settings_preserve_legacy_and_merge_names
+          cargo test --locked send_progress_tracks_archives_and_retries_without_double_counting
+      - name: Test explicit public tag consent and migration
+        working-directory: src-tauri
+        run: |
+          cargo test --locked public_tag_routing_requires_new_consent_and_known_writable_services
+          cargo test --locked old_tag_rules_stay_private_and_consent_only_applies_to_selected_keys
+          cargo test --locked tags_follow_the_rules
       - name: Test extensionless download and managed shortcut migration
         working-directory: src-tauri
         run: |
