@@ -1,0 +1,62 @@
+name: My Creator packaged client QA (nonpublishing)
+
+on:
+  push:
+    branches: [dot/my-creator-230-qa]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  native-qa:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 35
+    steps:
+      - name: Checkout test-only branch
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git init -q --object-format=sha256 .
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}"
+          AUTH=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')
+          git -c http.extraheader="AUTHORIZATION: basic $AUTH" fetch -q --no-tags --depth=1 origin "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
+      - name: Install disposable display and native runtime
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-0 libgtk-3-0 libayatana-appindicator3-1 libxdo3 libfuse2 xvfb xdotool openbox imagemagick tesseract-ocr dbus-x11
+      - name: Download exact candidate PR package
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: '52627538581'
+          HEAD: 'cf19a9d648b005e657dca7e356a7dd06783557e93e241de5d1c26dc85813fc34'
+          BASE: 'd1d2460360d27b067782d0aeb13fd6ee76e5e594cc2c75fba63b4aedd31f7c00'
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN" | jq -e --arg head "$HEAD" --arg base "$BASE" '.head_sha == $head and .event == "pull_request" and any(.pull_requests[]; .base.sha == $base and .head.sha == $head)'
+          for i in {1..120}; do
+            if gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/artifacts" | jq -e '.artifacts[] | select(.name == "Argonaut-linux" and .expired == false)' >/dev/null; then break; fi
+            sleep 10
+          done
+          gh run download "$RUN" -R "$GITHUB_REPOSITORY" -n Argonaut-linux -D "$RUNNER_TEMP/argonaut-package"
+          mapfile -t apps < <(find "$RUNNER_TEMP/argonaut-package" -type f -name '*.AppImage')
+          [ "${#apps[@]}" -eq 1 ]
+          mkdir -p "$RUNNER_TEMP/argonaut-evidence"
+          sha256sum "${apps[0]}" | tee "$RUNNER_TEMP/argonaut-evidence/package.sha256"
+          echo "APPIMAGE=${apps[0]}" >> "$GITHUB_ENV"
+      - name: Open actual packaged My Creator view
+        shell: bash
+        run: |
+          set -euo pipefail
+          dbus-run-session -- xvfb-run -a -s '-screen 0 1440x900x24' bash -c 'openbox & exec python3 scripts/my-creator-packaged-qa.py "$APPIMAGE" "$RUNNER_TEMP/argonaut-evidence"'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: MyCreator-native-evidence
+          path: ${{ runner.temp }}/argonaut-evidence
+          if-no-files-found: warn
+          retention-days: 7
