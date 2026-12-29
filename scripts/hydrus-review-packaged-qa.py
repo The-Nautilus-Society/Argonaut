@@ -46,10 +46,19 @@ env.update(HOME=str(root / "home"), XDG_CACHE_HOME=str(root / "cache"),
            NO_PROXY="localhost,127.0.0.1,::1", no_proxy="localhost,127.0.0.1,::1",
            APPIMAGE_EXTRACT_AND_RUN="1")
 # A synthetic key in a disposable system-vault instance; no real credentials.
+# Use the same isolated HOME/XDG dirs for D-Bus activation and the app.
+subprocess.run(["dbus-update-activation-environment", "HOME", "XDG_CACHE_HOME",
+                "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR"],
+               env=env, check=True, timeout=15)
+keyring = subprocess.run(["gnome-keyring-daemon", "--start", "--components=secrets"],
+                         env=env, text=True, check=True, capture_output=True, timeout=20)
+for line in keyring.stdout.splitlines():
+    if line.startswith("GNOME_KEYRING_CONTROL="):
+        env["GNOME_KEYRING_CONTROL"] = line.split("=",1)[1].strip()
 subprocess.run(["gnome-keyring-daemon", "--unlock", "--components=secrets"],
                input=b"qa-vault-only\n", env=env, check=True, capture_output=True, timeout=20)
 subprocess.run(["secret-tool", "store", "--label=Disposable QA", "argonaut", "qa-fixture"],
-               input=b"qa-only", env=env, check=True, capture_output=True, timeout=20)
+               input=b"qa-only", env=env, check=True, capture_output=True, timeout=25)
 key = "ab" * 32
 lock = threading.RLock()
 files = {}  # hash -> inbox status (None means deleted)
@@ -362,9 +371,9 @@ try:
     click_word(wait_ui("sidebar", hydrus_light))
     wait_ui("settings-hydrus", lambda words: "hydrus network" in text_of(words).lower())
     def controls(words):
-        t=text_of(words).lower()
-        return ("new imports" in t and "inbox" in t and "archived" in t
-                and "review new" in t and "review inbox" in t and "review archived" in t)
+        # PSM11 sometimes joins adjacent UI words, e.g. "Newimports".
+        t=re.sub(r"\s+","",text_of(words).lower())
+        return all(x in t for x in ("newimports","reviewnew","reviewinbox","reviewarchived"))
     for n in range(14):
         words = screenshot("review-controls")
         if controls(words):
