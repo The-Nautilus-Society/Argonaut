@@ -31,12 +31,14 @@ pub(crate) struct Browse {
     generation: AtomicU64,
     changed: tokio::sync::Notify,
     pub(crate) thumbs: tokio::sync::Semaphore,
+    paths: Arc<tokio::sync::Semaphore>,
 }
 
 impl Default for Browse {
     fn default() -> Self {
         Self { active: Mutex::new(None), request: tokio::sync::Mutex::new(()),
-            generation: AtomicU64::new(0), changed: tokio::sync::Notify::new(), thumbs: tokio::sync::Semaphore::new(6) }
+            generation: AtomicU64::new(0), changed: tokio::sync::Notify::new(), thumbs: tokio::sync::Semaphore::new(6),
+            paths: Arc::new(tokio::sync::Semaphore::new(8)) }
     }
 }
 
@@ -282,7 +284,7 @@ fn inside(dir: &Path, filename: &str) -> Option<PathBuf> {
 /// The exact API metadata extension, no folder enumeration or catalog writes.
 /// Thumbnail reuse follows Hydrus's sibling tXX naming; the general mapped
 /// thumbnail helper can resolve moved thumbnail roots too.
-pub(crate) fn mapped_media(core: &Core, client: &HydrusClient, hash: &str, ext: &str, thumbnail: bool) -> Option<PathBuf> {
+fn mapped_media(core: &Core, client: &HydrusClient, hash: &str, ext: &str, thumbnail: bool) -> Option<PathBuf> {
     if !valid_hash(hash) || !safe_ext(ext) { return None; }
     let conn = core.db.conn().ok()?;
     let mut st = conn.prepare_cached("SELECT dir FROM hydrus_folders WHERE client_id=?1 AND prefix IN (?2,?3) ORDER BY prefix DESC").ok()?;
@@ -324,6 +326,20 @@ pub(crate) fn mapped_media(core: &Core, client: &HydrusClient, hash: &str, ext: 
         }
     }
     None
+}
+
+/// Bound wait time and the number of underlying filesystem probes. A slow
+/// NAS request may outlive the timeout, so its blocking task retains the
+/// permit until it really exits. No file is written or changed.
+pub(crate) async fn read_mapped(core: &Arc<Core>, client: HydrusClient, hash: String, ext: String, thumbnail: bool) -> Option<PathBuf> {
+    let core = core.clone();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async move {
+        let permit = core.hydrus_browse.paths.clone().acquire_owned().await.ok()?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            mapped_media(&core, &client, &hash, &ext, thumbnail)
+        }).await.ok().flatten()
+    }).await.ok().flatten()
 }
 
 #[cfg(test)]
@@ -468,6 +484,13 @@ mod tests {
         assert_eq!(thumbnail.headers()["content-type"], "image/png");
         assert_eq!(thumbnail.bytes().await.unwrap().as_ref(), thumb_bytes.as_slice());
         assert_eq!(http.get(&other_url).send().await.unwrap().bytes().await.unwrap().as_ref(), b"remote fixture bytes");
+        // Simulate saturated probes from slow storage. API fallback works even
+        // if the mapped file exists; the next request uses it once slots free.
+        let held = core.hydrus_browse.paths.clone().acquire_many_owned(8).await.unwrap();
+        let started = std::time::Instant::now();
+        assert_eq!(http.get(&original_url).send().await.unwrap().bytes().await.unwrap().as_ref(), b"remote fixture bytes");
+        assert!(started.elapsed() < std::time::Duration::from_secs(8));
+        drop(held);
         core.http.local_hydrus_network.set_paused(true);
         assert_eq!(http.get(&original_url).send().await.unwrap().bytes().await.unwrap().as_ref(), original_bytes);
         assert_eq!(http.get(&other_url).send().await.unwrap().status().as_u16(), 503);

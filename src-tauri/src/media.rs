@@ -391,11 +391,8 @@ async fn serve_conn(core: Arc<Core>, sock: TcpStream, token: &str) -> std::io::R
                     // Bound gallery work independently of the file viewer; the
                     // network gate inside relay_guarded handles pause and proxy.
                     let _thumb_slot = if thumbnail { core.hydrus_browse.thumbs.acquire().await.ok() } else { None };
-                    let c = core.clone();
-                    let info = (client.clone(), hash.to_string(), ext);
-                    let found = tokio::task::spawn_blocking(move ||
-                        crate::hydrus_browse::mapped_media(&c, &info.0, &info.1, &info.2, thumbnail))
-                        .await.ok().flatten();
+                    let found = crate::hydrus_browse::read_mapped(
+                        &core, client.clone(), hash.to_string(), ext, thumbnail).await;
                     // Recheck after any wait; a changed query or client can't
                     // continue granting media to an old gallery.
                     if id.and_then(|id| crate::hydrus_browse::media_grant(&core, id, hash)).is_none() {
