@@ -52,7 +52,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          dbus-run-session -- xvfb-run -a -s '-screen 0 1440x900x24' bash -c 'openbox & exec python3 scripts/my-creator-packaged-qa.py "$APPIMAGE" "$RUNNER_TEMP/argonaut-evidence"'
+          xvfb-run -a -s '-screen 0 1440x900x24' dbus-run-session -- bash -c 'dbus-update-activation-environment DISPLAY XAUTHORITY; openbox & exec python3 scripts/my-creator-packaged-qa.py "$APPIMAGE" "$RUNNER_TEMP/argonaut-evidence"'
       - uses: actions/upload-artifact@v4
         if: always()
         with:

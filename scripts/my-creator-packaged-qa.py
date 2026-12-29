@@ -85,6 +85,8 @@ def migrated():
 def wait_migration():
     deadline = time.monotonic() + 90
     while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            raise RuntimeError(f"Packaged app exited early: {proc.returncode}")
         if migrated():
             return
         time.sleep(0.5)
@@ -191,5 +193,15 @@ try:
               "library_rows": 100001, "index_plan": plan}
     (evidence / "result.json").write_text(json.dumps(result, indent=2))
     print(json.dumps(result))
+except Exception:
+    try:
+        words = screenshot("failure")
+        print("Rendered failure screen:", " ".join(w["text"] for w in words), flush=True)
+    except Exception as e:
+        print("Failure screenshot unavailable:", e, flush=True)
+    print("Fixture DBs:", list(root.rglob("*.db")), flush=True)
+    for logfile in evidence.glob("*.log"):
+        print(f"=== {logfile.name} ===", logfile.read_text(errors="replace")[-12000:], flush=True)
+    raise
 finally:
     stop()
