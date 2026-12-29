@@ -164,7 +164,7 @@ def screenshot(name):
     return words
 
 def find(words, name, sidebar=False):
-    return next((w for w in words if w["text"].casefold()==name.casefold() and
+    return next((w for w in words if w["text"].strip("<>‹›«»").casefold()==name.casefold() and
                  (w["left"]<260 if sidebar else w["left"]>180)),None)
 
 def click(w):
@@ -237,8 +237,9 @@ try:
     previous=wait_ui("page-two",lambda words:find(words,"Previous"))
     click(previous)
     # Click the first rendered card below the pagination toolbar.
-    next_button=wait_ui("page-return",lambda words:find(words,"Next"))
-    subprocess.run(["xdotool","mousemove","290",str(next_button["top"]+75),"click","1"],check=True)
+    wait_ui("page-return",lambda words:find(words,"Next"))
+    local_title=wait_ui("page-return",lambda words:next((w for w in words if w["left"]>180 and w["text"].casefold().startswith(LOCAL[:6])),None))
+    subprocess.run(["xdotool","mousemove",str(local_title["left"]+30),str(local_title["top"]-45),"click","1"],check=True)
     close=wait_ui("viewer",lambda words:find(words,"Close"))
     # Capture actual rendered media, not just the viewer chrome. The image is
     # a solid synthetic color; count matching pixels in the native screenshot.
