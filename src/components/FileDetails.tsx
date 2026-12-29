@@ -96,6 +96,9 @@ export function ExtractedFileRows({ name, kind, info, loading }: { name: string;
 }
 
 function statusOf(f: DetailsFile, d?: FileDetails): { text: string; tone: "ok" | "warn" | "err" | "" } {
+  if (f.local?.mappedHydrus && !f.local.inHydrus && f.local.hydrusOnly) {
+    return { text: f.local.unreachable ? "Mapped storage unavailable" : "Mapped storage (not API confirmed)", tone: f.local.unreachable ? "warn" : "ok" };
+  }
   if (d?.library) {
     if (d.library.missingAt) return { text: `Gone from disk (noticed ${formatDateTime(d.library.missingAt)})`, tone: "err" };
     if (f.local?.hydrusOnly) return { text: "Only in Hydrus", tone: "ok" };
@@ -258,7 +261,7 @@ export function FileDetailRows({ f, d: cached, loading }: { f: DetailsFile; d?: 
   );
   add("Extracted to", lib?.extractedTo && lib.extractedTo !== lib.dest && <Copyable value={lib.extractedTo} what="Folder" />);
   add("Earlier version", lib?.revision && <span className="mono">{lib.revision}</span>);
-  add("Hydrus", d?.hydrus.length ? d.hydrus.join(", ") : f.local?.inHydrus ? "yes" : null);
+  add("Hydrus", d?.hydrus.length ? d.hydrus.join(", ") : f.local?.inHydrus ? "yes" : f.local?.mappedHydrus ? "Mapped filename (not confirmed)" : null);
   add("Hydrus note", f.local?.hydrusNote);
   if (dl) {
     add(

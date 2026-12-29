@@ -1909,6 +1909,8 @@ export interface LocalFile {
   revision: string | null;
   /** Hydrus has this file. */
   inHydrus: boolean;
+  /** Cached physical filename match, not confirmed Hydrus membership. */
+  mappedHydrus: boolean;
   /** Only Hydrus has it (The Argonaut's own copy is gone); dest is then the
    * file in Hydrus's storage. */
   hydrusOnly: boolean;
@@ -2461,6 +2463,7 @@ export const api = {
   hydrusTest: (client: HydrusClient) => invoke<HydrusStatus>("hydrus_test", { client }),
   hydrusRequestAccess: (url: string, name: string) => invoke<string>("hydrus_request_access", { url, name }),
   hydrusRecheck: () => invoke<void>("hydrus_recheck"),
+  hydrusMatchMappedFiles: (id: string) => invoke<{ checked: number; matched: number; unavailable: number }>("hydrus_match_mapped_files", { id }),
   hydrusRebuildFolders: (id: string) => invoke<[number, number]>("hydrus_rebuild_folders", { id }),
   hydrusResend: (id: string) => invoke<void>("hydrus_resend", { id }),
   hydrusRecheckFiles: (id: string) => invoke<void>("hydrus_recheck_files", { id }),

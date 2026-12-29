@@ -420,6 +420,7 @@ pub fn run() {
             commands::hydrus_request_access,
             commands::hydrus_recheck,
             commands::hydrus_rebuild_folders,
+            commands::hydrus_match_mapped_files,
             commands::hydrus_resend,
             commands::hydrus_cleanup_preview,
             commands::hydrus_cleanup_run,

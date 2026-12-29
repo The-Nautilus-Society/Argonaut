@@ -561,6 +561,8 @@ pub struct LocalFile {
     pub revision: Option<String>,
     /// A Hydrus client has the file.
     pub in_hydrus: bool,
+    /// A filename match in mapped storage, not confirmed Hydrus membership.
+    pub mapped_hydrus: bool,
     /// StashDDL's copy is gone: `dest` is Hydrus's copy (or the file can't
     /// be reached right now).
     pub hydrus_only: bool,
@@ -2840,6 +2842,7 @@ impl Core {
                 extracted_to: r.get(8)?,
                 revision: r.get(9)?,
                 in_hydrus: false,
+                mapped_hydrus: false,
                 hydrus_only: false,
                 hydrus_note: None,
                 unreachable: false,
@@ -2856,6 +2859,8 @@ impl Core {
                 f.name = name;
             }
             f.hydrus_note = crate::hydrus_push::note_for_on(conn, f.id);
+            f.mapped_hydrus = f.sha256.as_deref().is_some_and(|h|
+                crate::hydrus_store::disk_match_on(conn, &clients, h));
             if on_disk {
                 f.in_hydrus = f.sha256.as_deref().is_some_and(|h| {
                     crate::hydrus_store::known_in_hydrus_on(conn, &clients, h)
@@ -2890,6 +2895,15 @@ impl Core {
                 f.in_hydrus = true;
                 f.hydrus_only = true;
                 out.push(f);
+            } else if f.mapped_hydrus {
+                // Physical match may be stale; do not count as downloaded
+                // when the original is missing and the mapped file is gone.
+                if let Some(path) = f.sha256.as_deref().and_then(|h|
+                    crate::hydrus_store::mapped_copy_on(conn, &clients, h)) {
+                    f.dest = path;
+                    f.hydrus_only = true;
+                    out.push(f);
+                }
             }
         }
         Ok(out)

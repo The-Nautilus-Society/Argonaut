@@ -299,6 +299,12 @@ let travel: "newer" | "older" = "older";
 function localBadge(l: LocalFile, showVia = true) {
   if (!showVia) l = { ...l, via: undefined };
   const note = l.hydrusNote ? `\nHydrus: ${l.hydrusNote}` : "";
+  if (l.mappedHydrus && !l.inHydrus && l.hydrusOnly)
+    return (
+      <span className={`badge ${l.unreachable ? "warn" : "ok"} local-badge`} title="SHA-256 filename found in mapped Hydrus storage (not API-confirmed membership; may be orphaned or in trash).">
+        {l.unreachable ? "Mapped · unavailable" : "✓ Mapped storage"}
+      </span>
+    );
   if (l.unreachable)
     return (
       <span className="badge warn local-badge" title={`Only in Hydrus, and its storage and API can't be reached right now (drive unplugged, Hydrus closed). Not missing: it shows again once Hydrus is back.\n${l.dest}${note}`}>
@@ -324,9 +330,9 @@ function localBadge(l: LocalFile, showVia = true) {
     <>
       <span
         className="badge ok local-badge"
-        title={[l.via && `Downloaded through the same post on ${SITE_LABELS[l.via]}`, l.inHydrus && "On disk and in Hydrus", l.dest].filter(Boolean).join("\n") + note}
+        title={[l.via && `Downloaded through the same post on ${SITE_LABELS[l.via]}`, l.inHydrus && "On disk and in Hydrus", l.mappedHydrus && "Cached filename match in mapped Hydrus storage", l.dest].filter(Boolean).join("\n") + note}
       >
-        {l.inHydrus ? "✓ local · Hydrus" : "✓ local"}
+        {l.inHydrus ? "✓ local · Hydrus" : l.mappedHydrus ? "✓ local · mapped" : "✓ local"}
         {l.via ? ` · via ${SITE_LABELS[l.via]}` : ""}
       </span>
       {l.hydrusNote && <span className="muted small hydrus-note">Hydrus: {l.hydrusNote}</span>}

@@ -1002,6 +1002,20 @@ pub async fn hydrus_rebuild_folders(core: S<'_>, id: String) -> Result<(i64, i64
     crate::hydrus_store::rebuild(core.inner(), &c).await
 }
 
+/// Match known library hashes against the client's mapped storage without API access.
+#[tauri::command]
+pub async fn hydrus_match_mapped_files(core: S<'_>, id: String) -> Result<crate::hydrus_store::DiskMatchReport> {
+    let c = core.settings().hydrus.clients.into_iter().find(|c| c.id == id)
+        .ok_or_else(|| crate::error::Error::Other("No such Hydrus client (save first)".into()))?;
+    let core = core.inner().clone();
+    let call_core = core.clone();
+    let report = tauri::async_runtime::spawn_blocking(move || crate::hydrus_store::match_mapped_files(&call_core, &c))
+        .await.map_err(|e| crate::error::Error::Other(e.to_string()))??;
+    use tauri::Emitter;
+    let _ = core.app.emit("downloads-changed", ());
+    Ok(report)
+}
+
 /// Send everything to a Hydrus client again (files it lacks, and all tags,
 /// URLs and notes), e.g. after fixing something in Hydrus.
 #[tauri::command]

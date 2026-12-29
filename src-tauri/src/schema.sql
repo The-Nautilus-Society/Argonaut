@@ -536,6 +536,15 @@ CREATE TABLE IF NOT EXISTS hydrus_files (
     PRIMARY KEY (client_id, sha256)
 );
 
+-- Physical filename evidence only; never a statement about Hydrus membership,
+-- trash, tags, domain, byte verification or permission to delete a local file.
+CREATE TABLE IF NOT EXISTS hydrus_disk_matches (
+    client_id TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    suffix TEXT NOT NULL,
+    PRIMARY KEY (client_id, sha256)
+) WITHOUT ROWID;
+
 -- Hydrus Network: library files sent to a client (file and its tags, URLs
 -- and notes). state: done | deleted (removed in Hydrus: left alone) |
 -- skipped | retry. meta_version: the mapping it was sent with; older ones

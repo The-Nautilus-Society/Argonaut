@@ -1500,7 +1500,7 @@ function HydrusClientRow({
   remove: () => void;
   makeDefault: () => void;
 }) {
-  const [busy, setBusy] = useState<"test" | "request" | "find" | null>(null);
+  const [busy, setBusy] = useState<"test" | "request" | "find" | "mapped" | null>(null);
   const [tested, setTested] = useState<HydrusStatus | null>(null);
   const [requestErr, setRequestErr] = useState<string | null>(null);
   // A test of the fields as typed wins until they're saved and checked again.
@@ -1682,6 +1682,19 @@ function HydrusClientRow({
         <div className="row gap wrap">
           <button className="btn" onClick={() => void rebuild()} title="Find Hydrus's storage folders again (after moving them)">
             Rebuild folder map
+          </button>
+          <button className="btn" disabled={busy === "mapped"} onClick={async () => {
+            setBusy("mapped");
+            try {
+              const r = await api.hydrusMatchMappedFiles(c.id);
+              notify(`${c.name}: ${r.matched.toLocaleString()} filename matches / ${r.checked.toLocaleString()} checked; ${r.unavailable.toLocaleString()} unavailable. No API confirmation or files changed.`);
+            } catch (e) {
+              notify(String(e), "err");
+            } finally {
+              setBusy(null);
+            }
+          }} title="Compare known library SHA-256 filenames against saved mapped storage folders. Works offline; never imports or deletes files.">
+            {busy === "mapped" ? "Matching…" : "Match mapped files"}
           </button>
           <button className="btn" onClick={() => void resend()} title="Send all files and their tags, URLs and notes again">
             Send everything again
