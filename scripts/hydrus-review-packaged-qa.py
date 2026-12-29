@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Nonpublishing packaged QA: isolated synthetic Hydrus API and client library."""
+from collections import Counter
 import csv
 import hashlib
 import http.server
@@ -55,6 +56,7 @@ files = {}  # hash -> inbox status (None means deleted)
 pages = {}
 imports = set()
 events = []
+routes = Counter()
 
 class Hydrus(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_):
@@ -74,6 +76,7 @@ class Hydrus(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         u = urllib.parse.urlparse(self.path)
         q = urllib.parse.parse_qs(u.query)
+        with lock: routes[u.path] += 1
         if u.path == "/api_version":
             return self.answer({"version": 98, "hydrus_version": 700})
         if self.headers.get("Hydrus-Client-API-Access-Key") != key:
@@ -112,6 +115,7 @@ class Hydrus(http.server.BaseHTTPRequestHandler):
             return self.answer({"error": "fixture key required"}, 403)
         data = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))) or b"{}")
         route = self.path.split("?")[0]
+        with lock: routes[route] += 1
         if route == "/add_files/add_file":
             p = Path(data["path"]).resolve()
             assert p.is_relative_to(root), "fixture may only read its temporary media"
@@ -145,7 +149,9 @@ class Hydrus(http.server.BaseHTTPRequestHandler):
         if route == "/add_tags/add_tags":
             # Let the user-facing Activity view show the file confirmations
             # before the metadata round completes, exactly like a busy API.
-            time.sleep(1.1)
+            time.sleep(3.0)
+        if route == "/add_urls/associate_url":
+            time.sleep(2.5)
         if route in ("/add_files/migrate_files", "/add_tags/add_tags", "/add_urls/associate_url",
                      "/add_notes/set_notes", "/edit_times/set_time"):
             return self.answer()
@@ -247,7 +253,7 @@ def click_word(w):
 
 
 def wait_ui(name, pred):
-    deadline = time.monotonic() + 70
+    deadline = time.monotonic() + 180
     while time.monotonic() < deadline:
         words = screenshot(name)
         result = pred(words)
@@ -266,10 +272,20 @@ def bmp(seed):
 def text_of(words):
     return " ".join(w["text"] for w in words)
 
+activity_captures = 0
 def activity_ready(words):
+    global activity_captures
     t = text_of(words).lower()
-    return ("confirmed" in t and "queue" in t and "processed" in t
-            and re.search(r"[1-9][0-9]* confirmed",t) and "new" in t)
+    with lock:
+        imported = len(imports)
+    if ("confirmed" in t or ("sending" in t and "hydrus" in t)) and activity_captures < 8:
+        activity_captures += 1
+        name = f"activity-intermediate-{activity_captures}"
+        for ext in (".png",".txt"):
+            shutil.copyfile(evidence / ("activity-confirmed" + ext), evidence / (name + ext))
+        print(f"{name}: imported={imported}, OCR={t[:2000]}",flush=True)
+    return (imported > 0 and "confirmed" in t and "queue" in t and "processed" in t
+            and re.search(r"[1-9][0-9,]*\s+confirmed",t) and "new" in t)
 
 def find_word(words, text, limit=10000):
     return next((w for w in words if w["text"].casefold()==text.casefold()
@@ -278,6 +294,7 @@ def find_word(words, text, limit=10000):
 try:
     launch("initial")
     wait_migration()
+    wait_ui("initial-home", lambda words: "welcome" in text_of(words).lower())
     stop()
     # Archive first: source queue progress remains 0 while its actual members
     # become confirmed, exactly the original bug. Remaining files exercise
@@ -303,9 +320,14 @@ try:
                           VALUES('kemono','patreon','qa','1',?,?,?,?,1)""",
                        (f"https://example.invalid/{p.name}",str(p),p.name,p.stat().st_size))
     launch("sending")
-    wait_ui("activity-confirmed", activity_ready)
+    activity_error = None
+    try:
+        wait_ui("activity-confirmed", activity_ready)
+    except RuntimeError as exc:
+        activity_error = str(exc)
+        print("Activity OCR assertion:", activity_error, flush=True)
     # Wait for source queue to finish; compare actual page outcomes to hashes.
-    deadline = time.monotonic() + 120
+    deadline = time.monotonic() + 180
     while time.monotonic() < deadline:
         with lock:
             if (pages.get("Review New") == expected_new and pages.get("Review Inbox") == expected_new
@@ -318,6 +340,16 @@ try:
         assert imports==expected_new
         assert all(deleted not in hashes for hashes in pages.values())
         counts = {name: len(hs) for name,hs in pages.items()}
+    print("Exact review hash sets verified:",counts,flush=True)
+    deadline=time.monotonic()+60
+    while time.monotonic()<deadline:
+        with sqlite3.connect(db_path,timeout=2) as db:
+            sync_states=dict(db.execute("SELECT state, COUNT(*) FROM hydrus_sync GROUP BY state").fetchall())
+        if sync_states.get("done",0)>=3 and sync_states.get("deleted",0)>=1:
+            break
+        time.sleep(.5)
+    else:
+        raise RuntimeError(f"Expected source queue terminal states, got {sync_states}")
     # Open Settings / Hydrus and capture the three new configuration controls.
     click_word(wait_ui("sidebar", lambda words: find_word(words,"Settings",320)))
     def hydrus_nav(words):
@@ -337,12 +369,24 @@ try:
         time.sleep(.5)
     else:
         raise RuntimeError("Packaged Hydrus Settings did not show all review category controls.")
-    result = {"page_counts": counts, "new_imports": len(imports), "activity": "actual packaged confirmed count and queue item label visible",
+    result = {"page_counts": counts, "new_imports": len(imports), "exact_hash_sets_verified":True,"sync_states":sync_states,
+              "activity": activity_error or "actual packaged confirmed count and queue item label visible",
               "settings": "New imports, Inbox and Archived visible", "events": events}
     (evidence/"result.json").write_text(json.dumps(result,indent=2))
     print(json.dumps(result),flush=True)
+    if activity_error:
+        raise RuntimeError(activity_error)
 finally:
     stop()
     server.shutdown()
+    with lock:
+        details = {"routes":dict(routes),"imports":len(imports),"pages":{name:len(hs) for name,hs in pages.items()},"events":events}
+    try:
+        with sqlite3.connect(db_path,timeout=2) as db:
+            details["sync"] = db.execute("SELECT state, error, COUNT(*) FROM hydrus_sync GROUP BY state,error").fetchall()
+    except sqlite3.Error as exc:
+        details["sync_error"] = str(exc)
+    print("Fixture diagnostics:",json.dumps(details),flush=True)
+    (evidence/"diagnostics.json").write_text(json.dumps(details,indent=2))
     for file in evidence.glob("*.log"):
         print(file.name, file.read_text(errors="replace")[-1800:],flush=True)
