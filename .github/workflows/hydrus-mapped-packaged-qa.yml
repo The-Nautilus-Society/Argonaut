@@ -28,6 +28,14 @@ jobs:
           AUTH=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')
           git -c http.extraheader="AUTHORIZATION: basic $AUTH" fetch -q --no-tags --depth=1 origin "$GITHUB_SHA"
           git checkout -q --detach FETCH_HEAD
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install pinned fixture SQLite (supports modern production schema)
+        run: |
+          printf '%s\n' 'pysqlite3-binary==0.5.4 --hash=sha256:bf257ca54a0b94dce14324b29960fae5b1d57a669ce327b92fe245049abf2854' > "$RUNNER_TEMP/hydrus-qa-requirements.txt"
+          python -m pip install --require-hashes --only-binary=:all: --no-deps -r "$RUNNER_TEMP/hydrus-qa-requirements.txt"
+          python -c 'import pysqlite3; print(pysqlite3.sqlite_version); assert pysqlite3.sqlite_version_info >= (3,45,0)'
       - name: Install disposable display and native runtime
         run: |
           sudo apt-get update

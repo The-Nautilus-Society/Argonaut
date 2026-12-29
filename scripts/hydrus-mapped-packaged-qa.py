@@ -10,12 +10,14 @@ import os
 from pathlib import Path
 import shutil
 import signal
-import sqlite3
+import pysqlite3 as sqlite3
 import subprocess
 import sys
 import tempfile
 import time
 
+print("Fixture SQLite", sqlite3.sqlite_version, flush=True)
+assert sqlite3.sqlite_version_info >= (3, 45, 0), "Fixture SQLite must support production JSONB/ordered aggregate schema"
 appimage = Path(sys.argv[1]).resolve()
 evidence = Path(sys.argv[2]).resolve()
 evidence.mkdir(parents=True, exist_ok=True)
@@ -55,6 +57,7 @@ with sqlite3.connect(db_path) as db:
         "boorus": {"lookup": False, "cacheFill": False,
                    "sites": {"rule34xyz": {"enabled": True}}}
     }),))
+db.close()
 env = dict(os.environ)
 # Do not let the artifact-input variable affect portable path detection.
 env.pop("APPIMAGE", None)
@@ -95,8 +98,10 @@ def migrated():
         with sqlite3.connect(db_path, timeout=1) as db:
             return db.execute("PRAGMA user_version").fetchone()[0] > 0 and bool(
                 db.execute("SELECT 1 FROM sqlite_master WHERE name='hydrus_disk_matches'").fetchone())
-    except sqlite3.Error:
-        return False
+    except sqlite3.Error as err:
+        if "locked" in str(err).casefold() or "busy" in str(err).casefold():
+            return False
+        raise RuntimeError(f"Fixture SQLite {sqlite3.sqlite_version} could not read migrated DB: {err}") from err
 
 
 def wait_migration():
@@ -105,6 +110,11 @@ def wait_migration():
         if migrated():
             return
         time.sleep(0.5)
+    with sqlite3.connect(db_path, timeout=2) as db:
+        print("Migration diagnostic: SQLite", sqlite3.sqlite_version,
+              "user_version", db.execute("PRAGMA user_version").fetchone(),
+              "Hydrus match table", db.execute("SELECT name FROM sqlite_master WHERE name='hydrus_disk_matches'").fetchall(),
+              "Hydrus tables", db.execute("SELECT name FROM sqlite_master WHERE name LIKE 'hydrus_%'").fetchall(), flush=True)
     raise RuntimeError("Packaged app did not finish its database migration.")
 
 
@@ -112,9 +122,15 @@ def screenshot(name):
     path = evidence / f"{name}.png"
     subprocess.run(["import", "-window", "root", str(path)], check=True, timeout=10)
     # OCR the actual rendered client; preserve raw screenshot/text alongside results.
-    result = subprocess.run(["tesseract", str(path), "stdout", "--psm", "11", "tsv"],
-                            check=True, text=True, capture_output=True, timeout=15)
+    ocr_path = evidence / f"{name}-ocr.png"
+    subprocess.run(["convert", str(path), "-colorspace", "gray", "-contrast-stretch", "1%x1%",
+                    "-negate", "-resize", "200%", str(ocr_path)], check=True, timeout=10)
+    result = subprocess.run(["tesseract", str(ocr_path), "stdout", "--psm", "11", "tsv"],
+                            check=True, text=True, capture_output=True, timeout=20)
     words = [r for r in csv.DictReader(io.StringIO(result.stdout), delimiter="\t") if r["text"].strip()]
+    for w in words:
+        for key in ("left", "top", "width", "height"):
+            w[key] = str(int(w[key]) // 2)
     (evidence / f"{name}.txt").write_text(" ".join(r["text"] for r in words))
     return words
 
@@ -265,7 +281,7 @@ try:
     launch("fixture")
     wait_migration()
     # The sidebar's saved client light opens Hydrus settings directly.
-    click_word(wait_ui("home", lambda words: word(words, "QAHYDRUS", 0, 290)))
+    click_word(wait_ui("home", lambda words: word(words, "QAHYDRUS", 0, 345)))
     wait_ui("hydrus-heading", lambda words: word(words, "Hydrus", 350))
     # Hydrus controls may sit below the fold; scroll the actual native view.
     click_word(find_match_button())
@@ -278,8 +294,8 @@ try:
         assert db.execute("SELECT COUNT(*) FROM hydrus_sync").fetchone()[0] == 0
     # Open the actual saved library post through the native sidebar and Posts
     # tab. The control file keeps the post discoverable in the library.
-    click_word(wait_ui("downloaded-nav", lambda words: word(words, "Downloaded", 0, 260)))
-    click_word(wait_ui("library-tabs", lambda words: word(words, "Posts", 250, 9999, 350)))
+    click_word(wait_ui("downloaded-nav", lambda words: word(words, "Downloaded", 0, 345)))
+    click_word(wait_ui("library-tabs", lambda words: word(words, "Posts", 350, 9999, 350)))
     click_word(wait_ui("library-post", lambda words: word(words, "OFFLINEFIXTURE", 250)))
     mapped_label = wait_ui("post", lambda words: phrase(words, ["Mapped", "storage"], 250))
     click_word(mapped_label)
@@ -298,6 +314,8 @@ try:
     (evidence / "result.json").write_text(json.dumps(result, indent=2))
     print(json.dumps(result))
 except Exception:
+    for ui_text in sorted(evidence.glob('*.txt')):
+        print(f'--- synthetic UI OCR: {ui_text.name} ---', ui_text.read_text(errors='replace')[:4000], flush=True)
     for log_path in sorted(evidence.glob('*.log')):
         print(f'--- disposable client log: {log_path.name} ---', flush=True)
         print(log_path.read_text(errors='replace')[-12000:], flush=True)
