@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import signal
-import sqlite3
+import pysqlite3 as sqlite3
 import subprocess
 import sys
 import tempfile
@@ -49,6 +49,9 @@ env.update(HOME=str(root / "home"), XDG_CACHE_HOME=str(root / "cache"),
            TMPDIR=str(root / "tmp"), NO_PROXY="localhost,127.0.0.1,::1",
            no_proxy="localhost,127.0.0.1,::1", APPIMAGE_EXTRACT_AND_RUN="1")
 proc = None
+last_sqlite_error = None
+print("Fixture SQLite version:", sqlite3.sqlite_version, flush=True)
+assert sqlite3.sqlite_version_info >= (3, 45, 0), "Fixture requires JSONB and aggregate ORDER BY."
 
 
 def launch(label):
@@ -74,11 +77,13 @@ def stop():
 
 
 def migrated():
+    global last_sqlite_error
     try:
         with sqlite3.connect(db_path, timeout=1) as db:
             return db.execute("PRAGMA user_version").fetchone()[0] > 0 and bool(
                 db.execute("SELECT 1 FROM sqlite_master WHERE name='library_files_active_md5_nocase'").fetchone())
-    except sqlite3.Error:
+    except sqlite3.Error as error:
+        last_sqlite_error = str(error)
         return False
 
 
@@ -90,16 +95,22 @@ def wait_migration():
         if migrated():
             return
         time.sleep(0.5)
-    raise RuntimeError("Packaged app did not finish its database migration.")
+    raise RuntimeError(f"Packaged app did not finish its database migration; fixture SQLite error: {last_sqlite_error!r}")
 
 
 def screenshot(name):
     path = evidence / f"{name}.png"
     subprocess.run(["import", "-window", "root", str(path)], check=True, timeout=10)
     # OCR the actual rendered client; preserve raw screenshot/text alongside results.
-    result = subprocess.run(["tesseract", str(path), "stdout", "--psm", "11", "tsv"],
+    ocr_path = evidence / f"{name}-ocr.png"
+    subprocess.run(["convert", str(path), "-colorspace", "Gray", "-negate", "-auto-level",
+                    "-resize", "200%", str(ocr_path)], check=True, timeout=10)
+    result = subprocess.run(["tesseract", str(ocr_path), "stdout", "--psm", "11", "tsv"],
                             check=True, text=True, capture_output=True, timeout=15)
     words = [r for r in csv.DictReader(io.StringIO(result.stdout), delimiter="\t") if r["text"].strip()]
+    for word in words:
+        for k in ("left", "top", "width", "height"):
+            word[k] = str(int(word[k]) // 2)
     (evidence / f"{name}.txt").write_text(" ".join(r["text"] for r in words))
     return words
 
@@ -200,6 +211,12 @@ except Exception:
     except Exception as e:
         print("Failure screenshot unavailable:", e, flush=True)
     print("Fixture DBs:", list(root.rglob("*.db")), flush=True)
+    try:
+        with sqlite3.connect(db_path, timeout=2) as db:
+            print("DB version", db.execute("PRAGMA user_version").fetchone(), flush=True)
+            print("Library indexes", db.execute("PRAGMA index_list(library_files)").fetchall(), flush=True)
+    except sqlite3.Error as e:
+        print("Fixture SQLite read failure:", str(e), flush=True)
     for logfile in evidence.glob("*.log"):
         print(f"=== {logfile.name} ===", logfile.read_text(errors="replace")[-12000:], flush=True)
     raise
