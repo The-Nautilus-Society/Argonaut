@@ -351,16 +351,20 @@ try:
     else:
         raise RuntimeError(f"Expected source queue terminal states, got {sync_states}")
     # Open Settings / Hydrus and capture the three new configuration controls.
-    click_word(wait_ui("sidebar", lambda words: find_word(words,"Settings",320)))
-    def hydrus_nav(words):
+    # The real sidebar Settings button is icon-only. The visible Hydrus
+    # status light has a supported deep-link directly into Hydrus Settings.
+    def hydrus_light(words):
         for i, word in enumerate(words[:-1]):
-            if word["text"].casefold() == "hydrus" and words[i+1]["text"].casefold() == "network" and int(word["left"]) < 650:
+            if (word["text"].casefold() == "review" and words[i+1]["text"].casefold() == "qa"
+                    and int(word["left"]) < 220 and int(word["top"]) > 600):
                 return word
         return None
-    click_word(wait_ui("settings", hydrus_nav))
+    click_word(wait_ui("sidebar", hydrus_light))
+    wait_ui("settings-hydrus", lambda words: "hydrus network" in text_of(words).lower())
     def controls(words):
         t=text_of(words).lower()
-        return "new imports" in t and "inbox" in t and "archived" in t
+        return ("new imports" in t and "inbox" in t and "archived" in t
+                and "review new" in t and "review inbox" in t and "review archived" in t)
     for n in range(14):
         words = screenshot("review-controls")
         if controls(words):
@@ -369,9 +373,13 @@ try:
         time.sleep(.5)
     else:
         raise RuntimeError("Packaged Hydrus Settings did not show all review category controls.")
+    with sqlite3.connect(db_path) as db:
+        saved = json.loads(db.execute("SELECT value FROM settings WHERE key='app'").fetchone()[0])["hydrus"]["clients"][0]
+        assert (saved["page"],saved["pageName"],saved["inboxPage"],saved["inboxPageName"],saved["archivedPage"],saved["archivedPageName"]) == (True,"Review New",True,"Review Inbox",True,"Review Archived")
+    assert routes.get("/manage_pages/focus_page",0)==0
     result = {"page_counts": counts, "new_imports": len(imports), "exact_hash_sets_verified":True,"sync_states":sync_states,
               "activity": activity_error or "actual packaged confirmed count and queue item label visible",
-              "settings": "New imports, Inbox and Archived visible", "events": events}
+              "settings": "New imports, Inbox and Archived saved names visible and persisted", "no_focus_page_requests":True,"events": events}
     (evidence/"result.json").write_text(json.dumps(result,indent=2))
     print(json.dumps(result),flush=True)
     if activity_error:
