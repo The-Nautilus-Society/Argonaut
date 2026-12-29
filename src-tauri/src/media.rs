@@ -380,6 +380,38 @@ async fn serve_conn(core: Arc<Core>, sock: TcpStream, token: &str) -> std::io::R
             continue;
         }
         let dest = match (ok_token, first) {
+            // Ephemeral, API-authorized Hydrus Browse result. The session and
+            // hash are grants issued by a successful metadata page (not paths).
+            (true, Some(route @ ("hb" | "hbt"))) => {
+                let id = segs.next().and_then(|s| s.parse::<u64>().ok());
+                let hash = segs.next().unwrap_or("");
+                let grant = id.and_then(|id| crate::hydrus_browse::media_grant(&core, id, hash));
+                let thumbnail = route == "hbt";
+                if let Some((client, ext)) = grant {
+                    // Bound gallery work independently of the file viewer; the
+                    // network gate inside relay_guarded handles pause and proxy.
+                    let _thumb_slot = if thumbnail { core.hydrus_browse.thumbs.acquire().await.ok() } else { None };
+                    let c = core.clone();
+                    let info = (client.clone(), hash.to_string(), ext);
+                    let found = tokio::task::spawn_blocking(move ||
+                        crate::hydrus_browse::mapped_media(&c, &info.0, &info.1, &info.2, thumbnail))
+                        .await.ok().flatten();
+                    // Recheck after any wait; a changed query or client can't
+                    // continue granting media to an old gallery.
+                    if id.and_then(|id| crate::hydrus_browse::media_grant(&core, id, hash)).is_none() {
+                        simple(&mut w, "404 Not Found", "Cache-Control: no-store\r\n").await?;
+                        continue;
+                    }
+                    if let Some(path) = found {
+                        Some(path.to_string_lossy().into_owned())
+                    } else if let Ok(api) = crate::hydrus::Api::for_core(&core, &client) {
+                        let request = if thumbnail { api.thumbnail_request(hash) } else { api.file_request(hash) };
+                        relay_guarded(&api.network, request, hash, &req, head, &mut w).await?;
+                        if req.close { break; }
+                        continue;
+                    } else { None }
+                } else { None }
+            }
             // The image is lazy-loaded by visible text-only cards; never
             // enumerate external hosts or decode unsaved remote media.
             (true, Some("pc")) => {

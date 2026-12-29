@@ -50,6 +50,7 @@ mod filters;
 mod health;
 mod http;
 mod hydrus;
+mod hydrus_browse;
 mod hydrus_cleanup;
 mod hydrus_push;
 mod hydrus_store;
@@ -416,6 +417,10 @@ pub fn run() {
             update_maintenance::update_maintenance_choose,
             commands::get_sites,
             commands::hydrus_status,
+            hydrus_browse::hydrus_browse_search,
+            hydrus_browse::hydrus_browse_page,
+            hydrus_browse::hydrus_browse_suggest,
+            hydrus_browse::hydrus_browse_cancel,
             commands::hydrus_test,
             commands::hydrus_request_access,
             commands::hydrus_recheck,

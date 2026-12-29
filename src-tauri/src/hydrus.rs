@@ -812,6 +812,13 @@ impl Api {
         self.send(req).await
     }
 
+    /// Interactive Browse has bounded responses, even if a server ignores
+    /// the requested result limit. It otherwise uses the ordinary gated API.
+    pub(crate) async fn get_bounded(&self, path: &str, query: &[(&str, String)], max_bytes: usize) -> Result<Value> {
+        let req = self.http.get(format!("{}{path}", self.base)).query(query).header(KEY_HEADER, &self.key);
+        self.send_limited(req, Some(max_bytes)).await
+    }
+
     /// A request for a file's bytes (`/get_files/file`), for streaming it on.
     pub fn thumbnail_request(&self, hash: &str) -> reqwest::RequestBuilder {
         self.http
@@ -837,8 +844,12 @@ impl Api {
     }
 
     async fn send(&self, req: reqwest::RequestBuilder) -> Result<Value> {
+        self.send_limited(req, None).await
+    }
+
+    async fn send_limited(&self, req: reqwest::RequestBuilder, max_bytes: Option<usize>) -> Result<Value> {
         let mut network = self.network.enter()?;
-        let resp = network.run(req.tracked_send()).await?.map_err(|e| {
+        let mut resp = network.run(req.tracked_send()).await?.map_err(|e| {
             if e.is_connect() || e.is_timeout() {
                 Error::Unreachable(format!("{} can't be reached at {}", self.name, self.base))
             } else {
@@ -846,7 +857,18 @@ impl Api {
             }
         })?;
         let status = resp.status();
-        let body = network.run(resp.text()).await??;
+        let body = if let Some(max) = max_bytes {
+            let too_large = || Error::other("Hydrus response exceeds the Browse limit. Narrow the search.");
+            if resp.content_length().is_some_and(|n| n > max as u64) { return Err(too_large()); }
+            let mut bytes = Vec::new();
+            while let Some(part) = network.run(resp.chunk()).await?? {
+                if part.len() > max.saturating_sub(bytes.len()) { return Err(too_large()); }
+                bytes.extend_from_slice(&part);
+            }
+            String::from_utf8_lossy(&bytes).into_owned()
+        } else {
+            network.run(resp.text()).await??
+        };
         if !status.is_success() {
             let message = serde_json::from_str::<Value>(&body)
                 .ok()

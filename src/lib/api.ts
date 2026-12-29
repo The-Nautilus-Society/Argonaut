@@ -1296,6 +1296,26 @@ export interface FoundInHydrus {
   byUrl: number;
 }
 
+export interface HydrusBrowseItem {
+  hash: string;
+  ext: string;
+  mime: string;
+  size: number | null;
+  width: number | null;
+  height: number | null;
+}
+export interface HydrusBrowsePage {
+  session: number;
+  offset: number;
+  total: number;
+  limited: boolean;
+  limit: number;
+  previous: number | null;
+  next: number | null;
+  items: HydrusBrowseItem[];
+}
+export interface HydrusSuggestion { value: string; count: number }
+
 export interface HydrusService {
   key: string;
   name: string;
@@ -2458,6 +2478,13 @@ export const api = {
   /** Try a proxy setting before saving it; says which site answered how fast. */
   testProxy: (proxy: ProxySettings) => invoke<string>("test_proxy", { proxy }),
   hydrusStatus: () => invoke<HydrusStatus[]>("hydrus_status"),
+  hydrusBrowseSearch: (clientId: string, text: string, fileService: string, tagService: string) =>
+    invoke<HydrusBrowsePage>("hydrus_browse_search", { clientId, text, fileService, tagService }),
+  hydrusBrowsePage: (session: number, offset: number) =>
+    invoke<HydrusBrowsePage>("hydrus_browse_page", { session, offset }),
+  hydrusBrowseSuggest: (clientId: string, text: string, fileService: string, tagService: string) =>
+    invoke<HydrusSuggestion[]>("hydrus_browse_suggest", { clientId, text, fileService, tagService }),
+  hydrusBrowseCancel: () => invoke<void>("hydrus_browse_cancel"),
   hydrusTest: (client: HydrusClient) => invoke<HydrusStatus>("hydrus_test", { client }),
   hydrusRequestAccess: (url: string, name: string) => invoke<string>("hydrus_request_access", { url, name }),
   hydrusRecheck: () => invoke<void>("hydrus_recheck"),
