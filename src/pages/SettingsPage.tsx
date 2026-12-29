@@ -1664,7 +1664,7 @@ function HydrusClientRow({
           </div>
         </div>
       )}
-      <HydrusPageOption on={c.page} name={c.pageName} onChange={edit} />
+      <HydrusPageOption value={c} onChange={edit} />
       <HydrusConfigs client={c} services={shown?.services ?? []} onChange={(presets) => edit({ presets })} />
       <label>
         Hydrus storage folders <span className="muted small">(optional, one per line: client_files, or where its f00…ff folders are; for playing files from Hydrus while it is closed)</span>

@@ -14,9 +14,10 @@ export function StatusJobs({ jobs, compact = false }: { jobs: ActivityJob[]; com
     const count = (compact || !j.archive) && j.total > 0 ? `${j.done.toLocaleString()}/${j.total.toLocaleString()}` : "";
     const exporting = j.kind === "booru-export";
     const sharingCache = j.kind === "booru-contribution";
-    const hydrus = j.kind === "hydrus";
+    const hydrusSend = j.kind === "hydrus-send";
+    const hydrus = j.kind === "hydrus" || hydrusSend;
     const verifyingLibrary = j.kind === "library-verify";
-    const countLabel = count && (exporting ? `${count} posts` : sharingCache ? `${count} archives` : hydrus ? `${count} files processed` : count);
+    const countLabel = count && (exporting ? `${count} posts` : sharingCache ? `${count} archives` : hydrusSend ? `${count} queue items processed` : hydrus ? `${count} files processed` : count);
     const full = [j.label, j.detail, countLabel].filter(Boolean).join(" · ");
     const line = (
       <div className={`status-line${compact ? "" : " status-job-full"}`} title={compact ? full : undefined}>

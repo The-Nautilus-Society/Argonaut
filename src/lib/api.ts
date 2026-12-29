@@ -1216,6 +1216,10 @@ export interface HydrusClient {
   /** Show files this config sends in a page (tab) of Hydrus. */
   page: boolean;
   pageName: string;
+  inboxPage?: boolean;
+  inboxPageName?: string;
+  archivedPage?: boolean;
+  archivedPageName?: string;
 }
 
 /** A client's config for files from some sites and services. */
@@ -1233,6 +1237,10 @@ export interface HydrusPreset {
   tagRules: Record<string, TagRule>;
   page: boolean;
   pageName: string;
+  inboxPage?: boolean;
+  inboxPageName?: string;
+  archivedPage?: boolean;
+  archivedPageName?: string;
 }
 
 /** How one kind of tag goes to a client. */

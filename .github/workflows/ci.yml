@@ -117,6 +117,12 @@ jobs:
           cargo test --locked url_sync_survives_tag_and_url_class_failures_and_repair_never_imports
           cargo test --locked sends_files_and_metadata
           cargo test --locked association_urls_exclude_private_and_expiring_download_links
+      - name: Test Hydrus review routing and send progress
+        working-directory: src-tauri
+        run: |
+          cargo test --locked review_pages_retries_only_failed_destinations_without_focus_or_duplicates
+          cargo test --locked review_settings_preserve_legacy_and_merge_names
+          cargo test --locked send_progress_tracks_archives_and_retries_without_double_counting
       - name: Test extensionless download and managed shortcut migration
         working-directory: src-tauri
         run: |

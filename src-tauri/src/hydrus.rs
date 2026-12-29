@@ -26,6 +26,8 @@ const KEY_HEADER: &str = "Hydrus-Client-API-Access-Key";
 pub const DEFAULT_URL: &str = "http://127.0.0.1:45869";
 /// The page (tab) in Hydrus that sent files are shown in.
 pub const DEFAULT_PAGE: &str = "StashDDL";
+pub const DEFAULT_INBOX_PAGE: &str = "The Argonaut - Inbox";
+pub const DEFAULT_ARCHIVED_PAGE: &str = "The Argonaut - Archived";
 /// How long one request may take before the client counts as unreachable.
 const TIMEOUT: Duration = Duration::from_secs(15);
 /// Slower than this, the client is up but busy (heavy database work,
@@ -85,6 +87,12 @@ pub struct HydrusClient {
     pub page: bool,
     /// That page's name; empty: "StashDDL".
     pub page_name: String,
+    /// Independently opt into reviewing files currently in Hydrus's inbox
+    /// or archived (not archive file formats).
+    pub inbox_page: bool,
+    pub inbox_page_name: String,
+    pub archived_page: bool,
+    pub archived_page_name: String,
 }
 
 /// A config of a client for files from some sites and services: its own
@@ -109,6 +117,12 @@ pub struct HydrusPreset {
     pub page: bool,
     /// That page's name; empty: "StashDDL".
     pub page_name: String,
+    /// Independently opt into reviewing files currently in Hydrus's inbox
+    /// or archived (not archive file formats).
+    pub inbox_page: bool,
+    pub inbox_page_name: String,
+    pub archived_page: bool,
+    pub archived_page_name: String,
 }
 
 impl HydrusPreset {
@@ -121,9 +135,9 @@ impl HydrusPreset {
     }
 }
 
-fn page_name(name: &str) -> String {
+fn page_name(name: &str, default: &str) -> String {
     match name.trim() {
-        "" => DEFAULT_PAGE.into(),
+        "" => default.into(),
         n => n.into(),
     }
 }
@@ -304,6 +318,10 @@ impl Default for HydrusClient {
             presets: Vec::new(),
             page: false,
             page_name: DEFAULT_PAGE.into(),
+            inbox_page: false,
+            inbox_page_name: DEFAULT_INBOX_PAGE.into(),
+            archived_page: false,
+            archived_page_name: DEFAULT_ARCHIVED_PAGE.into(),
         }
     }
 }
@@ -447,7 +465,9 @@ impl HydrusSettings {
                 .collect();
             normalize_tag_rules(&mut c.tag_rules);
             c.file_domains = clean_keys(&c.file_domains);
-            c.page_name = page_name(&c.page_name);
+            c.page_name = page_name(&c.page_name, DEFAULT_PAGE);
+            c.inbox_page_name = page_name(&c.inbox_page_name, DEFAULT_INBOX_PAGE);
+            c.archived_page_name = page_name(&c.archived_page_name, DEFAULT_ARCHIVED_PAGE);
             for (j, p) in c.presets.iter_mut().enumerate() {
                 if p.id.trim().is_empty() {
                     p.id = format!("{}-{}", new_id(i), j + 1);
@@ -460,7 +480,9 @@ impl HydrusSettings {
                 p.services = clean_keys(&p.services);
                 p.file_domains = clean_keys(&p.file_domains);
                 p.tag_service = p.tag_service.trim().to_string();
-                p.page_name = page_name(&p.page_name);
+                p.page_name = page_name(&p.page_name, DEFAULT_PAGE);
+                p.inbox_page_name = page_name(&p.inbox_page_name, DEFAULT_INBOX_PAGE);
+                p.archived_page_name = page_name(&p.archived_page_name, DEFAULT_ARCHIVED_PAGE);
                 normalize_tag_rules(&mut p.tag_rules);
             }
         }
@@ -1449,6 +1471,8 @@ pub struct FileState {
     pub state: &'static str,
     /// File extension with the dot (".jpg"), as Hydrus stores it.
     pub ext: Option<String>,
+    /// None when the API cannot identify inbox/archive status.
+    pub inbox: Option<bool>,
 }
 
 /// `time_modified_details` of each file: web domains (and "local", the
@@ -1511,7 +1535,8 @@ fn parse_file_states(v: &Value) -> Vec<FileState> {
                         format!(".{e}")
                     }
                 });
-            Some(FileState { hash, state, ext })
+            let inbox = m.get("is_inbox").and_then(Value::as_bool);
+            Some(FileState { hash, state, ext, inbox })
         })
         .collect()
 }
