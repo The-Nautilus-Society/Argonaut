@@ -1239,6 +1239,8 @@ export interface HydrusPreset {
 export interface TagRule {
   /** Tag service keys; null: the client's tag service; []: not sent. */
   services: string[] | null;
+  /** Repositories explicitly approved for formerly private tag kinds. */
+  publicServices?: string[];
   /** Namespace, when not the usual one. */
   namespace: string | null;
 }
@@ -1249,8 +1251,10 @@ export interface TagKind {
   label: string;
   /** Usual namespace; empty: none to change. */
   namespace: string;
-  /** Can go to a public tag repository. */
+  /** May be explicitly pended to a public tag repository. */
   public: boolean;
+  /** Existing saved repository selections need explicit consent. */
+  requiresPublicOptIn: boolean;
   example: string;
 }
 

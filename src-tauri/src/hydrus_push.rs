@@ -1239,23 +1239,34 @@ fn renamed(kind: &crate::hydrus::TagKind, tag: &str, ns: &str) -> String {
 /// the client's (or the creator's) tag service unless the rule says
 /// otherwise. Kinds that aren't objective never go to a tag repository,
 /// whatever the rules say, nor to a service not known to be local.
+/// Known writable tag services only. The built-in local tag key is the
+/// safe default while the client has not reported a service list.
+fn tag_repository(key: &str, known: &[crate::hydrus::HydrusService]) -> Option<bool> {
+    match known.iter().find(|service| service.key == key) {
+        Some(service) if service.kind == 5 && service.tag_service && !service.tag_repository => Some(false),
+        Some(service) if service.kind == 0 && service.tag_service && service.tag_repository => Some(true),
+        None if known.is_empty() && key == MY_TAGS => Some(false),
+        _ => None,
+    }
+}
+
+/// User-defined rules may also produce reserved credential namespaces. Never
+/// pend those to a repository, regardless of the kind or renamed namespace.
+fn private_tag_namespace(tag: &str) -> bool {
+    let namespace = tag.split_once(':').map(|(ns, _)| ns.trim()).unwrap_or("");
+    matches!(namespace, "password" | "password hex" | "credential" | "credentials" | "api key" | "access key" | "access token" | "token" | "secret" | "private key" | "session cookie")
+}
+
 fn route_tags(
     c: &HydrusClient,
     known: &[crate::hydrus::HydrusService],
     default_service: &str,
     tags: &[(&'static str, String)],
-) -> std::collections::BTreeMap<String, Vec<String>> {
-    let local = |key: &str| {
-        key == MY_TAGS
-            || known
-                .iter()
-                .any(|s| s.key == key && s.tag_service && !s.tag_repository)
-    };
+) -> (std::collections::BTreeMap<String, Vec<String>>, bool) {
     let mut out: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    let mut unavailable = false;
     for (kind_id, tag) in tags {
-        let Some(kind) = crate::hydrus::tag_kind(kind_id) else {
-            continue;
-        };
+        let Some(kind) = crate::hydrus::tag_kind(kind_id) else { continue };
         let rule = c.tag_rules.get(*kind_id);
         let tag = match rule.and_then(|r| r.namespace.as_deref()) {
             Some(ns) => renamed(kind, tag, ns),
@@ -1267,8 +1278,22 @@ fn route_tags(
             None => vec![default_service.to_string()],
         };
         for s in services {
-            if !kind.public && !local(&s) {
-                continue;
+            match tag_repository(&s, known) {
+                Some(false) => {}
+                Some(true) => {
+                    if !kind.public || private_tag_namespace(&tag) {
+                        continue;
+                    }
+                    if kind.requires_public_opt_in && !rule.is_some_and(|r| {
+                        r.services.is_some() && r.public_services.contains(&s)
+                    }) {
+                        continue;
+                    }
+                }
+                None => {
+                    unavailable = true;
+                    continue;
+                }
             }
             let list = out.entry(s).or_default();
             if !list.contains(&tag) {
@@ -1276,7 +1301,7 @@ fn route_tags(
             }
         }
     }
-    out
+    (out, unavailable)
 }
 
 /// The tags of the kinds that can be taken back, as last sent.
@@ -1692,6 +1717,7 @@ async fn send_one(
     // and rules; the default config's tag service is `tag_service`.
     let known_services = core.hydrus.services(&c.id);
     let mut by_service: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    let mut unavailable_service = false;
     // Those of the kinds that can change under a file (tag rules, post
     // tags), to take back the ones no longer given.
     let changing: Vec<(&'static str, String)> =
@@ -1710,7 +1736,9 @@ async fn send_one(
             .filter(|s| !s.is_empty())
             .cloned()
             .unwrap_or(cfg_service);
-        for (svc, list) in route_tags(cfg, &known_services, &default_service, &tags) {
+        let (routes, unavailable) = route_tags(cfg, &known_services, &default_service, &tags);
+        unavailable_service |= unavailable;
+        for (svc, list) in routes {
             let into = by_service.entry(svc).or_default();
             for t in list {
                 if !into.contains(&t) {
@@ -1719,7 +1747,7 @@ async fn send_one(
             }
         }
         for (into, from) in [(&mut tracked, &changing), (&mut untracked, &site_tags)] {
-            for (svc, list) in route_tags(cfg, &known_services, &default_service, from) {
+            for (svc, list) in route_tags(cfg, &known_services, &default_service, from).0 {
                 let into = into.entry(svc).or_default();
                 for t in list {
                     if !into.contains(&t) {
@@ -1731,9 +1759,12 @@ async fn send_one(
     }
     let before = sent_tags(core, &c.id, row.id).unwrap_or(untracked);
     api.add_tags(sha, &by_service).await?;
-    let gone = taken_back(&before, &tracked, |key| {
-        key == MY_TAGS || known_services.iter().any(|s| s.key == key && s.tag_service && !s.tag_repository)
-    });
+    if unavailable_service {
+        // Send valid selections, but do not remove any previously tracked
+        // tags or mark this row done while a saved service is unavailable.
+        return Err(Error::other("A configured Hydrus tag service is unavailable or not writable; check the client tag settings"));
+    }
+    let gone = taken_back(&before, &tracked, |key| tag_repository(key, &known_services) == Some(false));
     if !gone.is_empty() {
         api.remove_tags(sha, &gone).await?;
     }
@@ -3514,14 +3545,16 @@ mod tests {
             TagRule {
                 services: Some(vec![MY_TAGS.into(), "ptr".into()]),
                 namespace: Some("name".into()),
+                public_services: vec![],
             },
         );
         c.tag_rules.insert(
             "filename".into(),
             TagRule {
-                // Not objective: never to the PTR, whatever the rule says.
+                // A legacy private rule with a repository key has not opted in.
                 services: Some(vec!["ptr".into(), "mine2".into()]),
                 namespace: None,
+                public_services: vec![],
             },
         );
         c.tag_rules.insert(
@@ -3529,6 +3562,7 @@ mod tests {
             TagRule {
                 services: Some(vec![]),
                 namespace: None,
+                public_services: vec![],
             },
         );
         c.tag_rules.insert(
@@ -3536,6 +3570,7 @@ mod tests {
             TagRule {
                 services: None,
                 namespace: Some("zip".into()),
+                public_services: vec![],
             },
         );
         let tags = vec![
@@ -3547,7 +3582,8 @@ mod tests {
             ("archive", "archive path:sub/b.png".to_string()),
             ("extra", "my tag".to_string()),
         ];
-        let r = route_tags(&c, &known, MY_TAGS, &tags);
+        let (r, unavailable) = route_tags(&c, &known, MY_TAGS, &tags);
+        assert!(!unavailable);
         assert_eq!(
             r[MY_TAGS],
             vec![
@@ -3561,17 +3597,78 @@ mod tests {
         assert_eq!(r["ptr"], vec!["name:hello"]);
         assert_eq!(r["mine2"], vec!["filename:page 05"]);
         let mismatch = [("booru mismatch", crate::boorus::HASH_MISMATCH_TAG.to_string())];
-        assert_eq!(route_tags(&c, &known, MY_TAGS, &mismatch)[MY_TAGS], vec![crate::boorus::HASH_MISMATCH_TAG]);
+        assert_eq!(route_tags(&c, &known, MY_TAGS, &mismatch).0[MY_TAGS], vec![crate::boorus::HASH_MISMATCH_TAG]);
         c.tag_rules.insert(
             "booru mismatch".into(),
-            TagRule { services: Some(vec!["ptr".into(), "mine2".into()]), namespace: None },
+            TagRule { services: Some(vec!["ptr".into(), "mine2".into()]), namespace: None, public_services: vec!["ptr".into()] },
         );
-        let routed = route_tags(&c, &known, MY_TAGS, &mismatch);
+        let (routed, unavailable) = route_tags(&c, &known, MY_TAGS, &mismatch);
+        assert!(!unavailable);
         assert!(!routed.contains_key("ptr"));
         assert_eq!(routed["mine2"], vec![crate::boorus::HASH_MISMATCH_TAG]);
-        // A service not known to be local gets objective kinds only.
-        let r = route_tags(&HydrusClient::default(), &[], "unknown", &tags);
-        assert_eq!(r["unknown"], vec!["patreon id:1", "title:hello", "page:5"]);
+        // Unknown, file and rating services cannot receive any kind.
+        let (r, unavailable) = route_tags(&HydrusClient::default(), &[], "unknown", &tags);
+        assert!(r.is_empty() && unavailable);
+    }
+
+    #[test]
+    fn public_tag_routing_requires_new_consent_and_known_writable_services() {
+        use crate::hydrus::HydrusService;
+        let service = |key: &str, kind: i64| HydrusService {
+            key: key.into(), name: key.into(), kind, kind_name: String::new(),
+            tag_service: matches!(kind, 0 | 5), tag_repository: kind == 0, file_domain: kind == 2,
+        };
+        let known = vec![service(MY_TAGS, 5), service("mine2", 5), service("ptr", 0), service("ptr2", 0), service("files", 2), service("rating", 7)];
+        // Existing settings may contain a previously blocked repository key.
+        // Deserializing them must not opt the creator / filename into PTR.
+        let mut c: HydrusClient = serde_json::from_value(serde_json::json!({
+            "tagRules": {
+                "creator": { "services": [MY_TAGS,"ptr","ptr2"] },
+                "title": { "services": [MY_TAGS,"ptr"] },
+                "post tags": { "services": ["mine2","ptr"] },
+                "filename": { "services": ["ptr"] },
+                "password": { "services": [MY_TAGS,"ptr"], "publicServices": ["ptr"] },
+                "extra": { "services": [MY_TAGS,"ptr"], "publicServices": ["ptr"] }
+            }
+        })).unwrap();
+        let tags = vec![
+            ("creator", "creator:fixture".into()),
+            ("title", "title:fixture".into()),
+            ("post tags", "comic".into()),
+            ("booru tags", "character:sample".into()),
+            ("filename", "filename:fixture.png".into()),
+            ("password", "password hex:73796e746865746963".into()),
+            ("extra", "password:fixture secret".into()),
+            ("extra", "character:public sample".into()),
+        ];
+        let (r, unavailable) = route_tags(&c, &known, MY_TAGS, &tags);
+        assert!(!unavailable);
+        assert_eq!(r["ptr"], vec!["title:fixture", "character:public sample"]);
+        assert!(!r.contains_key("ptr2"));
+        assert!(r[MY_TAGS].contains(&"password hex:73796e746865746963".into()));
+        assert!(r[MY_TAGS].contains(&"password:fixture secret".into()));
+        assert_eq!(r["mine2"], vec!["comic"]);
+        let stored = serde_json::to_value(&c).unwrap();
+        assert!(stored["tagRules"]["creator"].get("publicServices").is_none());
+        // Consent is per repository and per kind, not inherited from a
+        // configured default service or from another approved repository.
+        for id in ["creator", "post tags", "filename"] {
+            c.tag_rules.get_mut(id).unwrap().public_services = vec!["ptr".into()];
+        }
+        let (r, unavailable) = route_tags(&c, &known, MY_TAGS, &tags);
+        assert!(!unavailable);
+        assert_eq!(r["ptr"], vec!["creator:fixture", "title:fixture", "comic", "filename:fixture.png", "character:public sample"]);
+        assert!(!r.contains_key("ptr2"));
+        let (r, unavailable) = route_tags(&HydrusClient::default(), &known, "ptr", &tags);
+        assert!(!unavailable);
+        assert_eq!(r["ptr"], vec!["title:fixture"]);
+        let rule = c.tag_rules.get_mut("post tags").unwrap();
+        rule.services = Some(vec!["mine2".into(), "files".into(), "rating".into(), "removed".into(), "ptr".into()]);
+        let (r, unavailable) = route_tags(&c, &known, MY_TAGS, &tags);
+        assert!(unavailable);
+        assert_eq!(r["mine2"], vec!["comic"]);
+        assert!(r["ptr"].contains(&"comic".into()));
+        assert!(!r.contains_key("files") && !r.contains_key("rating") && !r.contains_key("removed"));
     }
 
     #[test]
@@ -4513,6 +4610,10 @@ mod tests {
         settings.hydrus.default_client = c.id.clone();
         settings.hydrus.always_push = true;
         core.update_settings(settings).unwrap();
+        core.hydrus.set_services_for_test(&c, vec![crate::hydrus::HydrusService {
+            key: "invalid-tag".into(), name: "Fixture local service".into(), kind: 5, kind_name: String::new(),
+            tag_service: true, tag_repository: false, file_domain: false,
+        }]);
         let mut session = Session::default();
         while round(&core, &c, &mut session).await.unwrap() {}
         assert!(!session.no_app_links, "a bad web URL cannot trigger the stand-in");
@@ -4535,6 +4636,7 @@ mod tests {
         let mut settings = core.settings();
         settings.hydrus.clients = vec![c.clone()];
         core.update_settings(settings).unwrap();
+        core.hydrus.set_online_for_test(&c);
         core.db.conn().unwrap().execute("UPDATE hydrus_sync SET next_attempt_at = 0 WHERE state = 'retry'", []).unwrap();
         while round(&core, &c, &mut session).await.unwrap() {}
         let retries: i64 = core.db.conn().unwrap().query_row("SELECT COUNT(*) FROM hydrus_sync WHERE state = 'retry'", [], |r| r.get(0)).unwrap();

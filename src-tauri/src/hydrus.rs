@@ -142,6 +142,8 @@ fn normalize_tag_rules(rules: &mut std::collections::BTreeMap<String, TagRule>) 
             let mut seen = std::collections::HashSet::new();
             v.retain(|s| !s.trim().is_empty() && seen.insert(s.clone()));
         }
+        r.public_services = clean_keys(&r.public_services);
+        r.public_services.retain(|key| kind.public && r.services.as_ref().is_some_and(|services| services.contains(key)));
     }
     rules.retain(|_, r| r.services.is_some() || r.namespace.is_some());
 }
@@ -161,6 +163,10 @@ pub struct TagRule {
     /// Tag services (keys) it goes to; `None`: the client's tag service;
     /// empty: not sent.
     pub services: Option<Vec<String>>,
+    /// Explicitly approved public repositories for newly eligible tag kinds.
+    /// Older rules without this list do not acquire new public destinations.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub public_services: Vec<String>,
     /// Its namespace, when not the usual one.
     pub namespace: Option<String>,
 }
@@ -173,8 +179,10 @@ pub struct TagKind {
     pub label: &'static str,
     /// Its usual namespace; empty: none, or one that can't be renamed.
     pub namespace: &'static str,
-    /// Objective enough for a public tag repository (the PTR).
+    /// May be explicitly pended to a public tag repository.
     pub public: bool,
+    /// Previously private kind; a saved service key is not consent.
+    pub requires_public_opt_in: bool,
     pub example: &'static str,
 }
 
@@ -185,13 +193,15 @@ pub const TAG_KINDS: &[TagKind] = &[
         label: "Creator id",
         namespace: "",
         public: true,
+        requires_public_opt_in: false,
         example: "patreon id:43543630",
     },
     TagKind {
         id: "creator",
         label: "Creator name",
         namespace: "creator",
-        public: false,
+        public: true,
+        requires_public_opt_in: true,
         example: "creator:some artist",
     },
     TagKind {
@@ -199,20 +209,23 @@ pub const TAG_KINDS: &[TagKind] = &[
         label: "Post title",
         namespace: "title",
         public: true,
+        requires_public_opt_in: false,
         example: "title:my comic part 2",
     },
     TagKind {
         id: "post tags",
         label: "The post's own tags",
         namespace: "",
-        public: false,
+        public: true,
+        requires_public_opt_in: true,
         example: "comic",
     },
     TagKind {
         id: "booru tags",
         label: "Booru tags (the boorus' posts of the file)",
         namespace: "",
-        public: false,
+        public: true,
+        requires_public_opt_in: true,
         example: "character:nami",
     },
     TagKind {
@@ -220,13 +233,15 @@ pub const TAG_KINDS: &[TagKind] = &[
         label: "Booru file MD5 mismatch",
         namespace: "stashddl",
         public: false,
+        requires_public_opt_in: false,
         example: crate::boorus::HASH_MISMATCH_TAG,
     },
     TagKind {
         id: "filename",
         label: "Original filename",
         namespace: "filename",
-        public: false,
+        public: true,
+        requires_public_opt_in: true,
         example: "filename:page 05",
     },
     TagKind {
@@ -234,13 +249,15 @@ pub const TAG_KINDS: &[TagKind] = &[
         label: "Page (from the filename)",
         namespace: "page",
         public: true,
+        requires_public_opt_in: false,
         example: "page:5",
     },
     TagKind {
         id: "archive",
         label: "Archive and path inside it",
         namespace: "archive",
-        public: false,
+        public: true,
+        requires_public_opt_in: true,
         example: "archive:pack.zip",
     },
     TagKind {
@@ -248,27 +265,31 @@ pub const TAG_KINDS: &[TagKind] = &[
         label: "Archive password",
         namespace: "password hex",
         public: false,
+        requires_public_opt_in: false,
         example: "password hex:68756e74657232",
     },
     TagKind {
         id: "version",
         label: "Version (the word a file rule's twin line pairs it by)",
         namespace: "version",
-        public: false,
+        public: true,
+        requires_public_opt_in: true,
         example: "version:black",
     },
     TagKind {
         id: "tag rules",
         label: "Your tag rules",
         namespace: "",
-        public: false,
+        public: true,
+        requires_public_opt_in: true,
         example: "character:nami",
     },
     TagKind {
         id: "extra",
         label: "A creator's extra tags",
         namespace: "",
-        public: false,
+        public: true,
+        requires_public_opt_in: true,
         example: "my tag",
     },
 ];
@@ -667,6 +688,13 @@ impl Hydrus {
         self.status
             .write()
             .insert(c.id.clone(), HydrusStatus::new(c, "online", "test"));
+    }
+
+    #[cfg(test)]
+    pub fn set_services_for_test(&self, c: &HydrusClient, services: Vec<HydrusService>) {
+        let mut status = HydrusStatus::new(c, "online", "test");
+        status.services = services;
+        self.status.write().insert(c.id.clone(), status);
     }
 
     /// Whether a client answered its last check (online or busy).
@@ -1700,6 +1728,27 @@ pub fn spawn(core: Arc<Core>) {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn old_tag_rules_stay_private_and_consent_only_applies_to_selected_keys() {
+        let old = serde_json::json!({
+            "creator": {"services":["local","ptr"]},
+            "password": {"services":["ptr"], "publicServices":["ptr"]},
+            "archive": {"services":["local","ptr"], "publicServices":["ptr","other","ptr"]},
+            "post tags": {"services":null, "publicServices":["ptr"]}
+        });
+        let mut rules: std::collections::BTreeMap<String, TagRule> = serde_json::from_value(old).unwrap();
+        normalize_tag_rules(&mut rules);
+        assert!(rules["creator"].public_services.is_empty());
+        assert_eq!(rules["creator"].services.as_ref().unwrap(), &["local", "ptr"]);
+        assert!(rules["password"].public_services.is_empty());
+        assert_eq!(rules["archive"].public_services, vec!["ptr"]);
+        rules.get_mut("archive").unwrap().namespace = Some("bundle".into());
+        normalize_tag_rules(&mut rules);
+        assert_eq!(rules["archive"].public_services, vec!["ptr"]);
+        assert!(!rules.contains_key("post tags"));
+        assert!(serde_json::to_value(&rules).unwrap()["creator"].get("publicServices").is_none());
+    }
 
     #[test]
     fn normalizes_settings() {

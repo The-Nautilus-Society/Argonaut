@@ -117,6 +117,12 @@ jobs:
           cargo test --locked url_sync_survives_tag_and_url_class_failures_and_repair_never_imports
           cargo test --locked sends_files_and_metadata
           cargo test --locked association_urls_exclude_private_and_expiring_download_links
+      - name: Test explicit public tag consent and migration
+        working-directory: src-tauri
+        run: |
+          cargo test --locked public_tag_routing_requires_new_consent_and_known_writable_services
+          cargo test --locked old_tag_rules_stay_private_and_consent_only_applies_to_selected_keys
+          cargo test --locked tags_follow_the_rules
       - name: Test extensionless download and managed shortcut migration
         working-directory: src-tauri
         run: |
