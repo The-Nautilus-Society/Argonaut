@@ -44,6 +44,8 @@ export interface ViewerItem {
   skipped?: boolean;
   /** Hydrus has the file; hydrusOnly: only Hydrus has it. */
   inHydrus?: boolean;
+  /** Cached filename match, not a Hydrus membership claim. */
+  mappedHydrus?: boolean;
   hydrusOnly?: boolean;
   /** Only Hydrus has it and it can't be read now: shown from the site instead. */
   unreachable?: boolean;
@@ -877,12 +879,12 @@ function Viewer({ items, index, onIndex, onClose, onTagSearch, onPrevPost, onNex
               Hydrus · not reachable right now
             </span>
           ) : f.hydrusOnly ? (
-            <span className="badge ok" title="Read from Hydrus's storage">
-              Hydrus
+            <span className="badge ok" title={f.mappedHydrus && !f.inHydrus ? "Read from mapped storage; filename match only, Hydrus membership unconfirmed" : "Read from Hydrus's storage"}>
+              {f.mappedHydrus && !f.inHydrus ? "Mapped storage" : "Hydrus"}
             </span>
           ) : f.localId != null || f.dest ? (
-            <span className="badge ok" title={f.inHydrus ? "Also in Hydrus" : undefined}>
-              {f.inHydrus ? "local · Hydrus" : "local"}
+            <span className="badge ok" title={f.inHydrus ? "Also in Hydrus" : f.mappedHydrus ? "Cached filename match in mapped Hydrus storage" : undefined}>
+              {f.inHydrus ? "local · Hydrus" : f.mappedHydrus ? "local · mapped" : "local"}
             </span>
           ) : (
             <span className="badge">streaming</span>

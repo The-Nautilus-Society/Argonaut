@@ -460,7 +460,7 @@ pub fn hydrus_copy_on(
     {
         return Some(Some(p.to_string_lossy().into_owned()));
     }
-    known_in_hydrus_on(conn, clients, sha256).then_some(None)
+    known_in_hydrus_on(conn, clients, sha256).then(|| mapped_copy_on(conn, clients, sha256))
 }
 
 /// A library file's copy in any Hydrus client (first in settings order),

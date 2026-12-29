@@ -1683,11 +1683,11 @@ function HydrusClientRow({
           <button className="btn" onClick={() => void rebuild()} title="Find Hydrus's storage folders again (after moving them)">
             Rebuild folder map
           </button>
-          <button className="btn" disabled={busy === "mapped"} onClick={async () => {
+          <button className="btn" disabled={!!busy} onClick={async () => {
             setBusy("mapped");
             try {
               const r = await api.hydrusMatchMappedFiles(c.id);
-              notify(`${c.name}: ${r.matched.toLocaleString()} filename matches / ${r.checked.toLocaleString()} checked; ${r.unavailable.toLocaleString()} unavailable. No API confirmation or files changed.`);
+              notify(`${c.name}: ${r.matched.toLocaleString()} filename matches / ${r.checked.toLocaleString()} checked; ${r.unavailable.toLocaleString()} unavailable. No API requests or media files changed.`);
             } catch (e) {
               notify(String(e), "err");
             } finally {
@@ -1713,7 +1713,7 @@ function HydrusClientRow({
           </button>
           <button
             className="btn"
-            disabled={busy === "find"}
+            disabled={!!busy}
             title="Look up the files of posts The Argonaut knows but hasn't downloaded (by hash, else by URL). Ones Hydrus has already, e.g. from its own downloaders, count as downloaded and won't be fetched."
             onClick={async () => {
               setBusy("find");

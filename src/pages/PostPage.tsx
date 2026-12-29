@@ -754,7 +754,7 @@ export function PostPage() {
     return l && l.unreachable
       ? { src: f.url, name: f.name, kind: viewKind(f.kind, f.name), thumbhash: f.thumbhash, skipped: skip, inHydrus: true, hydrusOnly: true, unreachable: true }
       : l
-      ? { src: localSrc(l.id), name: l.quality ? l.name : f.name, kind: viewKind(f.kind, f.name), thumbhash: f.thumbhash, localId: l.id, dest: l.dest, quality: l.quality, skipped: skip, inHydrus: l.inHydrus, hydrusOnly: l.hydrusOnly }
+      ? { src: localSrc(l.id), name: l.quality ? l.name : f.name, kind: viewKind(f.kind, f.name), thumbhash: f.thumbhash, localId: l.id, dest: l.dest, quality: l.quality, skipped: skip, inHydrus: l.inHydrus, mappedHydrus: l.mappedHydrus, hydrusOnly: l.hydrusOnly }
       : { src: f.url, name: f.name, kind: viewKind(f.kind, f.name), thumbhash: f.thumbhash, skipped: skip, alternates: f.alternates, origin: { ...((p as MergedPostDetail | undefined)?.fileSources?.[f.url] ?? currentSource), sha256: f.sha256 } };
   }
   // A file tile: pictures, videos and audio open in the viewer; anything

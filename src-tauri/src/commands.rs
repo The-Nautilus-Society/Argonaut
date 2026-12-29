@@ -713,7 +713,9 @@ pub async fn open_local_file(app: tauri::AppHandle<crate::core::Rt>, core: S<'_>
     use tauri_plugin_opener::OpenerExt;
     let core = core.inner().clone();
     let dest = tauri::async_runtime::spawn_blocking(move || -> Result<_> {
-        let dest = crate::media::dest_for_id(&core, id).ok_or(crate::error::Error::NotFound)?;
+        let dest = crate::media::dest_for_id(&core, id)
+            .or_else(|| crate::hydrus_store::library_file_in_hydrus(&core, id))
+            .ok_or(crate::error::Error::NotFound)?;
         crate::safe_open::validate_attachment(std::path::Path::new(&dest))?;
         Ok(dest)
     })
