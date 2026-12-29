@@ -129,6 +129,7 @@ async fn bounded(lookup: impl FnOnce() -> Option<PathBuf> + Send + 'static) -> O
 }
 
 pub(crate) async fn preferred(core: &Arc<Core>, key: String) -> Option<String> {
+    if !core.settings().hydrus.prefer_thumbnails { return None; }
     let core = core.clone();
     bounded(move || if valid_sha(&key) {
         preferred_for_hash(&core, &key)
@@ -204,7 +205,8 @@ fn redundant(core: &Core, sha: &str) -> Option<(PathBuf, u64)> {
     drop(conn);
     let resolved = path.canonicalize().ok()?;
     if rows.is_empty() || !rows.iter().all(|(dest, name, saved)| {
-        *saved && Path::new(dest).is_file() && Path::new(dest).canonicalize().is_ok_and(|p| p != resolved) && matches!(
+        *saved && Path::new(dest).is_file() && std::fs::File::open(dest).is_ok_and(|f| f.metadata().is_ok_and(|m| m.is_file() && m.len() > 0))
+            && Path::new(dest).canonicalize().is_ok_and(|p| p != resolved) && matches!(
             crate::sites::MediaKind::from_name(name), crate::sites::MediaKind::Image | crate::sites::MediaKind::Video)
     }) { return None; }
     Some((path, meta.len()))
@@ -226,6 +228,18 @@ pub fn process(core: &Core, client_id: &str, reclaim: bool) -> Result<Report> {
     }
     let client = settings.clients.into_iter().find(|c| c.id == client_id).ok_or(Error::NotFound)?;
     let roots = roots_for(core, &client, None);
+    if roots.is_empty() { return Err(Error::other("Save a Hydrus storage root before processing thumbnails")); }
+    // Legacy/provider inputs may have noncanonical SHA spelling. Preserve
+    // their shared fallback cache instead of inferring all references are
+    // covered by a binary-index lookup. Keep this exceptional set bounded.
+    let ambiguous = {
+        let conn = core.db.conn()?;
+        let mut st = conn.prepare_cached(
+            "SELECT DISTINCT lower(sha256) FROM library_files WHERE length(sha256)=64 AND sha256 != lower(sha256) LIMIT 4097"
+        )?;
+        let values = st.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<HashSet<_>>>()?;
+        (values.len() <= 4096).then_some(values)
+    };
     let total: u64 = core.db.conn()?.query_row(
         "SELECT count(DISTINCT sha256) FROM library_files WHERE sha256 IS NOT NULL AND length(sha256)=64", [], |r| r.get(0),
     )?;
@@ -253,7 +267,7 @@ pub fn process(core: &Core, client_id: &str, reclaim: bool) -> Result<Report> {
             if let Some(hydrus) = find(&available, &sha) {
                 report.matched += 1;
                 // Lowercase exact SHA is the managed cache's canonical name.
-                if sha == sha.to_ascii_lowercase() {
+                if sha == sha.to_ascii_lowercase() && ambiguous.as_ref().is_some_and(|set| !set.contains(&sha)) {
                     if let Some((path, bytes)) = redundant(core, &sha) {
                         report.reclaimable += 1;
                         report.bytes += bytes;
@@ -361,6 +375,25 @@ mod tests {
         }
         let report = process(&core, "offline", false).unwrap();
         assert_eq!((report.checked, report.matched, report.reclaimable, report.removed), (1, 1, 1, 0));
+        assert!(cache.is_file());
+        // Never reclaim a shared archive fallback, or one shared with a
+        // legacy noncanonical library identity.
+        {
+            let conn = core.db.conn().unwrap();
+            conn.execute("INSERT INTO archive_files(archive_id,rel_path,size,sha256) VALUES(99,'member.png',1,?1)", [&sha]).unwrap();
+        }
+        assert_eq!(process(&core, "offline", true).unwrap().removed, 0);
+        {
+            let conn = core.db.conn().unwrap();
+            conn.execute("DELETE FROM archive_files WHERE archive_id=99", []).unwrap();
+            conn.execute(
+                "INSERT INTO library_files(id,site,service,creator_id,post_id,url,dest,name,sha256,completed_at)
+                 VALUES (8,'kemono','patreon','1','2','gone','/gone/missing.png','missing.png',?1,0)",
+                [sha.to_ascii_uppercase()],
+            ).unwrap();
+        }
+        assert_eq!(process(&core, "offline", true).unwrap().removed, 0);
+        core.db.conn().unwrap().execute("DELETE FROM library_files WHERE id=8", []).unwrap();
         assert!(cache.is_file());
         let report = process(&core, "offline", true).unwrap();
         assert_eq!((report.removed, report.failed), (1, 0));
