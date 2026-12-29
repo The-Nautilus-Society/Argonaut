@@ -240,9 +240,10 @@ pub fn process(core: &Core, client_id: &str, reclaim: bool) -> Result<Report> {
         let values = st.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<HashSet<_>>>()?;
         (values.len() <= 4096).then_some(values)
     };
-    let total: u64 = core.db.conn()?.query_row(
+    let total: i64 = core.db.conn()?.query_row(
         "SELECT count(DISTINCT sha256) FROM library_files WHERE sha256 IS NOT NULL AND length(sha256)=64", [], |r| r.get(0),
     )?;
+    let total = u64::try_from(total).map_err(|_| Error::other("Invalid negative thumbnail count"))?;
     let job = crate::activity::start("hydrus-thumbnails", "Processing Hydrus thumbnails");
     let mut report = Report::default();
     job.progress(0, total);
