@@ -390,7 +390,7 @@ type LibraryCand = (SiteId, String, String, String, i64, Option<String>, Option<
 static LIBRARY_PAGES: parking_lot::Mutex<Vec<(String, String, i64, Vec<LibraryCand>)>> =
     parking_lot::Mutex::new(Vec::new());
 /// The same for an order or filter that needs every post in full.
-static LIBRARY_FULL: parking_lot::Mutex<Vec<(String, (i64, i64, i64, i64), i64, Vec<LibraryPost>)>> =
+static LIBRARY_FULL: parking_lot::Mutex<Vec<(String, (i64, i64, i64, i64, i64), i64, Vec<LibraryPost>)>> =
     parking_lot::Mutex::new(Vec::new());
 
 /// A Downloaded list entry as saved in `library_lists`.
@@ -2262,19 +2262,33 @@ impl Core {
         if !std::path::Path::new(&dest).is_file() {
             return Ok(false);
         }
-        for vol in crate::extract::volumes(std::path::Path::new(&dest)) {
-            let v = vol.to_string_lossy().into_owned();
-            let shared: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM library_files WHERE dest=?1 AND NOT
-                    (site=?2 AND service=?3 AND creator_id=?4 AND post_id=?5))",
-                params![v,site,service,creator_id,post_id], |r| r.get(0),
+        // In particular, do not break an old-style split RAR set by deleting
+        // one unshared part while a different part is shared by another post.
+        // A volume inferred from its filename is not permission to delete an
+        // untracked file. Inspect the full set before removing anything; the
+        // caller holds the content-save lock so a download cannot add an alias.
+        let volumes = crate::extract::volumes(std::path::Path::new(&dest));
+        for vol in &volumes {
+            let v = vol.to_string_lossy();
+            let (owned, shared): (bool, bool) = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM library_files WHERE dest=?1
+                      AND site=?2 AND service=?3 AND creator_id=?4 AND post_id=?5),
+                    (SELECT COUNT(*) FROM library_files WHERE dest=?1 COLLATE NOCASE)>1",
+                params![v,site,service,creator_id,post_id], |r| Ok((r.get(0)?,r.get(1)?)),
             )?;
-            if shared { continue; }
+            if !owned || shared || !std::fs::symlink_metadata(vol).is_ok_and(|m| m.is_file()) {
+                return Ok(false);
+            }
+        }
+        let mut all_removed = true;
+        for vol in volumes {
+            let v = vol.to_string_lossy();
             match std::fs::remove_file(&vol) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => {
                     log::warn!("could not delete extracted archive {v}: {e}");
+                    all_removed = false;
                     continue;
                 }
             }
@@ -2285,7 +2299,7 @@ impl Core {
             )?;
             log::info!("deleted {v} after extracting it to {folder}");
         }
-        Ok(true)
+        Ok(all_removed)
     }
 
     /// Archive name -> the password that opened it, for a post's archives.
@@ -2964,10 +2978,13 @@ impl Core {
         let size = meta.len() as i64;
         let shown = std::path::Path::new(existing).file_name()
             .map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| existing.to_string());
-        let (post_id, saved_name): (String, String) = tx.query_row(
-            "SELECT post_id, name FROM downloads WHERE id = ?1",
-            [download_id], |r| Ok((r.get(0)?, r.get(1)?)),
+        let (post_id, saved_name, sha): (String, String, String) = tx.query_row(
+            "SELECT post_id, name, sha256 FROM downloads WHERE id = ?1",
+            [download_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
+        if crate::download::path_hash_conflict(&tx, existing, &sha)? {
+            return Err(Error::other("The shared destination already has a conflicting saved hash"));
+        }
         let corrected_name = crate::boorus::resolved_saved_name(&post_id, &saved_name, existing)
             .or_else(|| crate::media::resolved_image_name(&saved_name, std::path::Path::new(existing)));
         tx.execute(
@@ -3539,9 +3556,9 @@ impl Core {
             return Err(Error::NotFound);
         };
         let shared: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM library_files WHERE dest = ?1 AND NOT
+            &format!("SELECT EXISTS(SELECT 1 FROM library_files WHERE dest = ?1 COLLATE {path_collation} AND NOT
                (site = ?2 AND service = ?3 AND creator_id = ?4 AND post_id = ?5
-                AND (id = ?6 OR (?8 AND (url = ?7 OR COALESCE(original_url = ?7, 0))))))",
+                AND (id = ?6 OR (?8 AND (url = ?7 OR COALESCE(original_url = ?7, 0))))))", path_collation=crate::download::PATH_COLLATION),
             params![dest, site, service, creator_id, post_id, id, url, remember],
             |r| r.get(0),
         )?;
@@ -3983,13 +4000,33 @@ impl Core {
         if found.is_empty() {
             return Ok(0);
         }
-        let tx = conn.transaction()?;
+        // ondisk::find has calculated actual local hashes before acquiring
+        // SQLite's write lock. A name-only match does not confirm the source.
+        let tx = conn.write_transaction()?;
         let mut verified = 0;
+        let mut adopted = 0;
         for (_, f) in &candidates {
-            let Some((path, len)) = found.get(&f.url) else {
+            let Some((path, len, sha, md5)) = found.get(&f.url) else { continue };
+            // Another finishing download or importer may have claimed this
+            // path since the folder was inspected. Do not relabel its bytes.
+            if tx.query_row(
+                &format!("SELECT EXISTS(SELECT 1 FROM library_files WHERE dest=?1 COLLATE {path_collation}
+                    UNION ALL SELECT 1 FROM downloads WHERE dest=?1 COLLATE {path_collation} AND status='active')", path_collation=crate::download::PATH_COLLATION),
+                [path.to_string_lossy()], |r| r.get::<_,bool>(0),
+            )? {
                 continue;
-            };
-            // ondisk::find checked the actual bytes if a checksum was provided.
+            }
+            // A previously verified missing file has an expected identity.
+            // A name-only recovered candidate cannot overwrite that baseline.
+            if f.sha256.is_none() && f.md5.is_none() && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM library_files
+                   WHERE site=?1 AND service=?2 AND creator_id=?3 AND post_id=?4 AND url=?5
+                     AND sha256 IS NOT NULL AND sha256 <> ?6 COLLATE NOCASE)",
+                params![post.site.as_str(),post.service,post.creator_id,post.id,f.url,sha],
+                |r|r.get::<_,bool>(0),
+            )? {
+                continue;
+            }
             if f.sha256.is_some() || f.md5.is_some() {
                 verified += 1;
             }
@@ -3998,27 +4035,29 @@ impl Core {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                  ON CONFLICT(site, service, creator_id, post_id, url) DO UPDATE SET
                    dest = excluded.dest, size = excluded.size, completed_at = excluded.completed_at,
-                   sha256 = COALESCE(excluded.sha256, sha256), missing_at = NULL, checked_at = excluded.completed_at",
+                   sha256 = excluded.sha256, md5 = excluded.md5, missing_at = NULL, checked_at = excluded.completed_at",
                 params![
                     post.site.as_str(), post.service, post.creator_id, post.id, f.url,
-                    path.to_string_lossy(), f.name, f.sha256, len, now(), f.md5, f.uploaded,
+                    path.to_string_lossy(), f.name, sha, len, now(), md5, f.uploaded,
                 ],
             )?;
             tx.execute(
-                "UPDATE downloads SET status = 'done', error = NULL, done_bytes = ?6, total_bytes = ?6, updated_at = ?7
+                "UPDATE downloads SET status = 'done', error = NULL, done_bytes = ?6, total_bytes = ?6, updated_at = ?7,
+                   sha256=?8, md5=?9
                  WHERE site = ?1 AND service = ?2 AND creator_id = ?3 AND post_id = ?4 AND url = ?5
                    AND status != 'active'",
-                params![post.site.as_str(), post.service, post.creator_id, post.id, f.url, len, now()],
+                params![post.site.as_str(), post.service, post.creator_id, post.id, f.url, len, now(), sha, md5],
             )?;
+            adopted += 1;
         }
         tx.commit()?;
         log::info!(
-            "post {}: reused {} existing file(s); {verified} verified against an expected checksum",
-            post.id, found.len(),
+            "post {}: reused {adopted} existing file(s); {verified} verified against an expected checksum",
+            post.id,
         );
         self.hydrus.push_wake.notify_one();
         let _ = self.app.emit("downloads-changed", ());
-        Ok(found.len())
+        Ok(adopted)
     }
 
     pub(crate) fn enqueue_post_files(
@@ -4143,25 +4182,30 @@ impl Core {
                  WHERE dest = ?1 AND status IN ('failed', 'paused', 'done')",
             )?;
             let mut old_external = tx.prepare_cached(
-                "SELECT url FROM downloads WHERE dest = ?1 AND site = ?2 AND service = ?3
-                    AND creator_id = ?4 AND post_id = ?5 AND status = 'failed'
-                    AND revision IS NULL AND quality IS NULL",
+                "SELECT id,url FROM downloads WHERE dest=?1 AND site=?2 AND service=?3
+                 AND creator_id=?4 AND post_id=?5 AND status='failed'
+                 AND revision IS NULL AND quality IS NULL
+                 AND (sha256 IS NULL OR ?6 IS NULL OR sha256=?6 COLLATE NOCASE)
+                 AND (md5 IS NULL OR ?7 IS NULL OR md5=?7 COLLATE NOCASE)",
             )?;
             let mut refresh_external = tx.prepare_cached(
-                "UPDATE downloads SET url = ?2, name = ?3, sha256 = ?4, total_bytes = ?5,
-                    md5 = ?6, uploaded = ?7, fallbacks = ?8, done_bytes = 0
-                 WHERE dest = ?1",
+                "UPDATE downloads SET url=?2,name=?3,sha256=?4,total_bytes=?5,
+                    md5=?6,uploaded=?7,fallbacks=?8,done_bytes=0
+                 WHERE id=?1 AND status='failed'",
             )?;
             let mut exact = tx.prepare_cached(
                 "SELECT dest FROM downloads WHERE site = ?1 AND service = ?2 AND creator_id = ?3
                    AND post_id = ?4 AND url = ?5 AND quality IS ?6 AND revision IS NULL
                    AND (sha256 IS NULL OR ?7 IS NULL OR sha256 = ?7 COLLATE NOCASE)
+                   AND (md5 IS NULL OR ?8 IS NULL OR md5 = ?8 COLLATE NOCASE)
                  ORDER BY id DESC LIMIT 1",
             )?;
             let mut conflicting = tx.prepare_cached(
-                "SELECT 1 FROM downloads WHERE dest = ?1
+                &format!("SELECT 1 FROM downloads WHERE dest = ?1 COLLATE {path_collation}
                  AND (site != ?2 OR service != ?3 OR creator_id != ?4 OR post_id != ?5
-                    OR (sha256 IS NOT NULL AND ?6 IS NOT NULL AND sha256 != ?6 COLLATE NOCASE))",
+                    OR (sha256 IS NOT NULL AND ?6 IS NOT NULL AND sha256 != ?6 COLLATE NOCASE)
+                    OR url != ?7 OR quality IS NOT ?8 OR revision IS NOT NULL
+                    OR (md5 IS NOT NULL AND ?9 IS NOT NULL AND md5 != ?9 COLLATE NOCASE))", path_collation=crate::download::PATH_COLLATION),
             )?;
             let mut full_twin = tx.prepare_cached(
                 "SELECT 1 FROM library_files WHERE service = ?1 AND post_id = ?2 AND missing_at IS NULL
@@ -4206,9 +4250,22 @@ impl Core {
                 }
                 let mut preserve = preview || extract_after;
                 let exact_dest: Option<String> = exact.query_row(
-                    params![post.site.as_str(), post.service, post.creator_id, post.id, f.url, quality, f.sha256],
+                    params![post.site.as_str(), post.service, post.creator_id, post.id, f.url, quality, f.sha256, f.md5],
                     |r| r.get(0),
                 ).optional()?;
+                // A stale failed external link can be refreshed only when
+                // the old attachment is no longer listed and its known hashes
+                // do not contradict the replacement. Never collapse two
+                // distinct attachments that are still in the same post.
+                let refresh = if exact_dest.is_none() && !extract_after && !preview
+                    && crate::external::detect(&f.url).is_some() && !dest.exists() {
+                    old_external.query_row(params![dest.to_string_lossy(),post.site.as_str(),post.service,
+                        post.creator_id,post.id,f.sha256,f.md5], |r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?)))
+                        .optional()?.filter(|(id,url)| url!=&f.url && crate::external::detect(url).is_some()
+                            && !self.active.lock().contains_key(id)
+                            && !post.files.iter().any(|other| other.url==*url))
+                        .map(|(id,_)|id)
+                } else { None };
                 if let Some(existing) = exact_dest {
                     // Never add extraction intent to an existing job. Bulk
                     // downloads can still use their normal retry behavior.
@@ -4216,8 +4273,8 @@ impl Core {
                     extract_after = false;
                     preserve = preview;
                     dest = std::path::PathBuf::from(existing);
-                } else if extract_after || conflicting.exists(params![dest.to_string_lossy(), post.site.as_str(),
-                    post.service, post.creator_id, post.id, f.sha256])?
+                } else if extract_after || (refresh.is_none() && conflicting.exists(params![dest.to_string_lossy(), post.site.as_str(),
+                    post.service, post.creator_id, post.id, f.sha256, f.url, quality, f.md5])?)
                 {
                     dest = crate::download::verified_sibling(&tx, &dest)?;
                     preserve = true;
@@ -4254,24 +4311,16 @@ impl Core {
                     }
                     added += 1;
                 } else if !extract_after {
-                    if crate::external::detect(&f.url).is_some() {
-                        let old: Option<String> = old_external.query_row(
-                            params![dest_s, post.site.as_str(), post.service, post.creator_id, post.id],
-                            |r| r.get(0),
-                        ).optional()?;
-                        if old.is_some_and(|url| url != f.url && crate::external::detect(&url).is_some()) {
-                            // A new share may hold different bytes. Do not append
-                            // them to a partial transfer from the old link.
-                            match std::fs::remove_file(crate::download::part_path(&dest)) {
-                                Ok(()) => {}
-                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                                Err(e) => return Err(e.into()),
-                            }
-                            refresh_external.execute(params![
-                                dest_s, f.url, f.name, f.sha256, f.size, f.md5, f.uploaded,
-                                (!f.alternates.is_empty()).then(|| serde_json::to_string(&f.alternates).unwrap_or_default()),
-                            ])?;
+                    if let Some(id)=refresh {
+                        // Never append the bytes of a new share to an old
+                        // partial transfer.
+                        match std::fs::remove_file(crate::download::part_path(&dest)) {
+                            Ok(()) => {}
+                            Err(e) if e.kind()==std::io::ErrorKind::NotFound => {}
+                            Err(e) => return Err(e.into()),
                         }
+                        refresh_external.execute(params![id,f.url,f.name,f.sha256,f.size,f.md5,f.uploaded,
+                            (!f.alternates.is_empty()).then(||serde_json::to_string(&f.alternates).unwrap_or_default())])?;
                     }
                     added += requeue.execute(params![dest_s, priority, now(), f.sha256, f.md5])?;
                 }
@@ -5274,7 +5323,7 @@ impl Core {
                 .collect::<std::result::Result<_, _>>()?;
             for (id, dest) in old {
                 let shared: bool = conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM library_files WHERE dest=?1 AND id<>?2)",
+                    &format!("SELECT EXISTS(SELECT 1 FROM library_files WHERE dest=?1 COLLATE {path_collation} AND id<>?2)", path_collation=crate::download::PATH_COLLATION),
                     params![dest,id], |r| r.get(0),
                 )?;
                 if !shared { let _ = std::fs::remove_file(&dest); }
@@ -5737,11 +5786,12 @@ impl Core {
         // Scrolling asks for one page after another: a list of posts in full
         // is kept for a minute, and dropped once a download finishes or a
         // file changes.
-        let version: (i64, i64, i64, i64) = conn.query_row(
-            "SELECT COUNT(*), COALESCE(MAX(id), 0), COALESCE(MAX(completed_at), 0), COALESCE(SUM(missing_at IS NOT NULL), 0)
+        let version: (i64, i64, i64, i64, i64) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(MAX(id), 0), COALESCE(MAX(completed_at), 0),
+                    COALESCE(SUM(missing_at IS NOT NULL), 0), COUNT(sha256)
              FROM library_files",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )?;
         // A booru can learn about a file without a download changing. Give site
         // filters their own version so old cached lists don't hide new matches.
@@ -5755,10 +5805,17 @@ impl Core {
                 )
             })
             .transpose()?;
-        let cache_key = match source_version {
+        let mut cache_key = match source_version {
             Some(version) => format!("{q:?} source-v2 {version:?}"),
             None => format!("{q:?}"),
         };
+        if split_gifs {
+            cache_key.push_str(" booru-file-identity-v1");
+        }
+        // Path/hash changes without a new download can change these groups.
+        // Retain the existing cached paging, but expire booru groups within
+        // a minute even when the library counts have not changed.
+        let oldest_list = if split_gifs { crate::db::now() - 60 } else { i64::MIN };
         // The sorted list (without the posts in full) reads the library's
         // files and posts and the downloads: kept, also in the database,
         // until any of them changes.
@@ -5790,15 +5847,15 @@ impl Core {
                 LIBRARY_PAGES
                     .lock()
                     .iter()
-                    .find(|c| c.0 == cache_key && c.1 == list_sig)
+                    .find(|c| c.0 == cache_key && c.1 == list_sig && c.2 >= oldest_list)
                     .map(|c| c.3.clone())
             })
             .flatten();
         if kept.is_none() && !full {
             let saved: Option<String> = conn
                 .query_row(
-                    "SELECT list FROM library_lists WHERE query = ?1 AND sig = ?2",
-                    params![cache_key, list_sig],
+                    "SELECT list FROM library_lists WHERE query = ?1 AND sig = ?2 AND saved_at >= ?3",
+                    params![cache_key, list_sig, oldest_list],
                     |r| r.get(0),
                 )
                 .optional()?;
@@ -5830,6 +5887,52 @@ impl Core {
                 items,
             });
         }
+        let file_keys = |cands: &[LibraryCand]| -> Result<Vec<Option<(bool, String)>>> {
+            let mut st = conn.prepare_cached(
+                "SELECT dest, sha256 FROM library_files
+                 WHERE site = ?1 AND service = ?2 AND creator_id = ?3 AND post_id = ?4
+                   AND missing_at IS NULL AND extracted_to IS NULL ORDER BY id LIMIT 1"
+            )?;
+            let mut at_path = conn.prepare_cached(
+                "SELECT DISTINCT sha256 FROM library_files WHERE dest = ?1
+                 AND missing_at IS NULL AND extracted_to IS NULL"
+            )?;
+            let mut paths = HashMap::<String, HashSet<String>>::new();
+            let mut identities = Vec::with_capacity(cands.len());
+            for c in cands {
+                let file = st.query_row(params![c.0.as_str(), c.1, c.2, c.3], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+                }).optional()?;
+                let Some((path, sha)) = file else { identities.push(None); continue };
+                if let Some(sha) = crate::boorus::library_sha256(sha.as_deref()) {
+                    // Two conflicting recorded hashes at one path never
+                    // collapse into one card.
+                    identities.push(Some((true, sha)));
+                    continue;
+                }
+                if path.is_empty() {
+                    identities.push(None);
+                    continue;
+                }
+                // A hashless alias may inherit the unique hash from any
+                // library record at its exact path, even outside the board
+                // filter. Ambiguous paths do not prove an alias at all.
+                let hashes = match paths.entry(path.clone()) {
+                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        let hashes = at_path.query_map([&path], |r| r.get::<_, Option<String>>(0))?
+                            .filter_map(|r| crate::boorus::library_sha256(r.ok().flatten().as_deref())).collect();
+                        e.insert(hashes)
+                    }
+                };
+                identities.push(match hashes.len() {
+                    0 => Some((false, path)),
+                    1 => hashes.iter().next().cloned().map(|s| (true, s)),
+                    _ => None,
+                });
+            }
+            Ok(identities)
+        };
         let cands = match kept {
             Some(c) => c,
             None => {
@@ -5842,14 +5945,16 @@ impl Core {
                    AND (?2 IS NULL OR l.post_id LIKE ?2 OR (
                        l.post_id LIKE 'booru-%' AND l.missing_at IS NULL AND (
                            EXISTS (SELECT 1 FROM booru_posts bp
-                                   WHERE bp.booru = ?4 AND bp.md5 = lower(l.md5))
+                                   WHERE bp.booru = ?4 AND bp.md5 = lower(l.md5)
+                                     AND (bp.sha256 IS NULL OR l.sha256 IS NULL OR bp.sha256 = lower(l.sha256)))
                            OR EXISTS (SELECT 1 FROM booru_posts bp
                                       WHERE bp.booru = ?4 AND bp.sha256 = lower(l.sha256))
                        )
                        AND NOT EXISTS (
                            SELECT 1 FROM library_files direct
                            WHERE direct.missing_at IS NULL AND direct.post_id LIKE ?2
-                             AND (direct.md5 = lower(l.md5) OR direct.sha256 = lower(l.sha256))
+                             AND length(l.sha256) = 64 AND l.sha256 NOT GLOB '*[^0-9a-fA-F]*'
+                             AND direct.sha256 = lower(l.sha256)
                        )
                    ))
                    AND (?3 = '' OR (?3 = 'no' AND l.post_id NOT LIKE 'booru-%') OR (?3 = 'only' AND l.post_id LIKE 'booru-%'))
@@ -5935,7 +6040,14 @@ impl Core {
                 };
                 let o = if q.asc { o } else { o.reverse() };
                 o.then_with(|| b.4.cmp(&a.4))
+                    .then_with(|| a.0.as_str().cmp(b.0.as_str()))
+                    .then_with(|| (&a.1, &a.2, &a.3).cmp(&(&b.1, &b.2, &b.3)))
             });
+            if split_gifs {
+                let mut keys = file_keys(&cands)?.into_iter();
+                let mut seen = HashSet::new();
+                cands.retain(|_| keys.next().flatten().is_none_or(|key| seen.insert(key)));
+            }
             keep_library_list(&mut LIBRARY_PAGES.lock(), (cache_key.clone(), list_sig.clone(), crate::db::now(), cands.clone()), 6);
             let saved: Vec<SavedCand> = cands.iter().map(Into::into).collect();
             if let Ok(list) = serde_json::to_string(&saved) {
@@ -5956,7 +6068,7 @@ impl Core {
             }
         };
         let build = |(site, service, cid, pid, last, title, cname, state): (SiteId, String, String, String, i64, Option<String>, Option<String>, PostDownloadState)|
-         -> Result<Option<(LibraryPost, i64, Option<i64>)>> {
+         -> Result<Option<(LibraryPost, i64, Option<i64>, String)>> {
             let local = self.library_for_post(&conn, site, &service, &cid, &pid)?;
             match q.hydrus.as_str() {
                 "in" if !local.iter().any(|l| l.in_hydrus) => return Ok(None),
@@ -6024,36 +6136,44 @@ impl Core {
                 if mismatch_search && !mismatch { return Ok(None); }
                 if mismatch { post.tags.push(crate::boorus::HASH_MISMATCH_TAG.into()); }
             }
+            let mut hay = String::new();
             if !words.is_empty() {
-                let hay = format!(
+                let direct_board = booru.as_ref().is_none_or(|b| booru_key.is_none_or(|key| b.booru.key() == key));
+                // A board filter must not use tags or source IDs from another
+                // board, even when the known file was first saved there.
+                hay = format!(
                     "{}\n{}\n{}\n{}\n{}",
-                    post.title,
+                    if direct_board { post.title.as_str() } else { "" },
                     post.text,
-                    post.tags.join(" "),
+                    if direct_board { post.tags.join(" ") } else { String::new() },
                     post.creator_name.as_deref().unwrap_or(""),
-                    post.id
-                )
-                .to_lowercase();
-                let mut hay = hay;
-                if let Some(key) = booru_key.filter(|_| !words.iter().all(|w| hay.contains(w.as_str()))) {
+                    if direct_board { post.id.as_str() } else { "" }
+                ).to_lowercase();
+                if split_gifs && !words.iter().all(|w| hay.contains(w.as_str())) {
+                    // Include indexed links/tags for this saved file as well
+                    // as its explicit download alias. MD5 is used only for
+                    // the existing metadata lookup, never card identity.
                     let mut st = conn.prepare_cached(
-                        "SELECT (SELECT tags FROM booru_post_tags_read t WHERE t.booru = bp.booru AND t.post_id = bp.post_id) FROM library_files l
-                         JOIN booru_posts bp ON bp.booru = ?5
-                           AND (bp.md5 = lower(l.md5) OR bp.sha256 = lower(l.sha256))
+                        "SELECT bp.booru, bp.post_id, (SELECT tags FROM booru_post_tags_read t WHERE t.booru = bp.booru AND t.post_id = bp.post_id)
+                         FROM library_files l JOIN booru_posts bp
+                         ON ((bp.md5 = lower(l.md5) AND (bp.sha256 IS NULL OR l.sha256 IS NULL OR bp.sha256 = lower(l.sha256)))
+                              OR bp.sha256 = lower(l.sha256))
                          WHERE l.site = ?1 AND l.service = ?2 AND l.creator_id = ?3
-                           AND l.post_id = ?4 AND l.missing_at IS NULL",
+                           AND l.post_id = ?4 AND l.missing_at IS NULL
+                           AND (?5 IS NULL OR bp.booru = ?5)"
                     )?;
-                    let tags = st.query_map(params![site.as_str(), service, cid, pid, key], |r| {
-                        r.get::<_, Option<String>>(0)
+                    let linked = st.query_map(params![site.as_str(), service, cid, pid, booru_key], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?))
                     })?;
-                    for tags in tags {
-                        if let Some(tags) = tags?.and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok()) {
+                    for link in linked {
+                        let (board, id, tags) = link?;
+                        hay.push_str(&format!("\n{board} {id}").to_lowercase());
+                        if let Some(tags) = tags.and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok()) {
                             hay.push('\n');
                             hay.push_str(&tags.join(" ").to_lowercase());
                         }
                     }
-                }
-                if !words.iter().all(|w| hay.contains(w.as_str())) {
+                } else if !split_gifs && !words.iter().all(|w| hay.contains(w.as_str())) {
                     return Ok(None);
                 }
             }
@@ -6075,6 +6195,7 @@ impl Core {
                 },
                 done,
                 longest,
+                hay,
             )))
                 };
         if !full {
@@ -6082,7 +6203,7 @@ impl Core {
             let total = cands.len() as i64;
             let mut items = Vec::new();
             for c in cands.into_iter().skip(offset.max(0) as usize).take(limit.max(0) as usize) {
-                if let Some((p, _, _)) = build(c)? {
+                if let Some((p, _, _, _)) = build(c)? {
                     items.push(p);
                 }
             }
@@ -6094,10 +6215,11 @@ impl Core {
                 items,
             });
         }
-        let mut found: Vec<(LibraryPost, i64, Option<i64>)> = Vec::new();
-        for c in cands {
-            if let Some(f) = build(c)? {
-                found.push(f);
+        let keys = if split_gifs { file_keys(&cands)? } else { vec![None; cands.len()] };
+        let mut found = Vec::new();
+        for (c, key) in cands.into_iter().zip(keys) {
+            if let Some((p, done, longest, hay)) = build(c)? {
+                found.push((p, done, longest, hay, key));
             }
         }
         // Newest/largest first, unless ascending. Unknown durations go last
@@ -6117,8 +6239,39 @@ impl Core {
             };
             let o = if q.asc { o } else { o.reverse() };
             o.then_with(|| b.0.last_download.cmp(&a.0.last_download))
+                .then_with(|| a.0.post.site.as_str().cmp(b.0.post.site.as_str()))
+                .then_with(|| (&a.0.post.service, &a.0.post.creator_id, &a.0.post.id)
+                    .cmp(&(&b.0.post.service, &b.0.post.creator_id, &b.0.post.id)))
         });
-        let all: Vec<LibraryPost> = found.into_iter().map(|f| f.0).collect();
+        let all: Vec<LibraryPost> = if split_gifs {
+            let mut positions = HashMap::new();
+            let mut files: Vec<(LibraryPost, String)> = Vec::new();
+            for (p, _, _, hay, key) in found {
+                if let Some(key) = key {
+                    if let Some(&i) = positions.get(&key) {
+                        let kept: &mut (LibraryPost, String) = &mut files[i];
+                        if !hay.is_empty() {
+                            kept.1.push('\n');
+                            kept.1.push_str(&hay);
+                        }
+                        kept.0.post.tags.extend(p.post.tags);
+                        continue;
+                    }
+                    positions.insert(key, files.len());
+                }
+                files.push((p, hay));
+            }
+            // Group after non-text filters and sort, but before text matching
+            // and pagination: every word can match a different saved alias.
+            files.into_iter().filter_map(|(mut p, hay)| {
+                if !words.iter().all(|w| hay.contains(w.as_str())) { return None; }
+                p.post.tags.sort();
+                p.post.tags.dedup();
+                Some(p)
+            }).collect()
+        } else {
+            found.into_iter().map(|f| f.0).collect()
+        };
         let total = all.len() as i64;
         let items: Vec<LibraryPost> = all.iter().skip(offset.max(0) as usize).take(limit.max(0) as usize).cloned().collect();
         if !mismatch_search {
@@ -8314,6 +8467,136 @@ mod favorites_tests {
         assert_eq!(lib.dest, "already-saved.mp4");
         let stored: String = db.conn().unwrap().query_row("SELECT name FROM library_files WHERE id = 1", [], |r| r.get(0)).unwrap();
         assert_eq!(stored, "912.bin"); // Old rows work without a migration or file access.
+    }
+
+    #[test]
+    fn downloaded_booru_cards_group_verified_files_and_keep_aliases() {
+        use sha2::{Digest, Sha256};
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tauri::test::mock_app();
+        let db = Db::open(&tmp.path().join("t.db")).unwrap();
+        let http = Arc::new(Http::new(db.clone()).unwrap());
+        let core = Core::new(app.handle().clone(), db.clone(), http, Settings::default(), crate::storage::Dirs::for_test(tmp.path()));
+        let a = tmp.path().join("a.png");
+        let b = tmp.path().join("b.png");
+        let c = tmp.path().join("c.png");
+        let d = tmp.path().join("d.png");
+        for (path, bytes) in [(&a, b"aaaa"), (&b, b"aaaa"), (&c, b"bbbb"), (&d, b"cccc")] {
+            std::fs::write(path, bytes).unwrap();
+        }
+        let sha_a = hex::encode(Sha256::digest(b"aaaa"));
+        let sha_c = hex::encode(Sha256::digest(b"bbbb"));
+        {
+            let conn = db.conn().unwrap();
+            // One verified file with three source records, including a
+            // hashless path alias and a separately stored exact copy. Two
+            // other same-name/size records must not be merged by MD5 alone.
+            let md5 = "0".repeat(32);
+            for (board, id, path, sha, m, tag, date) in [
+                ("xbooru", "710001", &a, Some(sha_a.as_str()), Some(md5.as_str()), "alpha", 40),
+                ("rule34xyz", "710002", &a, None, None, "beta", 50),
+                ("gelbooru", "710003", &b, Some(sha_a.as_str()), None, "gamma", 45),
+                ("xbooru", "710004", &c, Some(sha_c.as_str()), Some(md5.as_str()), "different", 30),
+                ("xbooru", "710005", &d, None, Some(md5.as_str()), "unknown", 20),
+            ] {
+                let pid = format!("booru-{board}-{id}");
+                let url = format!("https://example.invalid/{id}");
+                conn.execute(
+                    "INSERT INTO library_files (site, service, creator_id, post_id, url, dest, name, sha256, md5, size, completed_at)
+                     VALUES ('kemono','booru','identity-fixture',?1,?2,?3,'same.png',?4,?5,4,?6)",
+                    params![pid, url, path.to_string_lossy(), sha, m, date],
+                ).unwrap();
+                conn.execute(
+                    "INSERT INTO booru_posts (booru, post_id, url, tags, sources, fetched_at, md5, sha256)
+                     VALUES (?1,?2,?3,?4,'[]',1,?5,?6)",
+                    params![board, id, url, serde_json::json!([tag]).to_string(), m, sha],
+                ).unwrap();
+            }
+        }
+        let query = |board: Option<&str>, text: &str, kinds: Vec<String>| super::LibraryQuery {
+            boorus: "only".into(),
+            site: board.map(|b| format!("booru:{b}")),
+            include: vec!["kemono:booru:identity-fixture".into()],
+            q: text.into(),
+            kinds,
+            ..Default::default()
+        };
+        let q = query(None, "", vec![]);
+        let first = core.library_search(&q, 0, 1).unwrap();
+        assert_eq!((first.total, first.next_offset, first.has_more), (Some(3), 1, true));
+        assert_eq!(first.items[0].post.id, "booru-rule34xyz-710002");
+        let stored: String = db.conn().unwrap().query_row(
+            "SELECT list FROM library_lists WHERE query LIKE '%identity-fixture%booru-file-identity-v1'",
+            [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&stored).unwrap().as_array().unwrap().len(), 3);
+        let second = core.library_search(&q, first.next_offset, 1).unwrap();
+        assert_eq!(second.items[0].post.id, "booru-xbooru-710004");
+        let third = core.library_search(&q, second.next_offset, 1).unwrap();
+        assert_eq!(third.items[0].post.id, "booru-xbooru-710005");
+        assert!(!third.has_more);
+        // Force the full-data path (the cheap cached list is tested above).
+        let full = core.library_search(&query(None, "", vec!["image".into()]), 0, 10).unwrap();
+        assert_eq!(full.total, Some(3));
+        assert_eq!(full.items[0].post.id, first.items[0].post.id);
+        for term in ["alpha beta", "710002", "gamma beta"] {
+            let p = core.library_search(&query(None, term, vec![]), 0, 1).unwrap();
+            assert_eq!(p.total, Some(1), "{term}");
+            assert_eq!(p.items[0].post.id, first.items[0].post.id);
+        }
+        let board = core.library_search(&query(Some("rule34xyz"), "710002 beta", vec![]), 0, 1).unwrap();
+        assert_eq!(board.total, Some(1));
+        assert_eq!(board.items[0].post.id, first.items[0].post.id);
+        assert_eq!(core.library_search(&query(Some("rule34xyz"), "alpha", vec![]), 0, 1).unwrap().total, Some(0));
+        let details = core.file_booru_posts(first.items[0].booru.as_ref().unwrap().library_id, None, None).unwrap();
+        for (id, tag) in [("710001", "alpha"), ("710002", "beta"), ("710003", "gamma")] {
+            assert!(details.iter().any(|p| p.id == id && p.tags.iter().any(|t| t == tag)), "{id}");
+        }
+        assert_eq!(details.len(), 3);
+        assert_eq!(db.conn().unwrap().query_row("SELECT COUNT(*) FROM library_files", [], |r| r.get::<_, i64>(0)).unwrap(), 5);
+        for (path, bytes) in [(&a, b"aaaa"), (&b, b"aaaa"), (&c, b"bbbb"), (&d, b"cccc")] {
+            assert_eq!(std::fs::read(path).unwrap().as_slice(), bytes.as_slice());
+        }
+    }
+
+    #[test]
+    fn downloaded_booru_conflicting_hashes_stay_separate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tauri::test::mock_app();
+        let db = Db::open(&tmp.path().join("t.db")).unwrap();
+        let http = Arc::new(Http::new(db.clone()).unwrap());
+        let core = Core::new(app.handle().clone(), db.clone(), http, Settings::default(), crate::storage::Dirs::for_test(tmp.path()));
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        let m = "d".repeat(32);
+        {
+            let conn = db.conn().unwrap();
+            for (source, id, sha, md5) in [
+                ("xbooru", "810001", Some(a.as_str()), Some(m.as_str())),
+                ("gelbooru", "810002", Some(b.as_str()), Some(m.as_str())),
+                ("rule34xyz", "810003", None, None),
+            ] {
+                let pid = format!("booru-{source}-{id}");
+                conn.execute(
+                    "INSERT INTO library_files (site, service, creator_id, post_id, url, dest, name, sha256, md5, size, completed_at)
+                     VALUES ('kemono','booru','conflict-fixture',?1,?2,'same-path.png','same.png',?3,?4,4,1)",
+                    params![pid, id, sha, md5],
+                ).unwrap();
+                conn.execute(
+                    "INSERT INTO booru_posts (booru, post_id, url, tags, fetched_at, md5, sha256)
+                     VALUES (?1,?2,?2,'[]',1,?3,?4)",
+                    params![source, id, md5, sha],
+                ).unwrap();
+            }
+        }
+        let q = super::LibraryQuery { boorus: "only".into(), include: vec!["kemono:booru:conflict-fixture".into()], ..Default::default() };
+        let page = core.library_search(&q, 0, 10).unwrap();
+        assert_eq!(page.total, Some(3));
+        for item in page.items {
+            let card = item.booru.unwrap();
+            let details = core.file_booru_posts(card.library_id, None, None).unwrap();
+            assert_eq!(details.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), [card.post_id.as_str()]);
+        }
     }
 
     #[test]

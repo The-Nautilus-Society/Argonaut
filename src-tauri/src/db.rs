@@ -400,6 +400,13 @@ impl Db {
             "CREATE INDEX IF NOT EXISTS booru_posts_hash_mismatches ON booru_posts (md5)
              WHERE md5_ok = 0 AND sha256 IS NOT NULL AND md5 IS NOT NULL;"
         )?;
+        // Windows and common macOS volumes can resolve case-only paths to
+        // the same physical file. Index the conservative collision checks.
+        #[cfg(any(windows, target_os = "macos"))]
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS library_files_dest_nocase ON library_files (dest COLLATE NOCASE);
+             CREATE INDEX IF NOT EXISTS downloads_dest_nocase ON downloads (dest COLLATE NOCASE);"
+        )?;
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS booru_blocked_md5 ON booru_blocked (md5);
              CREATE INDEX IF NOT EXISTS downloads_md5 ON downloads (md5);

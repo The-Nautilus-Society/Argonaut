@@ -1977,7 +1977,12 @@ function Archives({
                 {o.posts.map((p) => (
                   <li key={p.postId}>
                     <Link to={postLink(p.postId)}>{p.postTitle || p.postId}</Link>{" "}
-                    <span className="muted">· {p.files} file{p.files === 1 ? "" : "s"}</span>
+                    <span className="muted">· {p.totalFiles == null
+                      ? `${p.files} matched · coverage unknown`
+                      : p.files === p.totalFiles && p.unverifiedFiles === 0
+                        ? `✓ All ${p.totalFiles} file${p.totalFiles === 1 ? "" : "s"} in archive`
+                        : `${p.files} of ${p.totalFiles} in archive${p.unverifiedFiles > 0 ? ` · ${p.unverifiedFiles} unverified` : ""}`}
+                    </span>
                   </li>
                 ))}
               </ul>

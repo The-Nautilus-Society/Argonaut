@@ -806,7 +806,7 @@ export interface ArchiveOverlap {
   members: number;
   /** How many of them the creator also posted as loose files. */
   matched: number;
-  posts: { postId: string; postTitle: string | null; files: number }[];
+  posts: { postId: string; postTitle: string | null; files: number; totalFiles: number | null; unverifiedFiles: number }[];
 }
 export interface PostArchiveLinks {
   /** Library id of a file in the post -> archives that contain it. */
@@ -2220,6 +2220,12 @@ export const api = {
   libraryVerifyStatus: () => invoke<LibraryVerification>("library_verify_status"),
   startLibraryVerify: () => invoke<LibraryVerification>("start_library_verify"),
   cancelLibraryVerify: () => invoke<void>("cancel_library_verify"),
+  previewRecordedLibraryDuplicates: () => invoke<{
+    recordedGroups: number; recordedPaths: number; additionalPaths: number;
+    potentialBytes: number; conflictingPaths: number; conflictingSizeGroups: number;
+    unknownSizeGroups: number; extraLogicalReferences: number; examples: string[][]; cancelled: boolean;
+  }>("preview_recorded_library_duplicates"),
+  cancelRecordedLibraryDuplicates: () => invoke<void>("cancel_recorded_library_duplicates"),
   previewLibraryDuplicates: () => invoke<{
     candidateGroups: number; verifiedGroups: number; verifiedPaths: number;
     additionalPaths: number; potentialBytes: number; unavailableOrChanged: number;

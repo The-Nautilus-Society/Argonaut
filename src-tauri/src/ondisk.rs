@@ -119,7 +119,7 @@ pub fn find(
     pp: &PostPaths,
     wanted: &[(usize, &MediaFile)],
     taken: &HashSet<String>,
-) -> HashMap<String, (PathBuf, i64)> {
+) -> HashMap<String, (PathBuf, i64, String, String)> {
     let mut found = HashMap::new();
     if wanted.is_empty() {
         return found;
@@ -129,7 +129,7 @@ pub fn find(
     // Library files are some file's already (this post's, or another
     // site's copy of it).
     let in_library = |p: &str| {
-        conn.prepare_cached("SELECT 1 FROM library_files WHERE dest = ?1 LIMIT 1")
+        conn.prepare_cached(&format!("SELECT 1 FROM library_files WHERE dest = ?1 COLLATE {path_collation} LIMIT 1", path_collation=crate::download::PATH_COLLATION))
             .and_then(|mut st| st.exists([p]))
             .unwrap_or(true)
     };
@@ -148,21 +148,22 @@ pub fn find(
     for f in &post.files {
         *seen.entry(paths::sanitize(&f.name).to_lowercase()).or_default() += 1;
     }
-    let mut take = |found: &mut HashMap<String, (PathBuf, i64)>,
+    let mut take = |found: &mut HashMap<String, (PathBuf, i64, String, String)>,
                     f: &MediaFile,
                     pick: &dyn Fn(&str) -> bool| {
         if found.contains_key(&f.url) {
             return;
         }
-        if let Some((_, p, len)) = disk
-            .iter()
-            .find(|(n, p, len)| {
-                !used.contains(p) && size_ok(f, *len) && pick(n)
-                    && crate::download::verify_existing(p, f.sha256.as_deref(), f.md5.as_deref())
-            })
-        {
+        if let Some((p, len, sha, md5)) = disk.iter().find_map(|(n,p,len)| {
+            if used.contains(p) || !size_ok(f, *len) || !pick(n)
+                || !crate::download::managed_file(Path::new(&s.download_root), p) {
+                return None;
+            }
+            let (sha,md5) = crate::download::matching_hashes(p, f.sha256.as_deref(), f.md5.as_deref())?;
+            Some((p.clone(), *len, sha, md5))
+        }) {
             used.insert(p.clone());
-            found.insert(f.url.clone(), (p.clone(), *len));
+            found.insert(f.url.clone(), (p, len, sha, md5));
         }
     };
     // The name the current pattern gives it first, for every file.

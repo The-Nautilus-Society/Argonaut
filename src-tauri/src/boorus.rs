@@ -4577,62 +4577,62 @@ fn site_post_for(conn: &crate::db::Conn, md5: Option<&str>, sha256: Option<&str>
     md5.and_then(|m| by("md5", m)).or_else(|| sha256.and_then(|h| by("sha256", h)))
 }
 
+/// Only a verified saved SHA-256 can serve as local file identity.
+pub(crate) fn library_sha256(sha: Option<&str>) -> Option<String> {
+    sha.filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_ascii_lowercase)
+}
+
+const INDEXED_POST_COLS: &str = "booru, post_id, url,
+    (SELECT tags FROM booru_post_tags_read t WHERE t.booru = p.booru AND t.post_id = p.post_id),
+    sources, file_url, width, height, via_hydrus, hidden, preview_url, sample_url, md5";
+
+fn indexed_booru_post(row: &r2d2_sqlite::rusqlite::Row<'_>) -> r2d2_sqlite::rusqlite::Result<Option<BooruPost>> {
+    let key: String = row.get(0)?;
+    let Some(b) = Booru::parse(&key) else { return Ok(None) };
+    let id: String = row.get(1)?;
+    Ok(Some(BooruPost {
+        page_file: false,
+        booru: b,
+        url: row.get::<_, Option<String>>(2)?.unwrap_or_else(|| b.post_url(&id)),
+        id,
+        md5: row.get(12)?,
+        tags: row.get::<_, Option<String>>(3)?.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default(),
+        sources: row.get::<_, Option<String>>(4)?.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default(),
+        file_url: row.get(5)?,
+        width: row.get(6)?,
+        height: row.get(7)?,
+        via_hydrus: row.get::<_, Option<bool>>(8)?.unwrap_or(false),
+        hidden: row.get(9)?,
+        created: None,
+        preview_url: row.get(10)?,
+        sample_url: row.get(11)?,
+        file_type: None,
+    }))
+}
+
 /// The booru posts with a file, by its MD5 or SHA-256: tags from every
 /// booru that has it.
 pub(crate) fn posts_by_hash(conn: &r2d2_sqlite::rusqlite::Connection, md5: Option<&str>, sha256: Option<&str>) -> Result<Vec<BooruPost>> {
+    indexed_posts_by_hash(conn, md5, sha256, None)
+}
+
+fn indexed_posts_by_hash(conn: &r2d2_sqlite::rusqlite::Connection, md5: Option<&str>, sha256: Option<&str>, verified: Option<&str>) -> Result<Vec<BooruPost>> {
     let md5 = md5.map(|m| m.to_ascii_lowercase());
     let sha = sha256.map(|m| m.to_ascii_lowercase());
-    let mut posts: Vec<BooruPost> = Vec::new();
+    let mut posts = Vec::new();
     if md5.is_none() && sha.is_none() {
         return Ok(posts);
     }
-    let mut st = conn.prepare_cached(
-        "SELECT booru, post_id, url,
-           (SELECT tags FROM booru_post_tags_read t WHERE t.booru = p.booru AND t.post_id = p.post_id),
-           sources, file_url, width, height, via_hydrus, hidden, preview_url, sample_url, md5
-         FROM booru_posts_read p WHERE (?1 IS NOT NULL AND md5 = ?1) OR (?2 IS NOT NULL AND sha256 = ?2)",
-    )?;
-    let rows = st.query_map(params![md5, sha], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, Option<String>>(2)?,
-            r.get::<_, Option<String>>(3)?,
-            r.get::<_, Option<String>>(4)?,
-            r.get::<_, Option<String>>(5)?,
-            r.get::<_, Option<i64>>(6)?,
-            r.get::<_, Option<i64>>(7)?,
-            r.get::<_, Option<bool>>(8)?,
-            r.get::<_, Option<String>>(9)?,
-            r.get::<_, Option<String>>(10)?,
-            r.get::<_, Option<String>>(11)?,
-            r.get::<_, Option<String>>(12)?,
-        ))
-    })?;
-    for row in rows.flatten() {
-        let Some(b) = Booru::parse(&row.0) else { continue };
-        if posts.iter().any(|p| p.booru == b && p.id == row.1) {
-            continue;
+    let mut st = conn.prepare_cached(&format!(
+        "SELECT {INDEXED_POST_COLS} FROM booru_posts_read p
+         WHERE ((?1 IS NOT NULL AND md5 = ?1) OR (?2 IS NOT NULL AND sha256 = ?2))
+           AND (?3 IS NULL OR sha256 IS NULL OR sha256 = ?3)"
+    ))?;
+    for p in st.query_map(params![md5, sha, verified], indexed_booru_post)?.flatten().flatten() {
+        if !posts.iter().any(|old: &BooruPost| old.booru == p.booru && old.id == p.id) {
+            posts.push(p);
         }
-        let id = row.1;
-        posts.push(BooruPost {
-            page_file: false,
-            booru: b,
-            url: row.2.unwrap_or_else(|| b.post_url(&id)),
-            id,
-            md5: row.12,
-            tags: row.3.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default(),
-            sources: row.4.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default(),
-            file_url: row.5,
-            width: row.6,
-            height: row.7,
-            via_hydrus: row.8.unwrap_or(false),
-            hidden: row.9,
-            created: None,
-            preview_url: row.10,
-            sample_url: row.11,
-            file_type: None,
-        });
     }
     posts.sort_by_key(|p| Booru::all().iter().position(|b| *b == p.booru));
     Ok(posts)
@@ -5968,18 +5968,87 @@ impl Core {
     pub fn file_booru_posts(&self, library_id: Option<i64>, md5: Option<String>, sha256: Option<String>) -> Result<Vec<BooruPost>> {
         let conn = self.db.conn()?;
         let (mut md5, mut sha) = (md5, sha256);
+        let mut aliases = Vec::new();
+        let mut verified_sha = None;
         if let Some(id) = library_id {
-            if let Some((m, s)) = conn
-                .query_row("SELECT md5, sha256 FROM library_files WHERE id = ?1", [id], |r| {
-                    Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?))
+            if let Some((m, s, path)) = conn
+                .query_row("SELECT md5, sha256, dest FROM library_files WHERE id = ?1", [id], |r| {
+                    Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, String>(2)?))
                 })
                 .optional()?
             {
                 md5 = md5.or(m);
-                sha = sha.or(s);
+                sha = sha.or(s.clone());
+                // Older aliases sometimes have no SHA. Inherit only the
+                // unique verified hash recorded at the same local path.
+                let mut path_shas: HashSet<String> = conn.prepare_cached(
+                    "SELECT DISTINCT sha256 FROM library_files
+                     WHERE dest = ?1 AND dest != '' AND missing_at IS NULL AND extracted_to IS NULL"
+                )?.query_map([&path], |r| r.get::<_, Option<String>>(0))?
+                    .filter_map(|r| library_sha256(r.ok().flatten().as_deref())).collect();
+                let ambiguous = path_shas.len() > 1;
+                verified_sha = library_sha256(s.as_deref()).or_else(|| {
+                    (!ambiguous).then(|| path_shas.drain().next()).flatten()
+                });
+                if let Some(verified) = &verified_sha {
+                    sha = Some(verified.clone());
+                } else if ambiguous {
+                    // The hashless record cannot establish which bytes now
+                    // occupy a path with conflicting saved hashes.
+                    sha = None;
+                    md5 = None;
+                }
+                // Separate indexed lookups for paths and SHA keep this cheap
+                // even when there are millions of library records.
+                let mut st = conn.prepare_cached(
+                    "SELECT DISTINCT post_id FROM library_files
+                     WHERE ?3 AND dest = ?1 AND dest != '' AND missing_at IS NULL AND extracted_to IS NULL AND post_id LIKE 'booru-%'
+                     UNION
+                     SELECT DISTINCT post_id FROM library_files
+                     WHERE sha256 = ?2 AND missing_at IS NULL AND extracted_to IS NULL AND post_id LIKE 'booru-%'
+                     UNION
+                     SELECT post_id FROM library_files WHERE id = ?4 AND post_id LIKE 'booru-%'"
+                )?;
+                for pid in st.query_map(params![path, verified_sha, !ambiguous, id], |r| r.get::<_, String>(0))?.flatten() {
+                    if let Some(alias) = parse_queue_post_id(&pid) {
+                        aliases.push(alias);
+                    }
+                }
             }
         }
-        posts_by_hash(&conn, md5.as_deref(), sha.as_deref())
+        let mut posts = indexed_posts_by_hash(&conn, md5.as_deref(), sha.as_deref(), verified_sha.as_deref())?;
+        // Keep explicit saved sources in Details even if a legacy booru
+        // index record has no hash at all.
+        let mut st = conn.prepare_cached(&format!(
+            "SELECT {INDEXED_POST_COLS} FROM booru_posts_read p WHERE booru = ?1 AND post_id = ?2"
+        ))?;
+        for (b, id) in aliases {
+            if posts.iter().any(|p| p.booru == b && p.id == id) {
+                continue;
+            }
+            let indexed = st.query_row(params![b.key(), id], indexed_booru_post).optional()?.flatten();
+            posts.push(indexed.unwrap_or_else(|| BooruPost {
+                page_file: false,
+                booru: b,
+                url: b.post_url(&id),
+                id,
+                md5: None,
+                tags: Vec::new(),
+                sources: Vec::new(),
+                file_url: None,
+                width: None,
+                height: None,
+                via_hydrus: false,
+                preview_url: None,
+                sample_url: None,
+                hidden: None,
+                created: None,
+                file_type: None,
+            }));
+        }
+        posts.sort_by(|a, b| Booru::all().iter().position(|x| *x == a.booru)
+            .cmp(&Booru::all().iter().position(|x| *x == b.booru)).then_with(|| a.id.cmp(&b.id)));
+        Ok(posts)
     }
 
     /// The boorus with downloaded files (Downloaded's site filter).

@@ -24,6 +24,15 @@ use crate::error::{Error, Result};
 use crate::sites::SiteId;
 use parking_lot::Mutex;
 
+// Windows and the usual macOS filesystem are case-insensitive. Treating
+// case variants conservatively avoids overwrites even on case-sensitive
+// volumes; Linux retains exact, case-sensitive path comparisons.
+pub(crate) const PATH_COLLATION: &str = if cfg!(any(windows, target_os = "macos")) {
+    "NOCASE"
+} else {
+    "BINARY"
+};
+
 const MAX_ATTEMPTS: i64 = 6;
 const CROSS_FALLBACK: &str = "Exact linked-post fallback:";
 /// Outages (servers unreachable) are retried for about a day before failing.
@@ -414,9 +423,13 @@ fn fill_slots(core: &Arc<Core>) -> Result<Option<Duration>> {
                         Ok((Some(sha), md5)) => {
                             let root = core.download_root();
                             let path = job.dest.clone();
+                            let conflict = core.db.conn().and_then(|conn| {
+                                path_hash_conflict(&conn, &job.dest.to_string_lossy(), &sha)
+                            });
                             let valid = tokio::task::spawn_blocking(move || managed_file(&root,&path)
                                 && matching_hashes(&path,Some(&sha),md5.as_deref()).is_some()).await.unwrap_or(false);
-                            if valid { Ok(false) } else { Err(Error::other("The destination changed before its saved entry could be recorded")) }
+                            if valid && matches!(conflict, Ok(false)) { Ok(false) }
+                            else { Err(Error::other("The destination changed before its saved entry could be recorded")) }
                         }
                         _ => Err(Error::other("Could not verify the saved destination")),
                     }
@@ -900,7 +913,7 @@ fn finish(core: &Arc<Core>, job: &Job, result: Result<bool>, cancelled: bool) ->
                 .optional()?;
             if let Some(d) = moved.filter(|d| std::path::Path::new(d) != job.dest.as_path()) {
                 let in_library: bool = conn
-                    .query_row("SELECT EXISTS(SELECT 1 FROM library_files WHERE dest = ?1)", [&d], |r| r.get(0))
+                    .query_row(&format!("SELECT EXISTS(SELECT 1 FROM library_files WHERE dest = ?1 COLLATE {path_collation})", path_collation=PATH_COLLATION), [&d], |r| r.get(0))
                     .unwrap_or(true);
                 if !in_library {
                     let _ = std::fs::remove_file(&d);
@@ -918,7 +931,7 @@ fn finish(core: &Arc<Core>, job: &Job, result: Result<bool>, cancelled: bool) ->
                 // Preflight reuse and blocked candidates never authorize
                 // deleting a previously saved or untracked destination.
                 if saved_new && !core.db.conn()?.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM library_files WHERE dest=?1)", [job.dest.to_string_lossy()], |r| r.get::<_,bool>(0),
+                    &format!("SELECT EXISTS(SELECT 1 FROM library_files WHERE dest=?1 COLLATE {path_collation})", path_collation=PATH_COLLATION), [job.dest.to_string_lossy()], |r| r.get::<_,bool>(0),
                 )? {
                     let _ = std::fs::remove_file(&job.dest);
                 }
@@ -1699,6 +1712,17 @@ pub(crate) fn managed_file(root: &Path, path: &Path) -> bool {
         .is_some_and(|(root,path)| path != root && path.starts_with(root))
 }
 
+/// A tracked path may already carry a different verified identity (for
+/// example an old Windows case-only path collision). Do not add more aliases
+/// or overwrite it. Case handling follows PATH_COLLATION.
+pub(crate) fn path_hash_conflict(conn: &rusqlite::Connection, path: &str, sha: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM library_files WHERE dest=?1 COLLATE {path_collation}
+           AND sha256 IS NOT NULL AND sha256 <> ?2 COLLATE NOCASE)", path_collation=PATH_COLLATION),
+        params![path, sha], |r| r.get(0),
+    )?)
+}
+
 /// The cached hash is only a candidate selector; verify the actual bytes.
 /// A missing/stale first candidate must not hide good later candidates.
 pub(crate) fn verified_library_copy(core: &Core, sha: Option<&str>, md5: Option<&str>, except: Option<&Path>)
@@ -1717,6 +1741,7 @@ pub(crate) fn verified_library_copy(core: &Core, sha: Option<&str>, md5: Option<
         let path = Path::new(&d);
         if except == Some(path) || !managed_file(&root, path) { return None; }
         let (actual_sha, actual_md5) = matching_hashes(path, sha, md5)?;
+        if path_hash_conflict(&**core.db.conn().ok()?, &d, &actual_sha).ok()? { return None; }
         Some((d, actual_sha, actual_md5))
     }))
 }
@@ -1813,9 +1838,10 @@ fn replaceable_mirror_destination(conn: &rusqlite::Connection, job: &Job, root: 
         return Ok(false);
     }
     let wanted: bool = conn.query_row(
-        "SELECT COUNT(*)=1 AND COALESCE(MAX(site<>?2 AND service=?3 AND post_id=?4
-             AND lower(trim(name))=lower(trim(?5)) AND missing_at IS NULL AND extracted_to IS NULL),0)
-         FROM library_files WHERE dest=?1",
+        &format!("SELECT COUNT(*)=1 AND COALESCE(MAX(site<>?2 AND service=?3 AND post_id=?4
+             AND lower(trim(name))=lower(trim(?5)) AND missing_at IS NULL AND extracted_to IS NULL
+             AND dest=?1),0)
+         FROM library_files WHERE dest=?1 COLLATE {path_collation}", path_collation=PATH_COLLATION),
         params![job.dest.to_string_lossy(),job.site,job.service,job.post_id,job.name], |r| r.get(0),
     )?;
     Ok(wanted)
@@ -1860,8 +1886,13 @@ async fn run(core: &Arc<Core>, job: &mut Job, cancel: &AtomicBool, slot: &Mutex<
                 matching_hashes(&dest, sha.as_deref(), md5.as_deref())
             }).await.map_err(|e| Error::other(e.to_string()))?;
             if let Some((sha, md5)) = checked {
-                remember_checked_copy(core, job, &sha, &md5, job.sha256.is_some(), "reused destination file")?;
-                return Ok(None);
+                if !path_hash_conflict(&**core.db.conn()?, &job.dest.to_string_lossy(), &sha)? {
+                    remember_checked_copy(core, job, &sha, &md5, job.sha256.is_some(), "reused destination file")?;
+                    return Ok(None);
+                }
+                // Verified actual bytes differ from another tracked identity
+                // for this path. Preserve that path and fetch independently.
+                job.preserve_existing = true;
             }
         }
         // Unknown or different bytes aren't a verified prior download.
@@ -2520,11 +2551,7 @@ pub(crate) fn hashes_of(path: &Path) -> std::io::Result<(String, String)> {
 }
 
 /// Check actual bytes before reusing a file with an advertised checksum.
-pub(crate) fn verify_existing(path: &Path, sha: Option<&str>, md5: Option<&str>) -> bool {
-    (sha.is_none() && md5.is_none()) || matching_hashes(path, sha, md5).is_some()
-}
-
-fn matching_hashes(path: &Path, sha: Option<&str>, md5: Option<&str>) -> Option<(String, String)> {
+pub(crate) fn matching_hashes(path: &Path, sha: Option<&str>, md5: Option<&str>) -> Option<(String, String)> {
     let actual = hashes_of(path).ok()?;
     (sha.is_none_or(|h| h.eq_ignore_ascii_case(&actual.0))
         && md5.is_none_or(|h| h.eq_ignore_ascii_case(&actual.1)))
@@ -2547,8 +2574,8 @@ pub(crate) fn verified_sibling(conn: &rusqlite::Connection, path: &Path) -> Resu
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
     let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
     let mut taken = conn.prepare_cached(
-        "SELECT 1 FROM downloads WHERE dest = ?1 COLLATE NOCASE
-         UNION ALL SELECT 1 FROM library_files WHERE dest = ?1 COLLATE NOCASE LIMIT 1",
+        &format!("SELECT 1 FROM downloads WHERE dest = ?1 COLLATE {path_collation}
+         UNION ALL SELECT 1 FROM library_files WHERE dest = ?1 COLLATE {path_collation} LIMIT 1", path_collation=PATH_COLLATION),
     )?;
     for n in 1..=100 {
         let label = if n == 1 { "verified".to_string() } else { format!("verified {n}") };
@@ -2688,19 +2715,25 @@ async fn finalize(core: &Arc<Core>, job: &mut Job, completed: CompletedTransfer)
     // Multipart/archive operations and verified repair deliberately retain
     // their own named destination. General exact matches share the first
     // verified reachable path, irrespective of mirror/Booru arrival order.
-    let share = !job.extract_after && !crate::extract::is_archive(&job.dest) && !job.preserve_existing;
     let root = core.download_root();
-    let quality_choice = {
+    let mut quality_choice = {
         let conn = core.db.conn()?;
         !crate::boorus::is_booru_post(&job.post_id)
             && replaceable_mirror_destination(&conn, job, &root)?
     };
     if quality_choice {
-        let (path, expected) = (job.dest.clone(), sha.clone());
-        if tokio::task::spawn_blocking(move || sha256_of(&path).is_ok_and(|h| h == expected))
-            .await.unwrap_or(false) {
+        let path = job.dest.clone();
+        let actual = tokio::task::spawn_blocking(move || sha256_of(&path)).await.ok().and_then(|r| r.ok());
+        quality_choice = if let Some(ref actual) = actual {
+            !path_hash_conflict(&**core.db.conn()?, &job.dest.to_string_lossy(), actual)?
+        } else { false };
+        if !quality_choice {
+            job.preserve_existing = true;
+        } else if actual.as_deref() == Some(sha.as_str()) {
             return Err(Error::Duplicate(job.dest.to_string_lossy().into_owned()));
         }
+    }
+    if quality_choice {
         let mut conn = core.db.conn()?;
         let tx = conn.write_transaction()?;
         if replaceable_mirror_destination(&tx, job, &root)?
@@ -2708,6 +2741,7 @@ async fn finalize(core: &Arc<Core>, job: &mut Job, completed: CompletedTransfer)
             return Err(Error::Smaller(job.dest.to_string_lossy().into_owned()));
         }
     }
+    let share = !job.extract_after && !crate::extract::is_archive(&job.dest) && !job.preserve_existing;
     let mut link_source = None;
     if !job.preserve_existing {
         let owner = Arc::clone(core);
@@ -2755,7 +2789,8 @@ async fn finalize(core: &Arc<Core>, job: &mut Job, completed: CompletedTransfer)
     }
     if std::fs::symlink_metadata(&dest).is_ok() {
         let (path, expected, root) = (dest.clone(), sha.clone(), core.download_root());
-        if share && tokio::task::spawn_blocking(move || managed_file(&root, &path)
+        if share && !path_hash_conflict(&**core.db.conn()?, &dest.to_string_lossy(), &sha)?
+            && tokio::task::spawn_blocking(move || managed_file(&root, &path)
             && sha256_of(&path).is_ok_and(|h| h == expected)).await.unwrap_or(false) {
             return Err(Error::Duplicate(dest.to_string_lossy().into_owned()));
         }
@@ -2769,10 +2804,15 @@ async fn finalize(core: &Arc<Core>, job: &mut Job, completed: CompletedTransfer)
     {
         let conn = core.db.conn()?;
         let reserved: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM downloads WHERE dest=?1 AND id<>?2 AND status<>'done')",
+            &format!("SELECT EXISTS(SELECT 1 FROM downloads WHERE dest=?1 COLLATE {path_collation} AND id<>?2 AND status<>'done')
+                OR EXISTS(SELECT 1 FROM library_files WHERE dest=?1 COLLATE {path_collation})", path_collation=PATH_COLLATION),
             params![dest.to_string_lossy(),job.id], |r| r.get(0),
         )?;
-        if reserved { dest = verified_sibling(&conn, &dest)?; }
+        if reserved {
+            dest = verified_sibling(&conn, &dest)?;
+            job.preserve_existing = true;
+            conn.execute("UPDATE downloads SET preserve_existing=1 WHERE id=?1", [job.id])?;
+        }
     }
     if let Some(dir) = dest.parent() { tokio::fs::create_dir_all(dir).await?; }
     let linked = if let Some(source) = link_source {
@@ -3088,23 +3128,30 @@ pub fn remove(core: &Core, id: i64, delete_file: bool) -> Result<()> {
     cancel_active(core, id);
     let mut conn = core.db.conn()?;
     let tx = conn.write_transaction()?;
-    let dest: Option<(String, bool, Option<String>)> = tx
-        .query_row("SELECT d.dest, a.download_id IS NOT NULL, a.staging
+    let dest: Option<(String, bool, Option<String>, bool)> = tx
+        .query_row("SELECT d.dest, a.download_id IS NOT NULL, a.staging, d.status = 'done'
                      FROM downloads d LEFT JOIN archive_download_requests a ON a.download_id = d.id
-                     WHERE d.id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                     WHERE d.id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
         .optional()?;
     remember_dismissed_booru(&tx, "id = ?1", [id])?;
     tx.execute("DELETE FROM downloads WHERE id = ?1", [id])?;
     tx.commit()?;
-    if let Some((dest, extract_after, stage)) = dest {
+    if let Some((dest, extract_after, stage, done)) = dest {
         let dest = PathBuf::from(dest);
+        let other_ticket: bool = core.db.conn()?.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM downloads WHERE dest=?1 COLLATE {PATH_COLLATION})"),
+            [dest.to_string_lossy()], |r| r.get(0),
+        )?;
         if extract_after {
             if let Some(stage) = stage { clear_archive_stage(Path::new(&stage)); }
-        } else {
+        } else if !done && !other_ticket {
             let _ = std::fs::remove_file(part_path(&dest));
         }
-        if delete_file && !extract_after && !core.db.conn()?.query_row(
-            "SELECT EXISTS(SELECT 1 FROM library_files WHERE dest=?1)", [dest.to_string_lossy()], |r| r.get::<_,bool>(0),
+        // A finished deduplicated ticket retains its intended path, not
+        // the library file it actually reused. It cannot authorize unlinking
+        // some unrelated file later saved there.
+        if delete_file && !done && !other_ticket && !extract_after && !core.db.conn()?.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM library_files WHERE dest=?1 COLLATE {path_collation})", path_collation=PATH_COLLATION), [dest.to_string_lossy()], |r| r.get::<_,bool>(0),
         )? {
             let _ = std::fs::remove_file(&dest);
         }
@@ -3965,6 +4012,120 @@ mod library_tests {
         assert_eq!(core.migrate_legacy_link_files().unwrap(), 1);
         assert!(core.db.get_setting("linkfiles.argonaut.v1").unwrap().unwrap().starts_with("done:"));
         assert_eq!(core.migrate_legacy_link_files().unwrap(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mirror_posts_share_bytes_across_creators() {
+        let port=server().await;
+        let tmp=tempfile::tempdir().unwrap();
+        let app=tauri::test::mock_app();
+        let core=core_for(tmp.path(),&app);
+        let first=post(port,"post-a",&["slow-a"]);
+        let mut second=post(port,"post-b",&["slow-b"]);
+        second.site=SiteId::Coomer;
+        second.creator_id="c2".into();
+        assert_eq!(core.enqueue_post(&first,"First",0).unwrap(),1);
+        assert_eq!(core.enqueue_post(&second,"Second",0).unwrap(),1);
+        let t=Instant::now();
+        loop {
+            super::fill_slots(&core).unwrap();
+            let rows: i64=core.db.conn().unwrap().query_row(
+                "SELECT COUNT(*) FROM library_files WHERE post_id IN ('post-a','post-b')",[],|r|r.get(0)).unwrap();
+            if rows==2 {break;}
+            assert!(t.elapsed()<Duration::from_secs(20),"mirrors didn't finish");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let conn=core.db.conn().unwrap();
+        let (paths,hashes,creators):(i64,i64,i64)=conn.query_row(
+            "SELECT COUNT(DISTINCT dest),COUNT(DISTINCT sha256),COUNT(DISTINCT creator_id)
+             FROM library_files WHERE post_id IN ('post-a','post-b')",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        assert_eq!((paths,hashes,creators),(1,1,2));
+        let (ticket, intended): (i64, String) = conn.query_row(
+            "SELECT d.id,d.dest FROM downloads d JOIN library_files lf ON lf.post_id=d.post_id AND lf.site=d.site
+             WHERE d.post_id IN ('post-a','post-b') AND lf.dest<>d.dest LIMIT 1", [], |r| Ok((r.get(0)?,r.get(1)?))
+        ).unwrap();
+        drop(conn);
+        let intended = PathBuf::from(intended);
+        std::fs::create_dir_all(intended.parent().unwrap()).unwrap();
+        std::fs::write(&intended,b"unrelated file").unwrap();
+        std::fs::write(super::part_path(&intended),b"unrelated partial").unwrap();
+        super::remove(&core,ticket,true).unwrap();
+        assert_eq!(std::fs::read(&intended).unwrap(),b"unrelated file");
+        assert_eq!(std::fs::read(super::part_path(&intended)).unwrap(),b"unrelated partial");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn case_only_destination_conflict_preserves_existing_identity() {
+        use r2d2_sqlite::rusqlite::params;
+        let port=server().await;
+        let tmp=tempfile::tempdir().unwrap();
+        let app=tauri::test::mock_app();
+        let core=core_for(tmp.path(),&app);
+        let dir=core.download_root();
+        std::fs::create_dir_all(&dir).unwrap();
+        let old=dir.join("Original.PNG");
+        std::fs::write(&old,vec![9u8;200*1024]).unwrap();
+        let (old_sha,old_md5)=super::hashes_of(&old).unwrap();
+        let requested=dir.join("original.png");
+        let conn=core.db.conn().unwrap();
+        conn.execute("INSERT INTO library_files(site,service,creator_id,post_id,url,dest,name,sha256,md5,size,completed_at)
+            VALUES('coomer','onlyfans','other','old-post','fixture/old',?1,'Original.PNG',?2,?3,?4,0)",
+            params![old.to_string_lossy(),old_sha,old_md5,200*1024]).unwrap();
+        assert!(super::path_hash_conflict(&conn,&requested.to_string_lossy(),&"a".repeat(64)).unwrap());
+        conn.execute("INSERT INTO downloads(site,service,creator_id,creator_name,post_id,url,dest,name,created_at,updated_at)
+            VALUES('cumst','onlyfans','new','New','new-post',?1,?2,'original.png',0,0)",
+            params![format!("http://127.0.0.1:{port}/different-content"),requested.to_string_lossy()]).unwrap();
+        drop(conn);
+        let t=Instant::now();
+        let (actual,sha):(String,String)=loop {
+            super::fill_slots(&core).unwrap();
+            if let Ok(row)=core.db.conn().unwrap().query_row("SELECT dest,sha256 FROM library_files WHERE post_id='new-post'",[],
+                |r|Ok((r.get(0)?,r.get(1)?))) {break row;}
+            assert!(t.elapsed()<Duration::from_secs(20),"collision transfer didn't finish");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        assert_ne!(actual.to_ascii_lowercase(),old.to_string_lossy().to_ascii_lowercase());
+        assert_ne!(sha,old_sha);
+        assert_eq!(std::fs::read(old).unwrap(),vec![9u8;200*1024]);
+        assert_eq!(std::fs::read(actual).unwrap(),vec![43u8;200*1024]);
+    }
+
+    #[test]
+    fn name_only_adoption_preserves_verified_baseline() {
+        use r2d2_sqlite::rusqlite::params;
+        let tmp=tempfile::tempdir().unwrap();
+        let app=tauri::test::mock_app();
+        let core=core_for(tmp.path(),&app);
+        let p=post(0,"missing-old",&["file"]);
+        let settings=core.settings();
+        let pp=crate::paths::post_paths(&settings,&p,"Tester");
+        std::fs::create_dir_all(&pp.post_dir).unwrap();
+        let candidate=pp.post_dir.join(crate::paths::file_name(&settings,&p,&p.files[0],0,1));
+        std::fs::write(&candidate,b"new bytes").unwrap();
+        let old=core.download_root().join("missing.bin");
+        let old_sha="a".repeat(64);
+        let conn=core.db.conn().unwrap();
+        conn.execute("INSERT INTO library_files(site,service,creator_id,post_id,url,dest,name,sha256,size,completed_at,missing_at)
+            VALUES('cumst','onlyfans','c1','missing-old',?1,?2,'file.bin',?3,9,0,1)",
+            params![p.files[0].url,old.to_string_lossy(),old_sha]).unwrap();
+        drop(conn);
+        assert_eq!(core.take_in_from_disk(&p,"Tester",None).unwrap(),0);
+        let (saved,path):(String,String)=core.db.conn().unwrap().query_row(
+            "SELECT sha256,dest FROM library_files WHERE post_id='missing-old'",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+        assert_eq!(saved,old_sha);
+        assert_eq!(path,old.to_string_lossy());
+        assert_eq!(std::fs::read(&candidate).unwrap(),b"new bytes");
+        let fresh=post(0,"new-post",&["new-file"]);
+        let pp=crate::paths::post_paths(&settings,&fresh,"Tester");
+        std::fs::create_dir_all(&pp.post_dir).unwrap();
+        let fresh_path=pp.post_dir.join(crate::paths::file_name(&settings,&fresh,&fresh.files[0],0,1));
+        std::fs::write(&fresh_path,b"fresh bytes").unwrap();
+        let expected=super::hashes_of(&fresh_path).unwrap();
+        assert_eq!(core.take_in_from_disk(&fresh,"Tester",None).unwrap(),1);
+        let actual:(String,String)=core.db.conn().unwrap().query_row("SELECT sha256,md5 FROM library_files WHERE post_id='new-post'",
+            [],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+        assert_eq!(actual,expected);
     }
 
     #[tokio::test(flavor = "multi_thread")]

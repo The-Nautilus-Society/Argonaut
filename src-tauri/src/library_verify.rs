@@ -230,6 +230,83 @@ fn scan(core: &Core) -> Result<()> {
     Ok(())
 }
 
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordedDuplicatePreview {
+    recorded_groups: u64,
+    recorded_paths: u64,
+    additional_paths: u64,
+    potential_bytes: u64,
+    conflicting_paths: u64,
+    conflicting_size_groups: u64,
+    unknown_size_groups: u64,
+    extra_logical_references: u64,
+    examples: Vec<Vec<String>>,
+    cancelled: bool,
+}
+
+// 0 = idle, 1 = running, 2 = cancellation requested. A single background
+// database read at a time; no filesystem lookups, hashes or writes.
+static RECORDED_SCAN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+struct RecordedScanGuard;
+impl Drop for RecordedScanGuard {
+    fn drop(&mut self) {
+        RECORDED_SCAN.store(0, Ordering::Release);
+    }
+}
+
+fn recorded_duplicate_summary(conn: &rusqlite::Connection, root: &str, windows: bool) -> Result<RecordedDuplicatePreview> {
+    let root = if windows {
+        let root = root.replace('\\', "/").to_ascii_lowercase();
+        if let Some(unc) = root.strip_prefix("//?/unc/") { format!("//{unc}") }
+        else { root.strip_prefix("//?/").unwrap_or(&root).to_owned() }
+    } else { root.to_owned() };
+    let (mut summary, examples): (RecordedDuplicatePreview, String) = conn.query_row(
+        include_str!("recorded_duplicate_audit.sql"),
+        params![root.trim_end_matches('/'), windows],
+        |row| Ok((RecordedDuplicatePreview {
+            recorded_groups: row.get(0)?,
+            recorded_paths: row.get(1)?,
+            additional_paths: row.get(2)?,
+            potential_bytes: row.get(3)?,
+            conflicting_paths: row.get(4)?,
+            conflicting_size_groups: row.get(5)?,
+            unknown_size_groups: row.get(6)?,
+            extra_logical_references: row.get(7)?,
+            ..Default::default()
+        }, row.get(8)?)),
+    )?;
+    summary.examples = serde_json::from_str(&examples)?;
+    Ok(summary)
+}
+
+pub fn cancel_recorded_duplicates() {
+    let _ = RECORDED_SCAN.compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire);
+}
+
+/// A fast, read-only estimate using only saved SHA-256 and byte counts.
+/// Does not open the download root, so it also works with an offline NAS.
+/// Keep physical-byte verification as a separate explicit action below.
+pub fn preview_recorded_duplicates(core: &Core) -> Result<RecordedDuplicatePreview> {
+    if RECORDED_SCAN.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return Err(Error::other("A saved hash check is already running"));
+    }
+    let _guard = RecordedScanGuard;
+    let _work = crate::activity::start("duplicate-preview", "Checking saved duplicate hashes");
+    let root = core.download_root();
+    // Read the current database snapshot, not download folders. Always remove
+    // the progress handler before the pooled connection is returned.
+    let mut conn = core.db.conn()?;
+    conn.progress_handler(1_000, Some(|| RECORDED_SCAN.load(Ordering::Acquire) == 2))?;
+    let result = recorded_duplicate_summary(&conn, &root.to_string_lossy(), cfg!(windows));
+    conn.progress_handler(0, None::<fn() -> bool>)?;
+    if RECORDED_SCAN.load(Ordering::Acquire) == 2 {
+        return Ok(RecordedDuplicatePreview { cancelled: true, ..Default::default() });
+    }
+    result
+}
+
 #[derive(Default,Serialize)]
 #[serde(rename_all="camelCase")]
 pub struct DuplicatePreview {
@@ -369,6 +446,96 @@ pub fn queue_repairs(core: &Core, run_id: u64) -> Result<RepairResult> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recorded_duplicates_are_database_only_and_exclude_conflicts() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE library_files(id INTEGER, dest TEXT, sha256 TEXT, size INTEGER,
+                missing_at INTEGER, extracted_to TEXT, extracted_missing_at INTEGER);
+             CREATE TABLE archive_files(archive_id INTEGER, rel_path TEXT, sha256 TEXT, size INTEGER);"
+        ).unwrap();
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        let c = "c".repeat(64);
+        let d = "d".repeat(64);
+        let e = "e".repeat(64);
+        let f = "f".repeat(64);
+        // No directory or file is created. The drive can be entirely offline.
+        let insert = |id: i64, path: &str, sha: &str, size: Option<i64>, missing: Option<i64>| {
+            conn.execute("INSERT INTO library_files VALUES(?1,?2,?3,?4,?5,NULL,NULL)",
+                params![id, path, sha, size, missing]).unwrap();
+        };
+        insert(1, r"X:\library\post-a\part1.rar", &a, Some(100), None);
+        insert(2, r"x:/LIBRARY/Post-A/part1.rar", &a.to_uppercase(), Some(100), None); // alias, not a second copy
+        insert(3, r"X:\library\post-b\part1.rar", &a, Some(100), None);
+        insert(4, r"X:\library\post-c\part1.rar", &b, Some(100), None); // same basename/size, different SHA
+        insert(5, r"X:\library\missing.rar", &a, Some(100), Some(1));
+        insert(6, r"Y:\hydrus\copy.rar", &a, Some(100), None);
+        insert(7, r"X:\library\conflict.bin", &a, Some(100), None);
+        insert(8, r"x:/library/conflict.bin", &b, Some(100), None); // exclude contradictory path
+        insert(9, r"X:\library\wrong1.bin", &c, Some(10), None);
+        insert(10, r"X:\library\wrong2.bin", &c, Some(20), None); // exclude inconsistent sizes
+        insert(11, r"X:\library\unknown1.bin", &d, None, None);
+        insert(12, r"X:\library\unknown2.bin", &d, Some(20), None);
+        insert(13, r"X:\library\bad1.bin", &"z".repeat(64), Some(20), None);
+        insert(14, r"X:\library\bad2.bin", &"z".repeat(64), Some(20), None);
+        insert(15, r"X:\library\member.bin", &e, Some(40), None);
+        insert(16, r"X:\library\already-hashed.bin", &f, Some(90), None);
+        insert(17, r"\\?\X:\library\already-hashed.bin", &f, Some(90), None); // long path alias
+        conn.execute("INSERT INTO library_files VALUES(20,?1,?2,100,NULL,?3,NULL)",
+            params![r"X:\library\extracted", a, "x:/LIBRARY/extracted"]).unwrap(); // same Windows directory, not a file
+        conn.execute("INSERT INTO library_files VALUES(21,?1,?2,100,NULL,?1,1)",
+            params![r"X:\library\missing-extracted", a]).unwrap();
+        for (id, rel, sha, size) in [
+            (20, "member.bin", &e, 40), (20, "../bad.bin", &e, 40),
+            (20, "/outside.bin", &e, 40), (20, r"Z:\outside.bin", &e, 40),
+            (21, "gone.bin", &e, 40)
+        ] {
+            conn.execute("INSERT INTO archive_files VALUES(?1,?2,?3,?4)", params![id, rel, sha, size]).unwrap();
+        }
+        let report = recorded_duplicate_summary(&conn, r"X:\library", true).unwrap();
+        assert_eq!(report.recorded_groups, 3); // a, d, e
+        assert_eq!(report.recorded_paths, 6);
+        assert_eq!(report.additional_paths, 3);
+        assert_eq!(report.potential_bytes, 140);
+        assert_eq!(report.conflicting_paths, 1);
+        assert_eq!(report.conflicting_size_groups, 1);
+        assert_eq!(report.unknown_size_groups, 1);
+        assert_eq!(report.extra_logical_references, 2);
+        assert_eq!(report.examples.len(), 3);
+        assert!(report.examples.iter().all(|g| g.len() == 2));
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM library_files", [], |r| r.get::<_, i64>(0)).unwrap(), 19);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM archive_files", [], |r| r.get::<_, i64>(0)).unwrap(), 5);
+    }
+
+    #[test]
+    fn recorded_duplicate_entry_point_works_with_offline_download_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = crate::db::Db::open(&tmp.path().join("fixture.db")).unwrap();
+        let root = tmp.path().join("not-mounted");
+        let app = tauri::test::mock_app();
+        let settings = crate::settings::Settings { download_root: root.to_string_lossy().into_owned(), ..Default::default() };
+        let core = Core::new(app.handle().clone(), db.clone(),
+            Arc::new(crate::http::Http::new(db.clone()).unwrap()), settings, crate::storage::Dirs::for_test(tmp.path()));
+        let sha = "a".repeat(64);
+        for i in 0..2 {
+            let path = root.join(format!("copy{i}.bin"));
+            let key = format!("fixture{i}");
+            db.conn().unwrap().execute("INSERT INTO library_files(site,service,creator_id,post_id,url,dest,name,sha256,size,completed_at)
+                VALUES('pawchive','patreon','fixture',?1,?1,?2,'file.bin',?3,500,0)",
+                params![key, path.to_string_lossy(), sha]).unwrap();
+        }
+        assert!(!root.exists());
+        let result = serde_json::to_value(preview_recorded_duplicates(&core).unwrap()).unwrap();
+        assert_eq!(result["recordedGroups"], 1);
+        assert_eq!(result["recordedPaths"], 2);
+        assert_eq!(result["additionalPaths"], 1);
+        assert_eq!(result["potentialBytes"], 500);
+        assert_eq!(result["cancelled"], false);
+        assert!(!root.exists());
+        assert_eq!(db.conn().unwrap().query_row("SELECT COUNT(*) FROM library_files", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+    }
 
     #[test]
     fn compares_bytes_without_replacing_the_baseline() {

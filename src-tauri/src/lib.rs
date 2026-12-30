@@ -593,6 +593,8 @@ pub fn run() {
             commands::library_verify_status,
             commands::start_library_verify,
             commands::cancel_library_verify,
+            commands::preview_recorded_library_duplicates,
+            commands::cancel_recorded_library_duplicates,
             commands::preview_library_duplicates,
             commands::repair_library_mismatches,
             commands::version_suggestion,

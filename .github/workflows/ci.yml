@@ -146,3 +146,21 @@ jobs:
       - name: Test local Hydrus filename matching (no API)
         working-directory: src-tauri
         run: 'cargo test --locked hydrus_store::tests:: -- --nocapture'
+      - name: Test saved duplicate audit, shared files and archive references
+        working-directory: src-tauri
+        run: |
+          cargo test --locked recorded_duplicate
+          cargo test --locked mirror_posts_share_bytes_across_creators
+          cargo test --locked name_only_adoption_preserves_verified_baseline
+          cargo test --locked shared_path_relayout_moves_owner_once_and_repoints_aliases
+          cargo test --locked archive_deleted_after_extracting_still_counts_as_downloaded
+          cargo test --locked loose_files_link_to_the_archive_that_bundles_them
+          cargo test --locked downloaded_booru
+          cargo test --locked downloaded_site_filter_finds_other_sources_for_the_same_file
+          cargo test --locked mismatch_library_query_uses_only_one_connection
+      - name: Test Windows case-only destination collision
+        if: runner.os == 'Windows'
+        working-directory: src-tauri
+        run: |
+          cargo test --locked case_only_destination_conflict_preserves_existing_identity
+          cargo test --locked case_only_relayout_does_not_delete_same_file

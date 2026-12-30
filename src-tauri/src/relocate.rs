@@ -112,10 +112,17 @@ fn tree_bytes(p: &Path) -> u64 {
     }
 }
 
+/// Case-only spellings can identify the same path, not two copies.
+pub(crate) fn same_location(from: &Path, to: &Path) -> bool {
+    from == to || (to.exists() && from.canonicalize().ok().zip(to.canonicalize().ok())
+        .is_some_and(|(a, b)| a == b))
+}
+
 /// Move `from` to `to`: folders are merged into existing ones, files are
 /// renamed (or copied and deleted across drives). Existing files at `to`
 /// are never overwritten.
 pub(crate) fn move_tree(core: &Core, from: &Path, to: &Path, p: &mut MoveProgress) -> Result<()> {
+    if same_location(from, to) { return Ok(()); }
     let m = std::fs::symlink_metadata(from)?;
     if m.is_dir() {
         if !to.exists() && std::fs::rename(from, to).is_ok() {

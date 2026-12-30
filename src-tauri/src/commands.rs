@@ -2368,6 +2368,16 @@ pub fn cancel_library_verify() {
 }
 
 #[tauri::command]
+pub async fn preview_recorded_library_duplicates(core: S<'_>) -> Result<crate::library_verify::RecordedDuplicatePreview> {
+    blocking(core, crate::library_verify::preview_recorded_duplicates).await
+}
+
+#[tauri::command]
+pub fn cancel_recorded_library_duplicates() {
+    crate::library_verify::cancel_recorded_duplicates()
+}
+
+#[tauri::command]
 pub async fn preview_library_duplicates(core: S<'_>) -> Result<crate::library_verify::DuplicatePreview> {
     blocking(core, crate::library_verify::preview_duplicates).await
 }
