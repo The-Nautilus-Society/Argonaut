@@ -179,8 +179,9 @@ fn rearrange(core: &Core, old_s: &Settings, new_s: &Settings) -> Result<MoveProg
             continue;
         };
         let name = creator_name(core, site, &service, &creator_id)?;
-        let old_pp = paths::post_paths(old_s, &post, &name);
-        let new_pp = paths::post_paths(new_s, &post, &name);
+        let old_pp = crate::creator_paths::recorded_post_paths(&core.db, old_s, &post, &name)?
+            .unwrap_or_else(|| paths::post_paths(old_s, &post, &name));
+        let new_pp = crate::creator_paths::post_paths(&core.db, new_s, &post, &name)?;
         let was = move_post(core, old_s, new_s, &post, &old_pp, &new_pp, &mut p)?;
         old_dirs.insert(was.post_dir.clone());
         // Also where the old pattern puts it: left empty by a rearranging
@@ -300,7 +301,7 @@ fn sweep(
             },
         };
         let name = creator_name(core, r.site, &r.service, &r.creator_id)?;
-        let new_pp = paths::post_paths(new_s, &post, &name);
+        let new_pp = crate::creator_paths::post_paths(&core.db, new_s, &post, &name)?;
         if dir == new_pp.post_dir || new_pp.post_dir.starts_with(&dir) || dir.starts_with(&new_pp.post_dir) {
             continue;
         }

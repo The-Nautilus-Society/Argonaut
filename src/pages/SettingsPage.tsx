@@ -459,6 +459,7 @@ export function SettingsPage() {
               <label>
                 Creator folder <span className="muted small">{"{site} {service} {creator} {creator_id}"}</span>
                 <input value={s.creatorTemplate} onChange={(e) => set("creatorTemplate", e.target.value)} />
+                {s.creatorTemplate === "{service}/{creator} [{creator_id}]" && <span className="muted small">New creator folders include the platform ID. An existing identified folder stays in use even when a mirror changes the creator name.</span>}
               </label>
               <label>
                 Post folder <span className="muted small">{"{date} {year} {month} {title} {post_id}"}. Leave empty to put files directly in the creator folder.</span>

@@ -3240,7 +3240,7 @@ fn record_found(
         .clone()
         .filter(|n| !n.trim().is_empty())
         .unwrap_or_else(|| post.creator_id.clone());
-    let pp = crate::paths::post_paths(settings, post, &name);
+    let pp = crate::creator_paths::post_paths(&core.db, settings, post, &name)?;
     let dest = pp.post_dir.join(crate::paths::file_name(
         settings,
         post,

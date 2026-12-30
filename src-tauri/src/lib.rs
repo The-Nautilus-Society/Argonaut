@@ -29,6 +29,7 @@ mod creator_search;
 mod creator_post_files;
 mod creator_lists;
 mod creator_profiles;
+mod creator_paths;
 mod browse_files;
 mod crosssite;
 mod cross_posts;

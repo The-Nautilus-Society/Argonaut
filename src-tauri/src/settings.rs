@@ -48,7 +48,8 @@ fn recover_settings(json: &str) -> Settings {
     recover_section::<crate::hydrus::HydrusSettings>(&mut fields, "hydrus");
     recover_fields(fields)
 }
-pub const DEFAULT_CREATOR_TEMPLATE: &str = "{service}/{creator}";
+pub const DEFAULT_CREATOR_TEMPLATE: &str = "{service}/{creator} [{creator_id}]";
+pub(crate) const LEGACY_SHARED_CREATOR_TEMPLATE: &str = "{service}/{creator}";
 /// The earlier default (by site): installs that downloaded with it keep it.
 const OLD_CREATOR_TEMPLATE: &str = "{site}/{service}/{creator}";
 
@@ -500,6 +501,17 @@ impl Settings {
         }
         s.load_booru_keys(db);
         s.proxy.restore_password(db);
+        // Upgrade the previously shared default once. Explicit custom/site
+        // patterns are untouched. Existing files are not moved; the stable
+        // folder resolver pins a proven legacy folder on first use.
+        const FOLDER_DEFAULT_KEY: &str = "creator-folder-default.v1";
+        if db.get_setting(FOLDER_DEFAULT_KEY)?.is_none() {
+            if s.creator_template == LEGACY_SHARED_CREATOR_TEMPLATE {
+                s.creator_template = DEFAULT_CREATOR_TEMPLATE.into();
+                s.save(db)?;
+            }
+            db.set_setting(FOLDER_DEFAULT_KEY, "done")?;
+        }
         Ok(s)
     }
 
@@ -646,6 +658,18 @@ impl Settings {
 mod tests {
     use super::*;
     use crate::sites::SiteId;
+
+    #[test]
+    fn old_shared_creator_default_migrates_once_without_changing_custom_patterns() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Db::open(&tmp.path().join("fixture.db")).unwrap();
+        let old = Settings { creator_template: LEGACY_SHARED_CREATOR_TEMPLATE.into(), ..Default::default() };
+        old.save(&db).unwrap();
+        assert_eq!(Settings::load(&db,"/fixture").unwrap().creator_template,DEFAULT_CREATOR_TEMPLATE);
+        // A later explicit pattern choice remains literal on restart.
+        old.save(&db).unwrap();
+        assert_eq!(Settings::load(&db,"/fixture").unwrap().creator_template,LEGACY_SHARED_CREATOR_TEMPLATE);
+    }
 
     #[test]
     fn linked_platform_merge_defaults_off_and_round_trips() {

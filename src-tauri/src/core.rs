@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
@@ -722,6 +722,14 @@ impl Core {
     /// The creator's download folder, if anything of theirs has been downloaded
     /// and the folder still exists.
     pub fn creator_folder(&self, site: SiteId, service: &str, id: &str) -> Result<Option<PathBuf>> {
+        let mut settings = self.settings();
+        settings.download_root = storage::absolute_root(&self.dirs, &settings.download_root)
+            .to_string_lossy().into_owned();
+        if settings.creator_template == crate::settings::DEFAULT_CREATOR_TEMPLATE {
+            let name = crate::creator_profiles::preferred_profile_name(&self.db.conn()?, service, id)?
+                .unwrap_or_else(|| id.to_owned());
+            return crate::creator_paths::existing(&self.db,&settings,service,id,&name);
+        }
         // The library knows what is on disk even after the queue was cleared.
         let conn = self.db.conn()?;
         let mut st = conn.prepare_cached(
@@ -732,7 +740,7 @@ impl Core {
         let dest: Option<String> = st
             .query_row(params![site.as_str(), service, id], |r| r.get(0))
             .optional()?;
-        let Some(dest) = dest else { return Ok(None) };
+        if dest.is_none() { return Ok(None); }
         let name: String = conn
             .query_row(
                 "SELECT creator_name FROM downloads WHERE site = ?1 AND service = ?2 AND creator_id = ?3 LIMIT 1",
@@ -742,25 +750,20 @@ impl Core {
             .optional()?
             .or(self.local_creator_on(&conn, site, service, id)?.map(|c| c.name))
             .unwrap_or_else(|| id.to_string());
-        let mut s = self.settings();
-        s.download_root = storage::absolute_root(&self.dirs, &s.download_root)
-            .to_string_lossy()
-            .into_owned();
+        let s = settings;
         let dir = paths::creator_dir(&s, site.as_str(), service, id, &name);
         if dir.is_dir() {
             return Ok(Some(dir));
         }
-        // Templates changed since the download: fall back to the file's folders.
-        let file = PathBuf::from(dest);
-        let up = if s.post_template.trim().is_empty() {
-            1
-        } else {
-            2
-        };
-        Ok(file
-            .ancestors()
-            .nth(up)
-            .filter(|p| p.is_dir())
+        // Never open a shared alias's physical parent as this creator's
+        // folder. The intended download row is independent of the reused file.
+        let intended: Option<String> = conn.query_row(
+            "SELECT dest FROM downloads WHERE site=?1 AND service=?2 AND creator_id=?3
+             ORDER BY id DESC LIMIT 1", params![site.as_str(),service,id], |r|r.get(0),
+        ).optional()?;
+        let up = if s.post_template.trim().is_empty() { 1 } else { 2 };
+        Ok(intended.as_deref().and_then(|p| Path::new(p).ancestors().nth(up))
+            .filter(|p| p.starts_with(Path::new(&s.download_root)) && p.is_dir())
             .map(PathBuf::from))
     }
 
@@ -1382,12 +1385,16 @@ impl Core {
             Family::Kemono => kemono::profile(&self.http, site, service, id).await,
             Family::OnlyHaven => onlyhaven::profile(&self.http, site, service, id).await,
         };
-        match fetched {
-            Ok(c) => {
-                self.cache_live_creator(c)
+        let mut creator = match fetched {
+            Ok(c) => self.cache_live_creator(c)?,
+            Err(e) => self.local_creator(site, service, id)?.ok_or(e)?,
+        };
+        if let Ok(conn) = self.db.conn() {
+            if let Ok(Some(name)) = crate::creator_profiles::preferred_profile_name(&conn,service,id) {
+                creator.display_name = (name != creator.name).then_some(name);
             }
-            Err(e) => self.local_creator(site, service, id)?.ok_or(e),
         }
+        Ok(creator)
     }
 
     // The network profile is useful even when a recoverable cache update
@@ -1410,11 +1417,13 @@ impl Core {
     }
 
     pub async fn creator_name(&self, site: SiteId, service: &str, id: &str) -> String {
-        if let Ok(Some(c)) = self.local_creator(site, service, id) {
-            return c.name;
+        if let Ok(conn) = self.db.conn() {
+            if let Ok(Some(name)) = crate::creator_profiles::preferred_profile_name(&conn,service,id) {
+                return name;
+            }
         }
         match self.creator(site, service, id).await {
-            Ok(c) => c.name,
+            Ok(c) => c.display_name.unwrap_or(c.name),
             Err(_) => id.to_string(),
         }
     }
@@ -3994,7 +4003,7 @@ impl Core {
         if candidates.is_empty() {
             return Ok(0);
         }
-        let pp = paths::post_paths(&s, post, creator_name);
+        let pp = crate::creator_paths::post_paths_on(&conn, &s, post, creator_name)?;
         let taken: HashSet<String> = local.iter().map(|l| l.dest.clone()).collect();
         let found = crate::ondisk::find(&conn, &s, post, &pp, &candidates, &taken);
         if found.is_empty() {
@@ -4123,7 +4132,7 @@ impl Core {
             self.mark_handled(std::slice::from_ref(post))?;
             return Ok(0);
         }
-        let pp = paths::post_paths(&s, post, creator_name);
+        let pp = crate::creator_paths::post_paths(&self.db, &s, post, creator_name)?;
         if s.write_metadata {
             if let Err(e) = self.write_metadata(post, creator_name, &pp.metadata) {
                 log::warn!("could not write {}: {e}", pp.metadata.display());
@@ -4378,7 +4387,7 @@ impl Core {
         s.download_root = storage::absolute_root(&self.dirs, &s.download_root)
             .to_string_lossy()
             .into_owned();
-        let pp = paths::post_paths(&s, post, creator_name);
+        let pp = crate::creator_paths::post_paths(&self.db, &s, post, creator_name)?;
         let conn = self.db.conn()?;
         let local =
             self.library_for_post(&conn, post.site, &post.service, &post.creator_id, &post.id)?;
@@ -4716,7 +4725,7 @@ impl Core {
         s.download_root = storage::absolute_root(&self.dirs, &s.download_root)
             .to_string_lossy()
             .into_owned();
-        Ok(Some(paths::post_paths(&s, &post, &name)))
+        crate::creator_paths::recorded_post_paths(&self.db, &s, &post, &name)
     }
 
     /// Update a post's post.json with what of it is saved (after its files
