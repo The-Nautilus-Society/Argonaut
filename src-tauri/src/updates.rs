@@ -24,7 +24,7 @@ use tauri_plugin_updater::UpdaterExt;
 use crate::core::{Core, Rt};
 use crate::error::{Error, Result};
 
-pub const REPO: &str = "CuddleBear92/StashDDL";
+pub const REPO: &str = "The-Nautilus-Society/Argonaut";
 
 /// Coordination between an update in progress and the download queue.
 #[derive(Default)]
@@ -112,7 +112,10 @@ pub fn kind(portable: bool) -> UpdateKind {
 
 /// The test channel this build is from (a feature branch's name), set by
 /// the build workflow; None for releases.
-pub const CHANNEL: Option<&str> = option_env!("STASHDDL_CHANNEL");
+pub const CHANNEL: Option<&str> = match option_env!("ARGONAUT_CHANNEL") {
+    Some(channel) => Some(channel),
+    None => option_env!("STASHDDL_CHANNEL"), // compatibility with old build tooling
+};
 
 pub fn channel() -> Option<&'static str> {
     CHANNEL.map(|c| c.strip_prefix("feature/").unwrap_or(c)).filter(|c| !c.is_empty())
@@ -509,7 +512,7 @@ async fn download_portable(app: &AppHandle<Rt>, core: &Core, version: &str) -> R
     let client = core
         .http
         .builder()?
-        .user_agent("StashDDL-updater")
+        .user_agent("Argonaut-updater")
         .build()?;
     let (base, sig) = portable_signature(&client, &release, version).await?;
     let resp = client.get(&base).tracked_send().await?.error_for_status()?;
@@ -696,11 +699,11 @@ mod tests {
         assert!(minisign_verify::PublicKey::decode(&text).is_ok());
     }
 
-    /// Set STASHDDL_SIG_TEST=<file> with <file>.sig next to it (from
+    /// Set ARGONAUT_SIG_TEST=<file> with <file>.sig next to it (from
     /// `tauri signer sign`) to check a real signature.
     #[test]
     fn verifies_real_signature_when_provided() {
-        let Ok(file) = std::env::var("STASHDDL_SIG_TEST") else {
+        let Ok(file) = std::env::var("ARGONAUT_SIG_TEST").or_else(|_| std::env::var("STASHDDL_SIG_TEST")) else {
             return;
         };
         let data = std::fs::read(&file).unwrap();
@@ -778,7 +781,7 @@ mod gate_tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn update_waits_for_running_downloads_and_holds_queue() {
         let port = slow_server().await;
-        let tmp = std::env::temp_dir().join(format!("stashddl-gate-{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("argonaut-gate-{}", std::process::id()));
         std::fs::create_dir_all(&tmp).unwrap();
         let app = tauri::test::mock_app();
         let db = Db::open(&tmp.join("t.db")).unwrap();
@@ -883,7 +886,7 @@ mod gate_tests {
     /// install, not even with "Install now"; it goes ahead once that's done.
     #[tokio::test(flavor = "multi_thread")]
     async fn update_waits_for_a_move_even_when_forced() {
-        let tmp = std::env::temp_dir().join(format!("stashddl-gate-move-{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("argonaut-gate-move-{}", std::process::id()));
         std::fs::create_dir_all(&tmp).unwrap();
         let app = tauri::test::mock_app();
         let db = Db::open(&tmp.join("t.db")).unwrap();

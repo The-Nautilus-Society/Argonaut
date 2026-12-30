@@ -23,8 +23,8 @@ mod api {
     #[ignore]
     async fn gofile_links() {
         let (_workspace, http) = api_http();
-        let token = std::env::var("STASHDDL_TEST_GOFILE_TOKEN").expect("provide a Premium API token");
-        let link = std::env::var("STASHDDL_TEST_GOFILE_LINK").expect("provide a safe test-file link");
+        let token = std::env::var("ARGONAUT_TEST_GOFILE_TOKEN").or_else(|_| std::env::var("STASHDDL_TEST_GOFILE_TOKEN")).expect("provide a Premium API token");
+        let link = std::env::var("ARGONAUT_TEST_GOFILE_LINK").or_else(|_| std::env::var("STASHDDL_TEST_GOFILE_LINK")).expect("provide a safe test-file link");
         crate::external::gofile_login(&http, &token).await.unwrap();
         http.set_host_session(crate::external::GOFILE, Some(token));
         let files = crate::external::list(&http, &link, &[]).await.unwrap();
@@ -40,9 +40,9 @@ mod api {
     #[ignore]
     async fn catboxcloud_pack() {
         let (_workspace, http) = api_http();
-        let link = std::env::var("STASHDDL_TEST_CATBOX_LINK").expect("set STASHDDL_TEST_CATBOX_LINK");
-        let password = std::env::var("STASHDDL_TEST_CATBOX_PASSWORD")
-            .expect("set STASHDDL_TEST_CATBOX_PASSWORD");
+        let link = std::env::var("ARGONAUT_TEST_CATBOX_LINK").or_else(|_| std::env::var("STASHDDL_TEST_CATBOX_LINK")).expect("set ARGONAUT_TEST_CATBOX_LINK");
+        let password = std::env::var("ARGONAUT_TEST_CATBOX_PASSWORD").or_else(|_| std::env::var("STASHDDL_TEST_CATBOX_PASSWORD"))
+            .expect("set ARGONAUT_TEST_CATBOX_PASSWORD");
         assert!(crate::external::list(&http, &link, &[]).await.is_err());
         let files = crate::external::list(&http, &link, &["wrong".into(), password])
             .await
@@ -182,7 +182,7 @@ mod e2e {
     #[tokio::test(flavor = "multi_thread")]
     #[ignore]
     async fn e2e_cumst_download_and_follow() {
-        let tmp = std::env::temp_dir().join(format!("stashddl-e2e-{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("argonaut-e2e-{}", std::process::id()));
         std::fs::create_dir_all(&tmp).unwrap();
         let app = tauri::test::mock_app();
         let db = Db::open(&tmp.join("test.db")).unwrap();
@@ -424,7 +424,7 @@ mod kemono_outage {
     #[tokio::test(flavor = "multi_thread")]
     #[ignore]
     async fn kemono_outage_keeps_queued() {
-        let tmp = std::env::temp_dir().join(format!("stashddl-outage-{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("argonaut-outage-{}", std::process::id()));
         std::fs::create_dir_all(&tmp).unwrap();
         let app = tauri::test::mock_app();
         let db = Db::open(&tmp.join("t.db")).unwrap();
@@ -556,7 +556,7 @@ mod pawchive {
     #[tokio::test(flavor = "multi_thread")]
     #[ignore]
     async fn pawchive_end_to_end() {
-        let tmp = std::env::temp_dir().join(format!("stashddl-paw-{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("argonaut-paw-{}", std::process::id()));
         std::fs::create_dir_all(&tmp).unwrap();
         let app = tauri::test::mock_app();
         let db = Db::open(&tmp.join("t.db")).unwrap();
@@ -800,7 +800,7 @@ mod cumst_dms {
     #[tokio::test(flavor = "multi_thread")]
     #[ignore]
     async fn cumst_dms_list_detail_download() {
-        let tmp = std::env::temp_dir().join(format!("stashddl-dm-{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("argonaut-dm-{}", std::process::id()));
         std::fs::create_dir_all(&tmp).unwrap();
         let app = tauri::test::mock_app();
         let db = Db::open(&tmp.join("t.db")).unwrap();
@@ -1050,7 +1050,7 @@ mod devalue_live {
     #[ignore]
     async fn decodes_cumst_data_json() {
         let client = reqwest::Client::builder()
-            .user_agent("StashDDL-test")
+            .user_agent("Argonaut-test")
             .build()
             .unwrap();
         let body: serde_json::Value = client
@@ -1081,7 +1081,7 @@ mod logins {
         let path = dir.path().join("test.db");
         let http = Http::new(Db::open(&path).unwrap()).unwrap();
         for site in [SiteId::Pawchive, SiteId::Kemono] {
-            let e = kemono::login(&http, site, "zz_nobody_zz_stashddl", "wrong-password-123")
+            let e = kemono::login(&http, site, "zz_nobody_zz_argonaut", "wrong-password-123")
                 .await
                 .unwrap_err();
             println!("{site:?}: {e}");
@@ -1089,7 +1089,7 @@ mod logins {
         let e = onlyhaven::login(
             &http,
             SiteId::Cumst,
-            "zz_nobody_zz_stashddl",
+            "zz_nobody_zz_argonaut",
             "wrong-password-123",
         )
         .await
@@ -1177,7 +1177,7 @@ mod crosssite {
     #[ignore]
     async fn falls_back_to_another_site_and_shares_the_state() {
         use crate::sites::{MediaFile, MediaKind};
-        let tmp = std::env::temp_dir().join(format!("stashddl-fallback-{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("argonaut-fallback-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
         let app = tauri::test::mock_app();
@@ -1408,7 +1408,7 @@ mod mega_login {
         let http = Http::new(Db::open(&path).unwrap()).unwrap();
         let e = crate::external::mega_login(
             &http,
-            "nobody.stashddl.test@example.com",
+            "nobody.argonaut.test@example.com",
             "not-the-password",
             None,
         )

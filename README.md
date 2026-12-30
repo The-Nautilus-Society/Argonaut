@@ -399,10 +399,10 @@ a location you choose.
   The passwords are also saved in the post's `post.json`, so they aren't lost with the database.
 - **Link files**: each post folder gets a `<post id>` link file and each creator folder a
   `<creator id>` one (`.url` on Windows, `.desktop` on Linux, `.webloc` on macOS). Double-click
-  one to open that post or creator in The Argonaut. They use `stashddl://` links:
-  `stashddl://post/<site>/<service>/<creator id>/<post id>` and
-  `stashddl://creator/<site>/<service>/<creator id>`. The app registers the scheme each time it
-  starts (installers do too), and a link opened while it runs goes to the open window. Posts
+  one to open that post or creator in The Argonaut. New links use `argonaut://`:
+  `argonaut://post/<site>/<service>/<creator id>/<post id>` and
+  `argonaut://creator/<site>/<service>/<creator id>`. The legacy `stashddl://` scheme remains supported. The app registers both
+  schemes each time it starts (installers do too), and a link opened while it runs goes to the open window. Posts
   downloaded before this get their link files once, at the next start. Switch off in Settings.
 - **Changing the download folder**: Settings → Download location → *Change…*. If there are
   downloads, the app offers to move them to the new folder (running downloads pause meanwhile and
@@ -463,7 +463,7 @@ a location you choose.
     files it had already still get the metadata. Tags (to *my tags* or a chosen local tag service):
     `<service> id:<creator id>`, `creator:`, `title:`, the post's tags, `filename:` and `page:`
     (only from the file name). URLs: the mirror post, the original post (patreon.com etc.), the file
-    URL and a `stashddl://` link. If Hydrus refuses that scheme, an
+    URL and an `argonaut://` link. If Hydrus refuses that scheme, an
     `http://127.0.0.1:47264/open/post/…` link goes instead: The Argonaut answers on that port (from
     then on, while it runs) and opens the post. The post text becomes a note such as
     `patreon post`. The queue is the library itself, so while Hydrus is closed files wait and go out
@@ -687,9 +687,11 @@ src-tauri/src/
   paths.rs               folder/file templates with cross-platform sanitising
 ```
 
-Data lives in the OS app-data directory (`stashddl.db`) and thumbnails in the app cache directory,
-or both in `StashDDL-data/` next to the app in portable mode.
-A log is kept in `logs/` beside the database, one file a day (`stashddl-YYYY-MM-DD.log`);
+On Windows, data lives in the OS app-data directory (`argonaut.db`) and thumbnails in the app
+cache directory, or both in `Argonaut-data/` next to the app in portable mode. Older Windows
+data is migrated by the existing migration checks; macOS and Linux retain their original
+database/portable paths (`stashddl.db` and `StashDDL-data/`) until their migration is verified.
+A log is kept in `logs/` beside the database, one file a day (`argonaut-YYYY-MM-DD.log`);
 earlier days are zipped. Settings → **Log** shows today's, with errors and warnings marked,
 and copies the whole file for a bug report.
 

@@ -973,7 +973,7 @@ pub async fn hydrus_test(
     crate::hydrus::test(core.inner(), client).await
 }
 
-/// Ask a Hydrus client for an access key with the permissions StashDDL
+/// Ask a Hydrus client for an access key with the permissions The Argonaut
 /// needs; the user allows it in Hydrus's "add from api request" window.
 #[tauri::command]
 pub async fn hydrus_request_access(core: S<'_>, url: String, name: String) -> Result<String> {
@@ -983,9 +983,9 @@ pub async fn hydrus_request_access(core: S<'_>, url: String, name: String) -> Re
         ..Default::default()
     };
     let label = if name.trim().is_empty() {
-        "StashDDL".to_string()
+        "The Argonaut".to_string()
     } else {
-        format!("StashDDL ({})", name.trim())
+        format!("The Argonaut ({})", name.trim())
     };
     crate::hydrus::Api::for_core(&core, &c)?.request_access(&label).await
 }
@@ -1052,7 +1052,7 @@ pub async fn hydrus_export_siblings(core: S<'_>, path: String) -> Result<usize> 
     Ok(pairs.len())
 }
 
-/// The kinds of tag StashDDL sends to Hydrus.
+/// The kinds of tag The Argonaut sends to Hydrus.
 #[tauri::command]
 pub async fn hydrus_tag_kinds() -> &'static [crate::hydrus::TagKind] {
     crate::hydrus::TAG_KINDS
@@ -1134,7 +1134,7 @@ pub async fn hydrus_cleanup_preview(core: S<'_>) -> Result<crate::hydrus_cleanup
         .map_err(|e| crate::error::Error::Other(e.to_string()))?
 }
 
-/// Delete StashDDL's copies of files Hydrus has, now.
+/// Delete The Argonaut's copies of files Hydrus has, now.
 #[tauri::command]
 pub async fn hydrus_cleanup_run(core: S<'_>) -> Result<crate::hydrus_cleanup::CleanupResult> {
     let core = core.inner().clone();
@@ -1784,7 +1784,7 @@ pub async fn build_status(
     Ok(crate::ci::status(&core.http, &current, testing).await)
 }
 
-/// The boorus StashDDL knows (data/boorus.json), in its order.
+/// The boorus The Argonaut knows (data/boorus.json), in its order.
 #[tauri::command]
 pub fn booru_sites() -> Vec<&'static crate::boorus::BooruDef> {
     crate::boorus::Booru::all().iter().map(|b| b.def()).collect()
@@ -2196,7 +2196,7 @@ pub async fn download_favorite_posts(core: S<'_>) -> Result<usize> {
     core.inner().download_favorite_posts(None).await
 }
 
-/// A route from a `stashddl://` link that arrived before the window listened.
+/// A route from an `argonaut://` or legacy link that arrived before the window listened.
 #[tauri::command]
 pub fn take_pending_route(pending: State<'_, crate::deeplink::Pending>) -> Option<String> {
     pending.0.lock().take()
@@ -3036,7 +3036,7 @@ pub async fn open_log_folder(app: tauri::AppHandle<crate::core::Rt>, core: S<'_>
         .map_err(|e| crate::error::Error::other(e.to_string()))
 }
 
-/// What StashDDL keeps about a post's files (library, download, disk, Hydrus).
+/// What The Argonaut keeps about a post's files (library, download, disk, Hydrus).
 #[tauri::command]
 pub async fn file_details(
     core: S<'_>,

@@ -107,6 +107,7 @@ pub(crate) fn set_contribution_token(db: &crate::db::Db, token: Option<&str>) ->
     Ok(token.is_some())
 }
 
+// Existing shared-cache manifest format (read by old/new clients).
 pub const FORMAT: &str = "stashddl-booru-cache";
 const MANIFEST_V2: &str = "manifest-v2.json";
 const PACK_V2: u32 = 2;
@@ -607,7 +608,7 @@ fn write_shards(
             }
         }
     }
-    let temp = dir.join("stashddl-shard.7z.part");
+    let temp = dir.join("argonaut-shard.7z.part");
     write_archive(&temp, entries)?;
     let bytes = std::fs::metadata(&temp)?.len();
     if bytes > max_bytes {

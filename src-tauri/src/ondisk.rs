@@ -86,7 +86,7 @@ fn post_dirs(conn: &crate::db::Conn, post: &Post, pp: &PostPaths) -> Vec<PathBuf
 }
 
 /// Files in `dirs` (not their sub-folders): name, path, size. Unfinished
-/// downloads, empty files and StashDDL's own post files are left out.
+/// downloads, empty files and The Argonaut's own post files are left out.
 fn files_in(dirs: &[PathBuf]) -> Vec<(String, PathBuf, i64)> {
     let mut out = Vec::new();
     for d in dirs {

@@ -874,11 +874,11 @@ mod tests {
 
 #[cfg(test)]
 mod real_files {
-    /// `STASHDDL_MEDIA_DIR=... cargo test real_media -- --ignored --nocapture`
+    /// `ARGONAUT_MEDIA_DIR=... cargo test real_media -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn real_media() {
-        let dir = std::env::var("STASHDDL_MEDIA_DIR").unwrap();
+        let dir = std::env::var("ARGONAUT_MEDIA_DIR").or_else(|_| std::env::var("STASHDDL_MEDIA_DIR")).unwrap();
         let mut names: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).collect();
         names.sort();
         for p in names {

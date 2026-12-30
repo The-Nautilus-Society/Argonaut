@@ -207,7 +207,7 @@ mod tests {
     #[test]
     fn shell_open_checks_the_file_not_just_its_extension() {
         let dir = std::env::temp_dir().join(format!(
-            "stashddl-attachment-test-{}-{}",
+            "argonaut-attachment-test-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

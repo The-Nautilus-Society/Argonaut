@@ -25,7 +25,8 @@ use crate::error::{Error, Result};
 const KEY_HEADER: &str = "Hydrus-Client-API-Access-Key";
 pub const DEFAULT_URL: &str = "http://127.0.0.1:45869";
 /// The page (tab) in Hydrus that sent files are shown in.
-pub const DEFAULT_PAGE: &str = "StashDDL";
+// Existing configured page names are retained by normalize(); only the default is branded.
+pub const DEFAULT_PAGE: &str = "The Argonaut";
 pub const DEFAULT_INBOX_PAGE: &str = "The Argonaut - Inbox";
 pub const DEFAULT_ARCHIVED_PAGE: &str = "The Argonaut - Archived";
 /// How long one request may take before the client counts as unreachable.
@@ -36,7 +37,7 @@ const BUSY_MS: u64 = 2_500;
 /// How often each client is checked.
 const INTERVAL: Duration = Duration::from_secs(30);
 
-/// Client API permissions StashDDL asks for, with what each is used for.
+/// Client API permissions The Argonaut asks for, with what each is used for.
 pub const PERMISSIONS: &[(u8, &str)] = &[
     (0, "import and edit URLs"),
     (1, "import and delete files"),
@@ -85,7 +86,7 @@ pub struct HydrusClient {
     /// Show files this config sends in a page (tab) of Hydrus, made when
     /// missing.
     pub page: bool,
-    /// That page's name; empty: "StashDDL".
+    /// That page's name; empty: "The Argonaut".
     pub page_name: String,
     /// Independently opt into reviewing files currently in Hydrus's inbox
     /// or archived (not archive file formats).
@@ -115,7 +116,7 @@ pub struct HydrusPreset {
     pub tag_rules: std::collections::BTreeMap<String, TagRule>,
     /// Show files this config sends in a page (tab) of Hydrus.
     pub page: bool,
-    /// That page's name; empty: "StashDDL".
+    /// That page's name; empty: "The Argonaut".
     pub page_name: String,
     /// Independently opt into reviewing files currently in Hydrus's inbox
     /// or archived (not archive file formats).
@@ -185,7 +186,7 @@ pub struct TagRule {
     pub namespace: Option<String>,
 }
 
-/// A kind of tag StashDDL sends.
+/// A kind of tag The Argonaut sends.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TagKind {
@@ -245,6 +246,7 @@ pub const TAG_KINDS: &[TagKind] = &[
     TagKind {
         id: "booru mismatch",
         label: "Booru file MD5 mismatch",
+        // Published/local tag namespace; do not fork the existing Hydrus tag.
         namespace: "stashddl",
         public: false,
         requires_public_opt_in: false,
@@ -360,9 +362,9 @@ pub struct HydrusSettings {
     pub always_push: bool,
     /// A file the user deleted in Hydrus isn't downloaded again.
     pub skip_deleted: bool,
-    /// Deleting a file in StashDDL moves it to Hydrus's trash too.
+    /// Deleting a file in The Argonaut moves it to Hydrus's trash too.
     pub delete_in_hydrus: bool,
-    /// A file trashed or deleted in Hydrus is deleted in StashDDL too
+    /// A file trashed or deleted in Hydrus is deleted in The Argonaut too
     /// (marked as deleted by you).
     pub delete_with_hydrus: bool,
     /// A file trashed or deleted in Hydrus is blocked (by its hash).
@@ -370,14 +372,14 @@ pub struct HydrusSettings {
     /// A file no client is set to receive is still looked for in every
     /// enabled client, and not downloaded if one has it.
     pub check_all_clients: bool,
-    /// "Import then clean up": delete StashDDL's copy once every client it
+    /// "Import then clean up": delete The Argonaut's copy once every client it
     /// goes to has the file (only while sending is on).
     pub clean_up: bool,
     /// Per-site defaults (site id → client ids; empty: none), over the
     /// default client and under a creator's or post's own pick.
     pub site_clients: std::collections::BTreeMap<String, Vec<String>>,
     /// Archives holding more than images and videos (PSD, PDF, project
-    /// files…): "keep" them in StashDDL only, or also "import" them into
+    /// files…): "keep" them in The Argonaut only, or also "import" them into
     /// Hydrus as they are. Their images and videos are sent either way.
     pub archive_other: String,
     /// Delete an archive of only images and videos once every client it
@@ -599,7 +601,7 @@ pub struct HydrusStatus {
     pub hydrus_version: Option<i64>,
     /// Name of the access key's entry in Hydrus.
     pub key_name: Option<String>,
-    /// Permissions StashDDL needs that the key doesn't have.
+    /// Permissions The Argonaut needs that the key doesn't have.
     pub missing_permissions: Vec<String>,
     pub services: Vec<HydrusService>,
     pub latency_ms: Option<u64>,
@@ -797,7 +799,7 @@ fn http(loopback: bool) -> Result<reqwest::Client> {
         .danger_accept_invalid_certs(loopback)
         .connect_timeout(Duration::from_secs(5))
         .timeout(TIMEOUT)
-        .user_agent(concat!("StashDDL/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("Argonaut/", env!("CARGO_PKG_VERSION")))
         .build()?)
 }
 
@@ -970,7 +972,7 @@ impl Api {
     pub async fn delete_files(&self, hashes: &[String]) -> Result<()> {
         self.post_json(
             "/add_files/delete_files",
-            &serde_json::json!({ "hashes": hashes, "reason": "deleted in StashDDL" }),
+            &serde_json::json!({ "hashes": hashes, "reason": "deleted in The Argonaut" }),
         )
         .await?;
         Ok(())
@@ -1798,6 +1800,18 @@ mod tests {
         assert_eq!(rules["archive"].public_services, vec!["ptr"]);
         assert!(!rules.contains_key("post tags"));
         assert!(serde_json::to_value(&rules).unwrap()["creator"].get("publicServices").is_none());
+    }
+
+    #[test]
+    fn branded_review_page_preserves_explicit_legacy_name() {
+        let mut settings: HydrusSettings = serde_json::from_value(serde_json::json!({
+            "clients": [{"id":"old", "page":true, "pageName":"StashDDL"},
+                        {"id":"new", "page":true, "pageName":""}]
+        })).unwrap();
+        settings.normalize();
+        assert_eq!(settings.clients[0].page_name, "StashDDL");
+        assert_eq!(settings.clients[1].page_name, "The Argonaut");
+        assert_eq!(HydrusClient::default().page_name, "The Argonaut");
     }
 
     #[test]

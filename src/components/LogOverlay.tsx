@@ -17,7 +17,7 @@ interface Line {
   msg: string;
 }
 
-/** `[2026-12-10T10:00:00Z INFO  stashddl_lib::db] text` */
+/** `[2026-12-10T10:00:00Z INFO  argonaut_lib::db] text` */
 const HEAD = /^\[(\S+) (ERROR|WARN|INFO|DEBUG|TRACE)\s+([^\]]*)\] ?(.*)$/;
 
 function parse(text: string): Line[] {
@@ -122,7 +122,7 @@ export function LogOverlay({ onClose }: { onClose: () => void }) {
             <div key={l.n} className={`log-line${l.level ? ` lv-${l.level.toLowerCase()}` : ""}${l.time ? "" : " more"}`}>
               {l.time && <span className="log-time">{l.time}</span>}
               {l.time && <span className="log-level">{l.level}</span>}
-              {l.target && <span className="log-target">{l.target.replace(/^stashddl_lib::/, "")}</span>}
+              {l.target && <span className="log-target">{l.target.replace(/^(?:argonaut|stashddl)_lib::/, "")}</span>}
               <span className="log-msg">{l.msg}</span>
             </div>
           ))}

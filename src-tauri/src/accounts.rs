@@ -22,6 +22,7 @@ use crate::error::{Error, Result};
 use crate::sites::{Family, SiteId};
 
 /// Marks an export of linked accounts.
+// Stable linked-account export/import format, including old clients.
 const LINKS_FORMAT: &str = "stashddl-linked-accounts";
 pub(crate) const SHARED_FORMAT: &str = "argonaut-creator-links";
 const SHARED_URL: &str = "https://raw.githubusercontent.com/The-Nautilus-Society/Argonaut-Cache/main/creator-links/linked_accounts.json";
@@ -1398,7 +1399,7 @@ mod tests {
     use super::*;
 
     fn core(tag: &str) -> (Core, std::path::PathBuf) {
-        let tmp = std::env::temp_dir().join(format!("stashddl-acct-{tag}-{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("argonaut-acct-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
         let app = tauri::test::mock_app();

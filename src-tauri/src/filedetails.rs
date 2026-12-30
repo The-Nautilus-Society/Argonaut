@@ -1,4 +1,4 @@
-//! Everything StashDDL keeps about a post's files, for the details views
+//! Everything The Argonaut keeps about a post's files, for the details views
 //! (post page list, media viewer panel): the library record, the download
 //! record, the file on disk and which Hydrus clients have it.
 

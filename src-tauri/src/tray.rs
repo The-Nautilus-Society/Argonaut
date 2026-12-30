@@ -14,6 +14,7 @@ use crate::core::Rt;
 /// update's install and restart take well under this).
 const QUIET_FOR_SECS: u64 = 10 * 60;
 
+// Shared by old/new binaries during a quiet update/downgrade; retain its name.
 fn marker() -> std::path::PathBuf {
     std::env::temp_dir().join("stashddl-start-in-tray")
 }

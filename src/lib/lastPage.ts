@@ -2,7 +2,7 @@ import type { Settings } from "./api";
 import { isSiteId, isSource, type Source } from "./site";
 
 const KEY = "last-page";
-const APP_ORIGIN = "https://stashddl.invalid";
+const APP_ORIGIN = "https://argonaut.invalid";
 const SECTIONS = new Set(["/", "/following", "/downloads", "/accounts", "/settings", "/blacklist", "/library", "/boorus", "/hydrus"]);
 
 export function routeSite(pathname: string): Source | undefined {

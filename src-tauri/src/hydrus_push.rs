@@ -3923,7 +3923,7 @@ mod tests {
 
     #[test]
     fn creators_get_siblings() {
-        let tmp = std::env::temp_dir().join(format!("stashddl-sibs-{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("argonaut-sibs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
         let app = tauri::test::mock_app();
@@ -4069,7 +4069,7 @@ mod tests {
 
     #[tokio::test]
     async fn sends_what_archives_hold() {
-        let tmp = std::env::temp_dir().join(format!("stashddl-hydrus-arch-{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("argonaut-hydrus-arch-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(tmp.join("dl")).unwrap();
         let app = tauri::test::mock_app();
@@ -4251,7 +4251,7 @@ mod tests {
 
     #[tokio::test]
     async fn finds_files_hydrus_has() {
-        let tmp = std::env::temp_dir().join(format!("stashddl-hydrus-find-{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("argonaut-hydrus-find-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
         let app = tauri::test::mock_app();
@@ -4643,7 +4643,7 @@ mod tests {
         let Ok(url) = std::env::var("HYDRUS_URL") else {
             return;
         };
-        let tmp = std::env::temp_dir().join(format!("stashddl-real-hydrus-{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("argonaut-real-hydrus-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(tmp.join("dl")).unwrap();
         let app = tauri::test::mock_app();
@@ -4840,7 +4840,7 @@ mod tests {
 
     #[test]
     fn host_upload_dates_count() {
-        let tmp = std::env::temp_dir().join(format!("stashddl-hydrus-up-{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("argonaut-hydrus-up-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
         let app = tauri::test::mock_app();
@@ -5015,7 +5015,7 @@ mod tests {
 
     #[tokio::test]
     async fn sends_files_and_metadata() {
-        let tmp = std::env::temp_dir().join(format!("stashddl-hydrus-push-{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("argonaut-hydrus-push-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(tmp.join("dl")).unwrap();
         let app = tauri::test::mock_app();
@@ -5351,7 +5351,7 @@ mod tests {
     #[tokio::test]
     async fn picks_decide_where_files_go() {
         let tmp =
-            std::env::temp_dir().join(format!("stashddl-hydrus-picks-{}", std::process::id()));
+            std::env::temp_dir().join(format!("argonaut-hydrus-picks-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
         let app = tauri::test::mock_app();

@@ -3,7 +3,7 @@
 //!
 //! Creators: one entry per creator, however many sites have them. Kemono,
 //! Coomer and Pawchive share the platform's own creator IDs; cum.st copies
-//! join a creator through the cross-site matches StashDDL has found
+//! join a creator through the cross-site matches The Argonaut has found
 //! (`creator_links`). Grouping a few hundred thousand index rows takes a
 //! moment, so each search's grouped order is kept in memory and paged
 //! through until the index or the matches change.

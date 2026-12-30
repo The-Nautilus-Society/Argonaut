@@ -69,7 +69,7 @@ function ThumbnailMigrationBanner() {
   );
 }
 
-/** Follows stashddl:// links (link files in download folders) into the app. */
+/** Follows argonaut:// and legacy stashddl:// links (link files in download folders) into the app. */
 function LinkOpener() {
   const navigate = useNavigate();
   const { setSite } = useCurrentSite();

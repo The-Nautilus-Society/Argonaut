@@ -19,10 +19,10 @@ use crate::boorus::Booru;
 use crate::core::Rt;
 use crate::error::{Error, Result};
 
-/// The User-Agent of the check window: a browser's, marked as StashDDL.
+/// The User-Agent of the check window: a browser's, marked as The Argonaut.
 /// The booru's requests use the same one while its cookies are used.
 pub fn window_user_agent() -> String {
-    format!("{} StashDDL/{}", crate::filehosts::BROWSER_UA, env!("CARGO_PKG_VERSION"))
+    format!("{} Argonaut/{}", crate::filehosts::BROWSER_UA, env!("CARGO_PKG_VERSION"))
 }
 
 /// Per booru: the Cookie header from the check window, and the User-Agent

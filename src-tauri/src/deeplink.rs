@@ -231,6 +231,7 @@ fn link_body(ext: &str, url: &str, title: &str) -> Option<String> {
                 url.replace('&', "&amp;")
             ),
         "desktop" => {
+        // The installed non-Windows package icon name remains unchanged.
         let name = title.replace(['\n', '\r'], " ");
             format!("[Desktop Entry]\nType=Link\nName={name}\nURL={url}\nIcon=stashddl\n")
         },
@@ -481,7 +482,7 @@ mod tests {
 
     #[test]
     fn link_file_is_written_once() {
-        let dir = std::env::temp_dir().join(format!("stashddl-link-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("argonaut-link-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         write_link_file(
             &dir,
@@ -506,7 +507,7 @@ mod tests {
 
     #[test]
     fn creator_link_is_renamed_from_its_id() {
-        let dir = std::env::temp_dir().join(format!("stashddl-link-ren-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("argonaut-link-ren-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let url = "stashddl://creator/pawchive/patreon/9919437";
         write_link_file(&dir, "9919437", url, "9919437").unwrap();

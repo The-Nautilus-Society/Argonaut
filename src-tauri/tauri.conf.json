@@ -54,7 +54,7 @@
     "updater": {
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDhENERBNDI0OThGQTU4REYKUldUZldQcVlKS1JOalcwbmxtOFl1bXNOZUxtdCszRVJTNVAvMHlhMnl1djFFd2lPOEpZZ29ZaUMK",
       "endpoints": [
-        "https://github.com/CuddleBear92/StashDDL/releases/latest/download/latest.json"
+        "https://github.com/The-Nautilus-Society/Argonaut/releases/latest/download/latest.json"
       ],
       "windows": {
         "installMode": "passive"

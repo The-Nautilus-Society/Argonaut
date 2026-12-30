@@ -161,6 +161,11 @@ jobs:
           cargo test --locked creator_paths::tests::
           cargo test --locked paths::tests::
           cargo test --locked old_shared_creator_default_migrates_once_without_changing_custom_patterns
+      - name: Test branding without resetting existing local paths and page names
+        working-directory: src-tauri
+        run: |
+          cargo test --locked branded_download_root_preserves_existing_legacy_folder
+          cargo test --locked branded_review_page_preserves_explicit_legacy_name
       - name: Test Windows case-only destination collision
         if: runner.os == 'Windows'
         working-directory: src-tauri

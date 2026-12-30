@@ -3,10 +3,10 @@
 //! Hydrus keeps each file as `<sha256><ext>` in a folder named after the
 //! first hex characters of its hash (`f3a/` for "3a…", or `f3ab/` with a
 //! finer split). Those folders can be spread over several drives, and each
-//! moves as a whole, so StashDDL keeps a small map of prefix -> folder per
+//! moves as a whole, so The Argonaut keeps a small map of prefix -> folder per
 //! client (at most 256 or 4096 entries). Normal lookups never list the folders' files:
 //! a Hydrus collection can hold millions of them, and only the files
-//! StashDDL knows are ever looked up, one path check each.
+//! The Argonaut knows are ever looked up, one path check each.
 //!
 //! The map is learnt from Hydrus (its storage locations, or the paths of
 //! files it reports) and from storage folders the user gives. Once known it
@@ -464,7 +464,7 @@ pub fn hydrus_copy_on(
 }
 
 /// A library file's copy in any Hydrus client (first in settings order),
-/// for playing it when StashDDL's own copy isn't on disk.
+/// for playing it when The Argonaut's own copy isn't on disk.
 pub fn library_file_in_hydrus(core: &Core, library_id: i64) -> Option<String> {
     let sha: String = core
         .db
@@ -692,7 +692,7 @@ mod tests {
 
     #[tokio::test]
     async fn thumbnails_and_unreachable_files() {
-        let tmp = std::env::temp_dir().join(format!("stashddl-hstore-{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("argonaut-hstore-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
         let app = tauri::test::mock_app();

@@ -1,7 +1,7 @@
 name: gallery-dl sync
 
 # Once a month: compare the newest gallery-dl with the version last reviewed
-# (tools/gallery-dl-sync/config.json). When an extractor StashDDL follows
+# (tools/gallery-dl-sync/config.json). When an extractor The Argonaut follows
 # changed, open a pull request with the facts that changed and the upstream
 # diff. Nothing is merged on its own. How it works: tools/gallery-dl-sync/README.md.
 

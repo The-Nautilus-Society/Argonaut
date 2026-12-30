@@ -80,7 +80,7 @@ pub struct MoveProgress {
     /// Rearranging into a new folder pattern: posts done, and of how many.
     pub posts_done: u64,
     pub posts_total: u64,
-    /// Posts left where they are: StashDDL has no details stored for them
+    /// Posts left where they are: The Argonaut has no details stored for them
     /// (title, date), so the pattern can't place them.
     pub posts_skipped: u64,
     /// Post folders without library files (only post.json and the link

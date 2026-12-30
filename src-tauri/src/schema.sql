@@ -1,4 +1,4 @@
--- StashDDL schema. Statements are idempotent; migrations append below with
+-- The Argonaut schema. Statements are idempotent; migrations append below with
 -- a bump of `PRAGMA user_version` in db.rs.
 
 CREATE TABLE IF NOT EXISTS settings (
@@ -1020,7 +1020,7 @@ CREATE TABLE IF NOT EXISTS blocked_posts (
     PRIMARY KEY (service, post_id)
 );
 
--- Files deleted in StashDDL to move to Hydrus's trash too (setting), kept
+-- Files deleted in The Argonaut to move to Hydrus's trash too (setting), kept
 -- until the client is online.
 CREATE TABLE IF NOT EXISTS hydrus_to_trash (
     client_id TEXT NOT NULL,

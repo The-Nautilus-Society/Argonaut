@@ -383,7 +383,7 @@ fn post_ref_of(path: &Path) -> Option<PostRef> {
     (paths::sanitize(&r.post_id) == stem).then_some(r)
 }
 
-/// Whether `path` is a creator's link file (`stashddl://creator/...`).
+/// Whether `path` is a creator's link file (current or legacy scheme).
 fn is_creator_link(path: &Path) -> bool {
     path.extension()
         .is_some_and(|x| x == "url" || x == "webloc" || x == "desktop")
@@ -392,7 +392,7 @@ fn is_creator_link(path: &Path) -> bool {
             .is_ok_and(|t| t.contains("://creator/") || t.contains("/open/creator/"))
 }
 
-/// The post a StashDDL post link points at (`stashddl://post/...` or the
+/// The post an Argonaut post link points at (`stashddl://post/...` or the
 /// http stand-in `.../open/post/...`).
 fn post_ref_in(text: &str) -> Option<PostRef> {
     let at = text
@@ -438,7 +438,7 @@ fn same_post_elsewhere(core: &Core, r: &PostRef) -> Result<Option<Post>> {
 }
 
 /// A post rebuilt from its post.json (title and date are what the folder
-/// pattern needs), for a post StashDDL no longer has stored.
+/// pattern needs), for a post The Argonaut no longer has stored.
 fn post_from_meta(r: &PostRef, m: &serde_json::Value) -> Option<Post> {
     let published = m
         .get("published")
@@ -766,7 +766,7 @@ fn move_file(core: &Core, from: &Path, to: &Path, p: &mut MoveProgress) -> Resul
                 (crate::download::sha256_of(from), crate::download::sha256_of(to)),
                 (Ok(a), Ok(b)) if a == b
             );
-        // StashDDL's own post.json and link files: the same post's copy
+        // The Argonaut's own post.json and link files: the same post's copy
         // from another site (merging into one folder) says the same.
         let own = from.file_name() == to.file_name()
             && from.file_name().is_some_and(|n| {

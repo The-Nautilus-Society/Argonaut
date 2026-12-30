@@ -4,7 +4,7 @@
 //! can keep running meanwhile), packed as a 7z file (LZMA2, fastest level,
 //! all cores) that 7-Zip opens too. It is named after the version that used
 //! the database, not the one being installed:
-//! `<data>/backups/stashddl-v0.2.512-2026-12-11_1830.7z`. The newest few are
+//! `<data>/backups/argonaut-v0.2.512-2026-12-11_1830.7z`. The newest few are
 //! kept.
 //!
 //! Restoring is done at the next start, before the database is opened: the
@@ -25,6 +25,7 @@ const DIR: &str = "backups";
 const PREFIX: &str = "argonaut-v";
 const LEGACY_PREFIX: &str = "stashddl-v";
 const EXT: &str = ".7z";
+// Stable archive member name: older backups and clients use this same entry.
 const ENTRY: &str = "stashddl.db";
 const PENDING: &str = "restore-pending";
 

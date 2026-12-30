@@ -919,7 +919,7 @@ fn finish_automatic_extract(core: &Core, id: i64, folder: &str, expected: &Verif
         || !std::fs::symlink_metadata(source).is_ok_and(|m| m.is_file()) {
         return record(false);
     }
-    let holding = match tempfile::Builder::new().prefix(".stashddl-archive-").tempdir_in(parent) {
+    let holding = match tempfile::Builder::new().prefix(".argonaut-archive-").tempdir_in(parent) {
         Ok(dir) => dir,
         Err(e) => {
             log::warn!("could not stage cleanup of {}: {e}", source.display());
