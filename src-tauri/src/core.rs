@@ -726,7 +726,7 @@ impl Core {
         settings.download_root = storage::absolute_root(&self.dirs, &settings.download_root)
             .to_string_lossy().into_owned();
         if settings.creator_template == crate::settings::DEFAULT_CREATOR_TEMPLATE {
-            let name = crate::creator_profiles::preferred_profile_name(&self.db.conn()?, service, id)?
+            let name = crate::creator_profiles::preferred_profile_name(&**self.db.conn()?, service, id)?
                 .unwrap_or_else(|| id.to_owned());
             return crate::creator_paths::existing(&self.db,&settings,service,id,&name);
         }

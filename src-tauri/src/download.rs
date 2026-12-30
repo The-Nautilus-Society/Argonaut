@@ -4045,7 +4045,7 @@ mod library_tests {
              WHERE d.post_id IN ('post-a','post-b') AND lf.dest<>d.dest LIMIT 1", [], |r| Ok((r.get(0)?,r.get(1)?))
         ).unwrap();
         drop(conn);
-        let intended = PathBuf::from(intended);
+        let intended = std::path::PathBuf::from(intended);
         std::fs::create_dir_all(intended.parent().unwrap()).unwrap();
         std::fs::write(&intended,b"unrelated file").unwrap();
         std::fs::write(super::part_path(&intended),b"unrelated partial").unwrap();

@@ -193,7 +193,7 @@ fn resolve(conn: &Connection, s: &Settings, service: &str, id: &str, name: &str)
 /// Queueing, on-disk take-in, and explicit rearranging share this path.
 pub(crate) fn post_paths(db: &Db, s: &Settings, post: &Post, name: &str) -> Result<paths::PostPaths> {
     if !default_layout(s) { return Ok(paths::post_paths(s,post,name)); }
-    post_paths_on(&db.conn()?, s, post, name)
+    post_paths_on(&**db.conn()?, s, post, name)
 }
 
 pub(crate) fn post_paths_on(conn: &Connection, s: &Settings, post: &Post, name: &str) -> Result<paths::PostPaths> {

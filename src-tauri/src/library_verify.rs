@@ -233,14 +233,14 @@ fn scan(core: &Core) -> Result<()> {
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecordedDuplicatePreview {
-    recorded_groups: u64,
-    recorded_paths: u64,
-    additional_paths: u64,
-    potential_bytes: u64,
-    conflicting_paths: u64,
-    conflicting_size_groups: u64,
-    unknown_size_groups: u64,
-    extra_logical_references: u64,
+    recorded_groups: i64,
+    recorded_paths: i64,
+    additional_paths: i64,
+    potential_bytes: i64,
+    conflicting_paths: i64,
+    conflicting_size_groups: i64,
+    unknown_size_groups: i64,
+    extra_logical_references: i64,
     examples: Vec<Vec<String>>,
     cancelled: bool,
 }
