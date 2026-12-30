@@ -24,6 +24,7 @@ import { SettingsPage } from "./pages/SettingsPage";
 import { BlacklistPage } from "./pages/BlacklistPage";
 import { LibraryPage } from "./pages/LibraryPage";
 import { BoorusPage } from "./pages/BoorusPage";
+import { HydrusBrowse } from "./pages/HydrusBrowse";
 import { CreatorMenuProvider } from "./components/CreatorMenu";
 import { UpdateBanner } from "./components/UpdateBanner";
 import { BuildTracker } from "./components/BuildTracker";
@@ -295,6 +296,7 @@ export function App() {
               <Route path="/blacklist" element={<BlacklistPage />} />
               <Route path="/library" element={<LibraryPage />} />
               <Route path="/boorus" element={<BoorusPage />} />
+              <Route path="/hydrus" element={<HydrusBrowse />} />
               <Route path="*" element={<Navigate to="/" replace />} />
             </Routes>
             </PageErrorBoundary>
@@ -414,6 +416,7 @@ function Sidebar({ signIns }: { signIns?: LoginStatuses }) {
       <MemLink section="page:/boorus" to="/boorus">
         Boorus
       </MemLink>
+      <MemLink section="page:/hydrus" to="/hydrus">Hydrus</MemLink>
       <div className="nav-group">Library</div>
       <MemLink section="page:/library" to="/library" fresh>
         Downloaded

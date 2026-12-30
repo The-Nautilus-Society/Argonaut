@@ -1216,6 +1216,10 @@ export interface HydrusClient {
   /** Show files this config sends in a page (tab) of Hydrus. */
   page: boolean;
   pageName: string;
+  inboxPage?: boolean;
+  inboxPageName?: string;
+  archivedPage?: boolean;
+  archivedPageName?: string;
 }
 
 /** A client's config for files from some sites and services. */
@@ -1233,12 +1237,18 @@ export interface HydrusPreset {
   tagRules: Record<string, TagRule>;
   page: boolean;
   pageName: string;
+  inboxPage?: boolean;
+  inboxPageName?: string;
+  archivedPage?: boolean;
+  archivedPageName?: string;
 }
 
 /** How one kind of tag goes to a client. */
 export interface TagRule {
   /** Tag service keys; null: the client's tag service; []: not sent. */
   services: string[] | null;
+  /** Repositories explicitly approved for formerly private tag kinds. */
+  publicServices?: string[];
   /** Namespace, when not the usual one. */
   namespace: string | null;
 }
@@ -1249,8 +1259,10 @@ export interface TagKind {
   label: string;
   /** Usual namespace; empty: none to change. */
   namespace: string;
-  /** Can go to a public tag repository. */
+  /** May be explicitly pended to a public tag repository. */
   public: boolean;
+  /** Existing saved repository selections need explicit consent. */
+  requiresPublicOptIn: boolean;
   example: string;
 }
 
@@ -1267,6 +1279,7 @@ export interface CreatorTags {
 
 export interface HydrusSettings {
   clients: HydrusClient[];
+  preferThumbnails: boolean;
   /** Id of the client files go to unless a creator, post or site says otherwise. */
   defaultClient: string;
   /** Send everything from My creators to the default client. */
@@ -1295,6 +1308,26 @@ export interface FoundInHydrus {
   found: number;
   byUrl: number;
 }
+
+export interface HydrusBrowseItem {
+  hash: string;
+  ext: string;
+  mime: string;
+  size: number | null;
+  width: number | null;
+  height: number | null;
+}
+export interface HydrusBrowsePage {
+  session: number;
+  offset: number;
+  total: number;
+  limited: boolean;
+  limit: number;
+  previous: number | null;
+  next: number | null;
+  items: HydrusBrowseItem[];
+}
+export interface HydrusSuggestion { value: string; count: number }
 
 export interface HydrusService {
   key: string;
@@ -1909,6 +1942,8 @@ export interface LocalFile {
   revision: string | null;
   /** Hydrus has this file. */
   inHydrus: boolean;
+  /** Cached physical filename match, not confirmed Hydrus membership. */
+  mappedHydrus: boolean;
   /** Only Hydrus has it (The Argonaut's own copy is gone); dest is then the
    * file in Hydrus's storage. */
   hydrusOnly: boolean;
@@ -2458,11 +2493,22 @@ export const api = {
   /** Try a proxy setting before saving it; says which site answered how fast. */
   testProxy: (proxy: ProxySettings) => invoke<string>("test_proxy", { proxy }),
   hydrusStatus: () => invoke<HydrusStatus[]>("hydrus_status"),
+  hydrusBrowseSearch: (clientId: string, text: string, fileService: string, tagService: string) =>
+    invoke<HydrusBrowsePage>("hydrus_browse_search", { clientId, text, fileService, tagService }),
+  hydrusBrowsePage: (session: number, offset: number) =>
+    invoke<HydrusBrowsePage>("hydrus_browse_page", { session, offset }),
+  hydrusBrowseSuggest: (clientId: string, text: string, fileService: string, tagService: string) =>
+    invoke<HydrusSuggestion[]>("hydrus_browse_suggest", { clientId, text, fileService, tagService }),
+  hydrusBrowseCancel: () => invoke<void>("hydrus_browse_cancel"),
   hydrusTest: (client: HydrusClient) => invoke<HydrusStatus>("hydrus_test", { client }),
   hydrusRequestAccess: (url: string, name: string) => invoke<string>("hydrus_request_access", { url, name }),
   hydrusRecheck: () => invoke<void>("hydrus_recheck"),
+  hydrusMatchMappedFiles: (id: string) => invoke<{ checked: number; matched: number; unavailable: number }>("hydrus_match_mapped_files", { id }),
+  hydrusProcessThumbnails: (id: string, reclaim = false) => invoke<{ checked: number; matched: number; missing: number; unavailable: number; reclaimable: number; bytes: number; removed: number; failed: number; cancelled: boolean }>("hydrus_process_thumbnails", { id, reclaim }),
+  hydrusCancelThumbnails: () => invoke<void>("hydrus_cancel_thumbnails"),
   hydrusRebuildFolders: (id: string) => invoke<[number, number]>("hydrus_rebuild_folders", { id }),
   hydrusResend: (id: string) => invoke<void>("hydrus_resend", { id }),
+  hydrusRepairUrls: (id: string) => invoke<{ checked: number; refreshed: number; failed: number }>("hydrus_repair_urls", { id }),
   hydrusRecheckFiles: (id: string) => invoke<void>("hydrus_recheck_files", { id }),
   hydrusFindFiles: (id: string) => invoke<FoundInHydrus>("hydrus_find_files", { id }),
   hydrusTagKinds: () => invoke<TagKind[]>("hydrus_tag_kinds"),

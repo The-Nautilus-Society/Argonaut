@@ -3510,6 +3510,93 @@ mod browse_cache_tests {
     }
 
     #[test]
+    fn managed_creators_uses_indexed_case_insensitive_booru_progress_after_upgrade() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("my-creators.db");
+        let plan = |conn: &r2d2_sqlite::rusqlite::Connection| {
+            let mut st = conn.prepare(&format!("EXPLAIN QUERY PLAN {CREATOR_BOORU_PROGRESS}")).unwrap();
+            let rows = st.query_map(params!["patreon", "a"], |r| r.get::<_, String>(3)).unwrap();
+            rows.collect::<r2d2_sqlite::rusqlite::Result<Vec<_>>>().unwrap()
+        };
+        let counts = |conn: &r2d2_sqlite::rusqlite::Connection| {
+            conn.query_row(CREATOR_BOORU_PROGRESS, params!["patreon", "a"],
+                |r| Ok((r.get::<_, i64>(2)?, r.get::<_, i64>(3)?))).unwrap()
+        };
+        // Recreate the already-versioned Testing 588 schema and a library
+        // whose unrelated records dwarf the selected creator's Booru posts.
+        let before;
+        {
+            let db = crate::db::Db::open(&path).unwrap();
+            let conn = db.conn().unwrap();
+            assert!(plan(&conn).iter().any(|s| s.contains("library_files_active_md5_nocase")));
+            conn.execute_batch("
+                DROP INDEX library_files_active_md5_nocase;
+                INSERT INTO subscriptions(site,service,creator_id,name,created_at)
+                VALUES('pawchive','patreon','a','Followed fixture',1);
+                WITH RECURSIVE rows(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM rows WHERE n<20000)
+                INSERT INTO library_files(site,service,creator_id,post_id,url,dest,name,md5,completed_at)
+                SELECT 'pawchive','booru','unrelated','unrelated-'||n,'url-'||n,'dest-'||n,
+                       'irrelevant.jpg',printf('%032x',n+1000),1 FROM rows;
+                INSERT INTO library_files(site,service,creator_id,post_id,url,dest,name,md5,sha256,completed_at,missing_at,extracted_to)
+                VALUES
+                    ('pawchive','booru','fixture','saved-1','u1','d1','1.jpg','AbCdAbCdAbCdAbCdAbCdAbCdAbCdAbCd',NULL,1,NULL,NULL),
+                    ('pawchive','booru','fixture','saved-2','u2','d2','2.jpg',NULL,'adadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadad',1,NULL,NULL),
+                    ('pawchive','booru','fixture','booru-rule34xyz-3','u3','d3','3.jpg',NULL,NULL,1,NULL,NULL),
+                    ('pawchive','booru','fixture','missing','u4','d4','4.jpg','Ef01Ef01Ef01Ef01Ef01Ef01Ef01Ef01',NULL,1,1,NULL),
+                    ('pawchive','booru','fixture','extracted','u5','d5','5.jpg','234A234A234A234A234A234A234A234A',NULL,1,NULL,'out');
+                INSERT INTO library_files(site,service,creator_id,post_id,url,dest,name,completed_at)
+                VALUES('pawchive','patreon','b','downloaded','u6','d6','6.jpg',1);
+                INSERT INTO booru_creators(service,creator_id,booru,search,source,count,checked_at,indexed_at)
+                VALUES('patreon','a','rule34xyz','fixture','user',133,1,1);
+                INSERT INTO booru_posts(booru,post_id,url,md5,sha256,fetched_at)
+                VALUES ('rule34xyz','1','p1','abcdabcdabcdabcdabcdabcdabcdabcd',NULL,1),
+                       ('rule34xyz','2','p2',NULL,'adadadadadadadadadadadadadadadadadadadadadadadadadadadadadadadad',1),
+                       ('rule34xyz','3','p3',NULL,NULL,1),
+                       ('rule34xyz','4','p4','ef01ef01ef01ef01ef01ef01ef01ef01',NULL,1),
+                       ('rule34xyz','5','p5','234a234a234a234a234a234a234a234a',NULL,1);
+                WITH RECURSIVE rows(n) AS (SELECT 6 UNION ALL SELECT n+1 FROM rows WHERE n<133)
+                INSERT INTO booru_posts(booru,post_id,url,md5,fetched_at)
+                SELECT 'rule34xyz',n,'p'||n,printf('%032x',n+1000000),1 FROM rows;
+                INSERT INTO booru_creator_posts(service,creator_id,booru,post_id,seen_at)
+                SELECT 'patreon','a',booru,post_id,1 FROM booru_posts;
+            ").unwrap();
+            before = counts(&conn);
+            assert_eq!(before, (133, 3));
+        }
+
+        // Reopen, as a client upgrade does; no saved hash or membership is rewritten.
+        let db = crate::db::Db::open(&path).unwrap();
+        {
+            let conn = db.conn().unwrap();
+            let details = plan(&conn);
+            assert!(details.iter().any(|s| s.contains("library_files_active_md5_nocase")), "{details:?}");
+            assert!(!details.iter().any(|s| s == "SCAN l"), "{details:?}");
+            assert_eq!(counts(&conn), before);
+            let md5: String = conn.query_row("SELECT md5 FROM library_files WHERE url='u1'", [], |r| r.get(0)).unwrap();
+            assert_eq!(md5, "AbCdAbCdAbCdAbCdAbCdAbCdAbCdAbCd");
+            let binary_plan: String = conn.query_row("EXPLAIN QUERY PLAN SELECT id FROM library_files WHERE md5='AbCdAbCdAbCdAbCdAbCdAbCdAbCdAbCd'", [],
+                |r| r.get(3)).unwrap();
+            assert!(binary_plan.contains("library_files_md5"), "{binary_plan}");
+            let total: i64 = conn.query_row("SELECT COUNT(*) FROM library_files", [], |r| r.get(0)).unwrap();
+            assert_eq!(total, 20006);
+        }
+
+        // The actual My Creator backend, not just the isolated SQL helper.
+        let app = tauri::test::mock_app();
+        let mut settings = crate::settings::Settings::default();
+        settings.boorus.sites.insert("rule34xyz".into(), BooruAccount { enabled: true, ..Default::default() });
+        let http = Arc::new(crate::http::Http::new(db.clone()).unwrap());
+        let core = Core::new(app.handle().clone(), db, http, settings, crate::storage::Dirs::for_test(root.path()));
+        let creators = core.managed_creators().unwrap();
+        assert_eq!(creators.len(), 2);
+        assert_eq!(creators.iter().filter(|c| !c.subscriptions.is_empty()).count(), 1);
+        let a = creators.iter().find(|c| c.creator_id == "a").unwrap();
+        let progress = a.boorus[0].progress.as_ref().unwrap();
+        assert_eq!((progress.downloadable, progress.have), before);
+        assert!(progress.indexed);
+    }
+
+    #[test]
     fn live_browse_stays_usable_during_a_writer_lock() {
         let root = tempfile::tempdir().unwrap();
         let db = crate::db::Db::open(&root.path().join("cache.db")).unwrap();

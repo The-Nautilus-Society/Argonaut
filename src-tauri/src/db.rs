@@ -349,7 +349,15 @@ impl Db {
             )?;
         }
         // Boorus: whether a booru post's file is downloaded (by its MD5).
-        conn.execute_batch("CREATE INDEX IF NOT EXISTS library_files_md5 ON library_files (md5)")?;
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS library_files_md5 ON library_files (md5);
+             -- Creator Booru progress matches case-insensitive hashes. Keep the
+             -- binary index for existing exact-match queries; index only usable
+             -- file rows for the case-insensitive existence checks.
+             CREATE INDEX IF NOT EXISTS library_files_active_md5_nocase
+             ON library_files (md5 COLLATE NOCASE)
+             WHERE md5 IS NOT NULL AND missing_at IS NULL AND extracted_to IS NULL;",
+        )?;
         for column in ["sha256", "hidden", "preview_url", "sample_url"] {
             add_column_if_missing(&conn, "booru_posts", column)?;
         }

@@ -50,9 +50,11 @@ mod filters;
 mod health;
 mod http;
 mod hydrus;
+mod hydrus_browse;
 mod hydrus_cleanup;
 mod hydrus_push;
 mod hydrus_store;
+mod hydrus_thumbnails;
 mod links;
 mod linkscan;
 mod library_verify;
@@ -416,11 +418,19 @@ pub fn run() {
             update_maintenance::update_maintenance_choose,
             commands::get_sites,
             commands::hydrus_status,
+            hydrus_browse::hydrus_browse_search,
+            hydrus_browse::hydrus_browse_page,
+            hydrus_browse::hydrus_browse_suggest,
+            hydrus_browse::hydrus_browse_cancel,
             commands::hydrus_test,
             commands::hydrus_request_access,
             commands::hydrus_recheck,
             commands::hydrus_rebuild_folders,
+            commands::hydrus_match_mapped_files,
+            commands::hydrus_process_thumbnails,
+            commands::hydrus_cancel_thumbnails,
             commands::hydrus_resend,
+            commands::hydrus_repair_urls,
             commands::hydrus_cleanup_preview,
             commands::hydrus_cleanup_run,
             commands::hydrus_picks,

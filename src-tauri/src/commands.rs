@@ -713,7 +713,9 @@ pub async fn open_local_file(app: tauri::AppHandle<crate::core::Rt>, core: S<'_>
     use tauri_plugin_opener::OpenerExt;
     let core = core.inner().clone();
     let dest = tauri::async_runtime::spawn_blocking(move || -> Result<_> {
-        let dest = crate::media::dest_for_id(&core, id).ok_or(crate::error::Error::NotFound)?;
+        let dest = crate::media::dest_for_id(&core, id)
+            .or_else(|| crate::hydrus_store::library_file_in_hydrus(&core, id))
+            .ok_or(crate::error::Error::NotFound)?;
         crate::safe_open::validate_attachment(std::path::Path::new(&dest))?;
         Ok(dest)
     })
@@ -1002,6 +1004,20 @@ pub async fn hydrus_rebuild_folders(core: S<'_>, id: String) -> Result<(i64, i64
     crate::hydrus_store::rebuild(core.inner(), &c).await
 }
 
+/// Match known library hashes against the client's mapped storage without API access.
+#[tauri::command]
+pub async fn hydrus_match_mapped_files(core: S<'_>, id: String) -> Result<crate::hydrus_store::DiskMatchReport> {
+    let c = core.settings().hydrus.clients.into_iter().find(|c| c.id == id)
+        .ok_or_else(|| crate::error::Error::Other("No such Hydrus client (save first)".into()))?;
+    let core = core.inner().clone();
+    let call_core = core.clone();
+    let report = tauri::async_runtime::spawn_blocking(move || crate::hydrus_store::match_mapped_files(&call_core, &c))
+        .await.map_err(|e| crate::error::Error::Other(e.to_string()))??;
+    use tauri::Emitter;
+    let _ = core.app.emit("downloads-changed", ());
+    Ok(report)
+}
+
 /// Send everything to a Hydrus client again (files it lacks, and all tags,
 /// URLs and notes), e.g. after fixing something in Hydrus.
 #[tauri::command]
@@ -1011,6 +1027,13 @@ pub async fn hydrus_resend(core: S<'_>, id: String) -> Result<()> {
         .execute("DELETE FROM hydrus_sync WHERE client_id = ?1", [&id])?;
     core.hydrus.push_wake.notify_one();
     Ok(())
+}
+
+/// Refresh URL associations on files this client already holds. No upload,
+/// rehash, domain migration or tag changes.
+#[tauri::command]
+pub async fn hydrus_repair_urls(core: S<'_>, id: String) -> Result<crate::hydrus_push::UrlRepair> {
+    crate::hydrus_push::repair_urls(&core, &id).await
 }
 
 /// Creators' and posts' own Hydrus clients.
@@ -1221,8 +1244,21 @@ pub fn media_base(core: S<'_>) -> Vec<String> {
 #[tauri::command]
 pub async fn library_video_still(core: S<'_>, id: i64, key: Option<String>, frame: Option<String>) -> Result<Option<crate::media::VideoStillStatus>> {
     let core = core.inner().clone();
+    if crate::hydrus_thumbnails::preferred(&core, id.to_string()).await.is_some() {
+        return Ok(Some(crate::media::VideoStillStatus::hydrus(id)));
+    }
     tauri::async_runtime::spawn_blocking(move || crate::media::library_video_still(&core, id, key.as_deref(), frame.as_deref()))
         .await.map_err(|e| crate::error::Error::other(e.to_string()))?
+}
+
+#[tauri::command]
+pub async fn hydrus_process_thumbnails(core: S<'_>, id: String, reclaim: bool) -> Result<crate::hydrus_thumbnails::Report> {
+    blocking(core, move |core| crate::hydrus_thumbnails::process(core, &id, reclaim)).await
+}
+
+#[tauri::command]
+pub fn hydrus_cancel_thumbnails() {
+    crate::hydrus_thumbnails::cancel();
 }
 
 #[tauri::command]

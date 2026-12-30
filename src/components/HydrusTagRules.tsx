@@ -4,8 +4,8 @@ import { ask } from "../lib/ask";
 
 /**
  * Per tag kind: its namespace, and the tag services it goes to (the
- * client's tag service, others, or none). Tag repositories are offered only
- * for objective kinds, and turning one on asks first.
+ * client's tag service, others, or none). Public repositories are opt-in;
+ * credentials are always private and old blocked selections stay blocked.
  */
 export function HydrusTagRules({
   client: c,
@@ -19,7 +19,10 @@ export function HydrusTagRules({
 }) {
   const kinds = useQuery({ queryKey: ["hydrusTagKinds"], queryFn: api.hydrusTagKinds, staleTime: Infinity });
   if (!kinds.data) return null;
-  const tagServices = services.filter((s) => s.tagService);
+  const tagServices = services.filter((s) => s.tagService && (s.tagRepository ? s.kind === 0 : s.kind === 5));
+  const defaultLocal = c.tagService
+    ? tagServices.find((s) => !s.tagRepository && s.key === c.tagService)
+    : tagServices.find((s) => !s.tagRepository && s.key === "6c6f63616c2074616773") ?? tagServices.find((s) => !s.tagRepository);
   const set = (id: string, rule: TagRule | null) => {
     const next = { ...c.tagRules };
     if (!rule || (rule.services == null && !rule.namespace)) delete next[id];
@@ -32,23 +35,34 @@ export function HydrusTagRules({
       {kinds.data.map((k) => {
         const rule = c.tagRules[k.id] ?? { services: null, namespace: null };
         const own = rule.services;
+        const approved = rule.publicServices ?? [];
+        const example = k.namespace && rule.namespace ? k.example.replace(k.namespace, rule.namespace) : k.example;
+        const sensitive = ["filename", "archive", "tag rules", "extra", "version"].includes(k.id);
+        const needsConsent = own?.some((key) => k.requiresPublicOptIn && tagServices.some((service) => service.key === key && service.tagRepository) && !approved.includes(key));
+        const missing = tagServices.length ? (own ?? []).filter((key) => !tagServices.some((service) => service.key === key)) : [];
+        const selected = (s: HydrusService) => !!own?.includes(s.key) && (!s.tagRepository || !k.requiresPublicOptIn || approved.includes(s.key));
         const toggle = async (s: HydrusService, on: boolean) => {
           if (on && s.tagRepository) {
             const ok = await ask(
-              `Send "${k.label}" tags to ${s.name}?\n\nIt's a public tag repository: everyone who uses it sees these tags, e.g.\n  ${k.example}\n\nOnly objective tags belong there.`,
+              `Pend "${k.label}" tags to ${s.name}?\n\nExample: ${example}\n\nThese tags will be pending for review in Hydrus, not submitted automatically. Anyone using this public repository may see them if you later submit the pending tags. Only objective, appropriate tags belong there.${sensitive ? "\n\nThis kind may contain private filenames, archive paths or your own custom labels. Check for personal information before submitting." : ""}\n\nCredentials and archive passwords always stay private.`,
             );
             if (!ok) return;
           }
-          const cur = own ?? [];
+          // Adding the first repository should not silently drop the usual
+          // local destination. The user can explicitly deselect it afterward.
+          const cur = own ?? (on && s.tagRepository && defaultLocal ? [defaultLocal.key] : []);
           const next = on ? [...cur.filter((x) => x !== s.key), s.key] : cur.filter((x) => x !== s.key);
-          set(k.id, { ...rule, services: next });
+          const publicServices = on && s.tagRepository
+            ? [...approved.filter((x) => x !== s.key), s.key]
+            : approved.filter((x) => x !== s.key);
+          set(k.id, { ...rule, services: next, publicServices });
         };
         return (
           <div key={k.id} className="hydrus-tag-rule">
             <div>
               <b>{k.label}</b>
               <div className="muted small">
-                <code>{k.namespace && rule.namespace ? k.example.replace(k.namespace, rule.namespace) : k.example}</code>
+                <code>{example}</code>
               </div>
             </div>
             {k.namespace ? (
@@ -64,22 +78,27 @@ export function HydrusTagRules({
             )}
             <div className="row gap wrap">
               <label className="check">
-                <input type="radio" checked={own == null} onChange={() => set(k.id, { ...rule, services: null })} />
-                The client's tag service
+                <input type="radio" checked={own == null} onChange={() => set(k.id, { ...rule, services: null, publicServices: [] })} />
+                The client's tag service{defaultLocal && <span className="muted small"> ({defaultLocal.name})</span>}
               </label>
               {tagServices
                 .filter((s) => k.public || !s.tagRepository)
                 .map((s) => (
                   <label key={s.key} className="check" title={s.tagRepository ? "A public tag repository" : undefined}>
-                    <input type="checkbox" checked={!!own?.includes(s.key)} onChange={(e) => void toggle(s, e.target.checked)} />
+                    <input type="checkbox" checked={selected(s)} onChange={(e) => void toggle(s, e.target.checked)} />
                     {s.name}
                     {s.tagRepository && <span className="warn-text small"> (public)</span>}
                   </label>
                 ))}
               <label className="check">
-                <input type="radio" checked={!!own && own.length === 0} onChange={() => set(k.id, { ...rule, services: [] })} />
+                <input type="radio" checked={!!own && own.length === 0} onChange={() => set(k.id, { ...rule, services: [], publicServices: [] })} />
                 Don't send
               </label>
+              {needsConsent && <span className="warn-text small">Previously blocked public choice; select the repository to approve it.</span>}
+              {missing.length > 0 && <>
+                <span className="warn-text small">{missing.length} saved service{missing.length === 1 ? "" : "s"} unavailable.</span>
+                <button type="button" className="btn small" onClick={() => set(k.id, { ...rule, services: (own ?? []).filter((key) => !missing.includes(key)), publicServices: approved.filter((key) => !missing.includes(key)) })}>Remove unavailable</button>
+              </>}
             </div>
           </div>
         );
