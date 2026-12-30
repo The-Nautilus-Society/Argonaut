@@ -174,7 +174,7 @@ impl Db {
         }
     }
 
-    /// Copy the write-ahead log (`stashddl.db-wal`) into the database.
+    /// Copy the database write-ahead log into the database.
     /// `truncate` also empties the log file, which needs a moment with no
     /// one reading: it waits up to `wait_ms` for that, else copies what it
     /// can. Returns (log pages, pages copied).

@@ -322,7 +322,7 @@ pub(crate) fn export_copy(db: &crate::db::Db, path: &Path, expand: bool, passwor
         .parent()
         .ok_or_else(|| Error::other("Choose an output folder."))?;
     let temp = tempfile::Builder::new()
-        .prefix(".stashddl-")
+        .prefix(".argonaut-")
         .suffix(".db.part")
         .tempfile_in(parent)?
         .into_temp_path();

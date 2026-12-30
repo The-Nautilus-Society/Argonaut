@@ -1,6 +1,6 @@
 {
   "_about": [
-    "The boorus StashDDL looks files up on, read by src-tauri/src/boorus.rs and built into the app. How-to: docs/BOORUS.md.",
+    "The boorus The Argonaut looks files up on, read by src-tauri/src/boorus.rs and built into the app. How-to: docs/BOORUS.md.",
     "A booru of a known API family (danbooru, gelbooru, e621, moebooru) is added with one entry under 'boorus'.",
     "A new API family needs code in boorus.rs (lookup_md5 and a parser). After any change, run:",
     "  cargo test --lib boorus            (this file is checked: families, patterns, keys)",
@@ -24,7 +24,7 @@
       "gallery_dl/extractor/sankaku.py",
       "gallery_dl/extractor/idolcomplex.py"
     ],
-    "notes": "StashDDL's code is its own (Rust); these gallery-dl files were the reference for the API calls, auth, tag kinds and post pages. Compare against a newer gallery-dl when a booru breaks."
+    "notes": "The Argonaut's code is its own (Rust); these gallery-dl files were the reference for the API calls, auth, tag kinds and post pages. Compare against a newer gallery-dl when a booru breaks."
   },
   "families": {
     "danbooru": {

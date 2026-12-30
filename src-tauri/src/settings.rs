@@ -185,7 +185,7 @@ pub struct Settings {
     pub site_limits: HashMap<String, SiteLimits>,
     /// Optional local file-start limits for Boorus and linked file hosts.
     pub source_limits: HashMap<String, FileRate>,
-    /// Put a `stashddl://` link file in each post and creator folder.
+    /// Put an `argonaut://` link file in each post and creator folder.
     pub write_link_files: bool,
     /// Delete an archive once it was extracted (its folder keeps the post
     /// counted as downloaded). Off by default.
@@ -279,7 +279,7 @@ pub struct FileRate {
     pub file_gap_ms: u64,
 }
 
-/// How hard StashDDL may hit one site.
+/// How hard The Argonaut may hit one site.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SiteLimits {

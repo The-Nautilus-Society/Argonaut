@@ -1,9 +1,9 @@
 # gallery-dl sync
 
-StashDDL takes facts from [gallery-dl](https://github.com/mikf/gallery-dl)
+The Argonaut takes facts from [gallery-dl](https://github.com/mikf/gallery-dl)
 for the sites and hosts it shares with it: hosts, API endpoints, query
 parameters, User-Agent and Referer rules, request pacing, URL patterns.
-gallery-dl is GPL-2.0 and StashDDL is MIT, so **never copy or translate its
+gallery-dl is GPL-2.0 and The Argonaut is MIT, so **never copy or translate its
 code**: read what changed and write our own.
 
 ## What runs
@@ -19,7 +19,7 @@ from the Actions tab, optionally with a version):
    lists only what differs from its parent, and version numbers inside
    User-Agents read `{version}`, so a new release alone changes nothing.
 3. `report.py` compares the two snapshots and diffs the extractors' files
-   (plus `alsoDiff`, the base class). Nothing StashDDL follows changed: stops.
+   (plus `alsoDiff`, the base class). Nothing The Argonaut follows changed: stops.
 4. Otherwise it opens a pull request: the facts that changed as tables, a
    checklist of the files to check on our side, and the upstream diff (the
    whole diff is also kept as the run's `gallery-dl-diff` artifact). The pull
@@ -33,7 +33,7 @@ release).
 ## Changing what's followed
 
 Add or remove a gallery-dl module name under `modules` in `config.json`, with
-the StashDDL files it maps to (shown in the checklist), then refresh the
+the The Argonaut files it maps to (shown in the checklist), then refresh the
 snapshot for the reviewed version:
 
 ```bash

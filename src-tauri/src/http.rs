@@ -19,7 +19,7 @@ use crate::network_gate::{Lease, NetworkGate};
 use crate::settings::Settings;
 use crate::sites::{Family, SiteId};
 
-pub const USER_AGENT: &str = concat!("StashDDL/", env!("CARGO_PKG_VERSION"));
+pub const USER_AGENT: &str = concat!("Argonaut/", env!("CARGO_PKG_VERSION"));
 const MAX_RETRIES: u32 = 4;
 
 const NETWORK_PREFS: &str = "network_pause.v1";
@@ -737,7 +737,7 @@ mod network_tests {
 
     #[test]
     fn failed_settings_writes_never_open_network_gates() {
-        let path = std::env::temp_dir().join(format!("stashddl-network-persistence-{}.db", std::process::id()));
+        let path = std::env::temp_dir().join(format!("argonaut-network-persistence-{}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let db = Db::open(&path).unwrap();
         let http = Http::new(db.clone()).unwrap();
@@ -802,7 +802,7 @@ mod network_tests {
 
     #[tokio::test]
     async fn pause_cancels_body_blocks_new_requests_and_survives_restart() {
-        let path = std::env::temp_dir().join(format!("stashddl-network-pause-{}.db", std::process::id()));
+        let path = std::env::temp_dir().join(format!("argonaut-network-pause-{}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let db = Db::open(&path).unwrap();
         let http = Http::new(db.clone()).unwrap();

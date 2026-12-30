@@ -763,7 +763,7 @@ pub async fn login(http: &Http, site: SiteId, username: &str, password: &str) ->
 async fn form_login(http: &Http, site: SiteId, username: &str, password: &str) -> Result<String> {
     let client = http
         .builder()?
-        .user_agent(concat!("StashDDL/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("Argonaut/", env!("CARGO_PKG_VERSION")))
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let req = client

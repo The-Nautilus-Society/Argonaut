@@ -500,7 +500,7 @@ async fn serve_conn(core: Arc<Core>, sock: TcpStream, token: &str) -> std::io::R
                     (_, found) => found,
                 }
             }
-            // A library file: StashDDL's copy, else the one in Hydrus's
+            // A library file: The Argonaut's copy, else the one in Hydrus's
             // storage, else streamed from Hydrus through its API.
             (true, Some(id)) => {
                 let id = id.parse::<i64>().ok();
@@ -850,7 +850,7 @@ mod tests {
             .await
             .unwrap();
         });
-        let tmp = std::env::temp_dir().join(format!("stashddl-relay-{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("argonaut-relay-{}", std::process::id()));
         std::fs::create_dir_all(&tmp).unwrap();
         let app = tauri::test::mock_app();
         let db = crate::db::Db::open(&tmp.join("t.db")).unwrap();
@@ -1714,7 +1714,7 @@ mod shrink_tests {
 
     #[test]
     fn large_pictures_get_a_small_copy() {
-        let dir = std::env::temp_dir().join(format!("stashddl-shrink-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("argonaut-shrink-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let src = dir.join("big.png");

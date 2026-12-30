@@ -1,4 +1,4 @@
-"""Write the facts StashDDL follows from gallery-dl's extractors as JSON.
+"""Write the facts The Argonaut follows from gallery-dl's extractors as JSON.
 
 Reads each module listed in config.json and records, per extractor class
 defined in it: category, root, URL pattern, pacing, User-Agent choice and

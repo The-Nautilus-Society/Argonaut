@@ -1,4 +1,4 @@
-"""Compare two gallery-dl versions for the extractors StashDDL follows.
+"""Compare two gallery-dl versions for the extractors The Argonaut follows.
 
 Writes a Markdown report (the pull request's body) and the full upstream
 diff of the followed files, and prints changed=true|false for
@@ -87,11 +87,11 @@ def main(config_path, old_snap, new_snap, old_dir, new_dir, report_path, diff_pa
 
     ov, nv = old["version"], new["version"]
     out = [
-        f"gallery-dl {ov} → {nv} changed extractors StashDDL follows.",
+        f"gallery-dl {ov} → {nv} changed extractors The Argonaut follows.",
         "",
         f"Release notes: https://github.com/mikf/gallery-dl/releases/tag/v{nv}",
         "",
-        "> gallery-dl is GPL-2.0 and StashDDL is MIT: port the **facts** (hosts, endpoints, "
+        "> gallery-dl is GPL-2.0 and The Argonaut is MIT: port the **facts** (hosts, endpoints, "
         "parameters, headers, pacing) in our own code, never its code. "
         "Merging this pull request records "
         f"{nv} as reviewed (`tools/gallery-dl-sync/config.json`, `snapshot.json`).",

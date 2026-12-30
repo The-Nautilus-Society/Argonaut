@@ -1191,6 +1191,7 @@ impl Drop for ForegroundRequest {
     }
 }
 
+// Existing Hydrus tag/search contract; keep the spelling so previous tags still match.
 pub(crate) const HASH_MISMATCH_TAG: &str = "stashddl:booru md5 mismatch";
 
 /// Match the stored bytes, not merely a newer copy of the same post.
@@ -2051,9 +2052,9 @@ async fn shimmie_account(http: &crate::http::Http, b: Booru, acct: &BooruAccount
 fn user_agent(b: Booru, acct: &BooruAccount) -> String {
     let v = env!("CARGO_PKG_VERSION");
     if b.family() == Family::E621 && !acct.user.is_empty() {
-        format!("StashDDL/{v} (by {} on e621)", acct.user)
+        format!("Argonaut/{v} (by {} on e621)", acct.user)
     } else {
-        format!("StashDDL/{v} (https://github.com/CuddleBear92/StashDDL)")
+        format!("Argonaut/{v} (https://github.com/The-Nautilus-Society/Argonaut)")
     }
 }
 
@@ -5808,7 +5809,7 @@ impl Core {
     }
 
     /// Ask Hydrus for the booru post links of library files it hasn't been
-    /// asked about lately, and keep them (every booru StashDDL knows, on or
+    /// asked about lately, and keep them (every booru The Argonaut knows, on or
     /// not). Costs the boorus nothing. Returns (files asked, posts found),
     /// or None when no Hydrus client answered.
     pub(crate) async fn booru_hydrus_pass(self: &Arc<Self>, limit: usize) -> Result<Option<(usize, usize)>> {
@@ -6769,7 +6770,7 @@ fn local_tag_suggestions(conn: &crate::db::Conn, prefix: &str, limit: usize) -> 
 }
 
 /// The booru's own tag lookup: tags starting with `prefix`, by post count.
-/// None for boorus without one StashDDL knows.
+/// None for boorus without one The Argonaut knows.
 pub(crate) async fn remote_tag_suggestions(
     http: &crate::http::Http,
     b: Booru,

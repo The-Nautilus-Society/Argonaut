@@ -1,4 +1,4 @@
-//! "Import then clean up": deleting StashDDL's own copy of files that every
+//! "Import then clean up": deleting The Argonaut's own copy of files that every
 //! Hydrus client they go to has.
 //!
 //! A file is only deleted when
@@ -6,7 +6,7 @@
 //! - each of those clients says, when asked right now, that it has the
 //!   file by its SHA-256 (not trashed, not deleted),
 //! - the file on disk still hashes to that SHA-256, and
-//! - it lies inside StashDDL's download folder (never in Hydrus's storage).
+//! - it lies inside The Argonaut's download folder (never in Hydrus's storage).
 //!
 //! The library keeps its record (post, file, hash), so the file still
 //! counts as downloaded and plays from Hydrus's storage. Folders left with
@@ -23,7 +23,7 @@ use crate::core::Core;
 use crate::error::Result;
 use crate::hydrus::{Api, HydrusClient};
 
-/// Files a folder may still hold and count as empty: link files StashDDL
+/// Files a folder may still hold and count as empty: link files The Argonaut
 /// writes, and the post's metadata.
 const LEFTOVER_EXTS: &[&str] = &["url", "webloc", "desktop"];
 /// Files per lookup.
@@ -85,7 +85,7 @@ fn ext_of(name: &str) -> String {
 }
 
 /// Files that are sent and known to be in every target client, by what
-/// StashDDL recorded (no Hydrus calls).
+/// The Argonaut recorded (no Hydrus calls).
 fn candidates(core: &Core) -> Result<Vec<Candidate>> {
     let root = core.download_root();
     let clients = core.settings().hydrus.clients;
@@ -201,7 +201,7 @@ pub fn preview(core: &Core) -> Result<CleanupPlan> {
     Ok(plan)
 }
 
-/// Delete StashDDL's copies Hydrus has, after confirming each one with
+/// Delete The Argonaut's copies Hydrus has, after confirming each one with
 /// every target client and re-hashing it. Files of clients that are
 /// offline wait for the next run.
 pub async fn run(core: &Arc<Core>) -> Result<CleanupResult> {
@@ -412,7 +412,7 @@ mod tests {
 
     #[test]
     fn tidies_only_leftover_folders() {
-        let tmp = std::env::temp_dir().join(format!("stashddl-tidy-{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("argonaut-tidy-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let creator = tmp.join("creator");
         let post = creator.join("post");
@@ -443,7 +443,7 @@ mod tests {
 
     #[test]
     fn keeps_metadata_until_the_last_queued_file_finishes() {
-        let tmp = std::env::temp_dir().join(format!("stashddl-pending-tidy-{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("argonaut-pending-tidy-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let post = tmp.join("creator").join("post");
         std::fs::create_dir_all(&post).unwrap();

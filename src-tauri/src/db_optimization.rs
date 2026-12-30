@@ -173,7 +173,7 @@ fn optimize(data: &Path, version: &str) -> Result<()> {
             "Not enough free disk space to back up and optimize safely.",
         ));
     }
-    let workspace = tempfile::Builder::new().prefix(".stashddl-optimize-").tempdir_in(data)?;
+    let workspace = tempfile::Builder::new().prefix(".argonaut-optimize-").tempdir_in(data)?;
     let candidate = workspace.path().join("candidate.db");
 
     // Opens the current schema without migrations, housekeeping or worker jobs.
@@ -229,7 +229,7 @@ mod tests {
         assert!(!optimized(&db.conn().unwrap()).unwrap());
         drop(db);
         optimize(data.path(), "0.2.999").unwrap();
-        assert!(!fs::read_dir(data.path()).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with(".stashddl-optimize-")));
+        assert!(!fs::read_dir(data.path()).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with(".argonaut-optimize-")));
         assert_eq!(backup::list(data.path()).len(), 1);
         let db = Db::open(&live).unwrap();
         assert_eq!(
@@ -261,7 +261,7 @@ mod tests {
             .unwrap();
         drop(db);
         assert!(optimize(data.path(), "0.2.999").is_err());
-        assert!(!fs::read_dir(data.path()).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with(".stashddl-optimize-")));
+        assert!(!fs::read_dir(data.path()).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with(".argonaut-optimize-")));
         let db = Db::open_for_maintenance(&live).unwrap();
         assert_eq!(
             db.get_setting("fixture").unwrap().as_deref(),

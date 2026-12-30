@@ -1246,7 +1246,7 @@ function HydrusCard({ s, set }: { s: Settings; set: <K extends keyof Settings>(k
   const saved = useQuery({ queryKey: ["settings"], queryFn: api.settings });
   const savedCleanUp = !!saved.data?.hydrus.cleanUp;
   const exportSiblings = async () => {
-    const path = await saveDialog({ defaultPath: "stashddl_creator_siblings.txt", filters: [{ name: "Text", extensions: ["txt"] }] });
+    const path = await saveDialog({ defaultPath: "argonaut_creator_siblings.txt", filters: [{ name: "Text", extensions: ["txt"] }] });
     if (!path) return;
     try {
       const n = await api.hydrusExportSiblings(path);

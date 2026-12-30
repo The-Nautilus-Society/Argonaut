@@ -15,8 +15,8 @@ Future site changes on `main` and completed desktop builds on the stable/testing
 From the repository root:
 
 ```sh
-python3 docs/site/build.py --output /tmp/stashddl-showcase
-python3 -m http.server --directory /tmp/stashddl-showcase 8000
+python3 docs/site/build.py --output /tmp/argonaut-showcase
+python3 -m http.server --directory /tmp/argonaut-showcase 8000
 ```
 
 To preview release cards, pass JSON from the GitHub release and release-list endpoints via `--stable` and `--releases`. The site only links packages that exist in the published release; platforms that are still building remain available from the changelog once published. Release cards are independent: a testing build cannot fill the stable card.

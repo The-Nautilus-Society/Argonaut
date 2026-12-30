@@ -1063,7 +1063,7 @@ export interface Settings {
   /** Per-site overrides (site id -> limits); missing sites use their defaults. */
   siteLimits: Partial<Record<string, SiteLimits>>;
   sourceLimits: Partial<Record<string, FileRate>>;
-  /** Put a stashddl:// link file in each post and creator folder. */
+  /** Put an argonaut:// link file in each post and creator folder. */
   writeLinkFiles: boolean;
   deleteArchivesAfterExtract: boolean;
   warmExtractedThumbnails: boolean;

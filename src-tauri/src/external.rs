@@ -1909,7 +1909,7 @@ pub(crate) fn mega_is_protected(link: &str) -> bool {
     link.starts_with(MEGA_PROTECTED)
 }
 
-/// The protected base64 envelope, followed by a StashDDL-only child
+/// The protected base64 envelope, followed by a The Argonaut-only child
 /// selector when a folder listing made this link. The unlocked URL is
 /// never used as a MediaFile's URL.
 fn mega_protected_parts(fragment: &str) -> Option<(&str, Option<&str>)> {
@@ -2831,7 +2831,7 @@ mod tests {
     #[tokio::test]
     async fn gofile_listing_supplies_a_resumable_download_request_without_another_lookup() {
         let dir = std::env::temp_dir();
-        let path = dir.join(format!("stashddl-gofile-source-{}.db", std::process::id()));
+        let path = dir.join(format!("argonaut-gofile-source-{}.db", std::process::id()));
         let http = Http::new(crate::db::Db::open(&path).unwrap()).unwrap();
         let token = "local-fixture-token";
         http.set_host_session(GOFILE, Some(token.to_string()));

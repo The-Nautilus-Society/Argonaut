@@ -1,4 +1,4 @@
-//! Where StashDDL keeps its database and caches.
+//! Where The Argonaut keeps its database and caches.
 //!
 //! * **Installed** (default): the OS app-data and cache folders.
 //! * **Portable**: a `portable` file next to the executable switches
@@ -22,6 +22,7 @@ use crate::error::{Error, Result};
 pub const MARKER: &str = "portable";
 #[cfg(windows)]
 pub(crate) use crate::storage_migration::DB_FILE;
+// Non-Windows data migration is not verified yet: preserve existing locations.
 #[cfg(not(windows))]
 pub const DATA_DIR: &str = "StashDDL-data";
 #[cfg(not(windows))]
@@ -118,15 +119,17 @@ pub fn resolve(app: &tauri::App<Rt>) -> Result<Dirs> {
 }
 
 /// Default download folder: `Downloads` beside the app when portable,
-/// otherwise `<OS Downloads>/StashDDL`.
+/// otherwise the branded folder under OS Downloads (or an existing legacy folder).
 pub fn default_download_root(d: &Dirs) -> String {
     if d.portable {
         "Downloads".into()
     } else {
-        d.downloads_base
-            .join("StashDDL")
-            .to_string_lossy()
-            .into_owned()
+        let legacy = d.downloads_base.join("StashDDL");
+        let current = d.downloads_base.join("Argonaut");
+        // A profile without an explicit setting can still have downloads in
+        // the old default directory. Do not silently split its library.
+        let selected = if legacy.is_dir() && !current.exists() { legacy } else { current };
+        selected.to_string_lossy().into_owned()
     }
 }
 
@@ -201,6 +204,21 @@ pub fn switch_mode(d: &Dirs, db: &crate::db::Db, to_portable: bool) -> Result<Pa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn branded_download_root_preserves_existing_legacy_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut dirs = Dirs::for_test(tmp.path());
+        assert_eq!(default_download_root(&dirs), tmp.path().join("Argonaut").to_string_lossy());
+        let legacy = tmp.path().join("StashDDL");
+        std::fs::create_dir(&legacy).unwrap();
+        std::fs::write(legacy.join("existing.bin"), b"keep").unwrap();
+        assert_eq!(default_download_root(&dirs), legacy.to_string_lossy());
+        assert!(!tmp.path().join("Argonaut").exists());
+        assert_eq!(std::fs::read(legacy.join("existing.bin")).unwrap(), b"keep");
+        dirs.portable = true;
+        assert_eq!(default_download_root(&dirs), "Downloads");
+    }
 
     #[test]
     fn relative_roots() {

@@ -24,7 +24,7 @@ jobs:
     runs-on: ${{ inputs.runner }}
     env:
       VERSION: ${{ inputs.version }}
-      STASHDDL_CHANNEL: ${{ startsWith(github.ref, 'refs/heads/feature/') && github.ref_name || '' }}
+      ARGONAUT_CHANNEL: ${{ startsWith(github.ref, 'refs/heads/feature/') && github.ref_name || '' }}
       TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
       TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
     steps:
@@ -106,6 +106,11 @@ jobs:
             fi
           fi
           ls -la "$out"
+
+      - name: Verify branded Windows executable and portable packages
+        if: inputs.platform == 'windows'
+        shell: pwsh
+        run: ./scripts/verify-windows-branding.ps1 -Version $env:VERSION
 
       - name: Name the macOS update archive
         if: inputs.platform == 'macos'

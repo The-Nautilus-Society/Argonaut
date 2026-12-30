@@ -73,7 +73,7 @@ export function UnsupportedHostsCard({ s, set }: { s: Settings; set: Set }) {
   };
   const exportJson = async () => {
     const path = await save({
-      defaultPath: "stashddl-unsupported-hosts.json",
+      defaultPath: "argonaut-unsupported-hosts.json",
       filters: [{ name: "JSON", extensions: ["json"] }],
     });
     if (!path) return;

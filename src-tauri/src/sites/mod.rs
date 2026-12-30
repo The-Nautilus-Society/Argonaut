@@ -355,7 +355,7 @@ impl Post {
             && crate::external::detect(&file.url).is_none())
     }
 
-    /// The best date StashDDL has for the post, used for sorting: the
+    /// The best date The Argonaut has for the post, used for sorting: the
     /// source service's publish date; failing that (some mirrors have only
     /// their own date, some old posts none), the earliest date a mirror or
     /// one of its versions was seen.

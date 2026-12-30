@@ -323,7 +323,7 @@ pub struct CreatorSite {
 pub struct FavoriteCreator {
     pub creator: Creator,
     pub followed: bool,
-    /// When StashDDL first saw it in the favorites (the earliest of the
+    /// When The Argonaut first saw it in the favorites (the earliest of the
     /// merged sites'). The sites don't say when something was favorited.
     pub favorited_at: i64,
     /// Its place in the site's own favorites list (0 first).
@@ -564,7 +564,7 @@ pub struct LocalFile {
     pub in_hydrus: bool,
     /// A filename match in mapped storage, not confirmed Hydrus membership.
     pub mapped_hydrus: bool,
-    /// StashDDL's copy is gone: `dest` is Hydrus's copy (or the file can't
+    /// The Argonaut's copy is gone: `dest` is Hydrus's copy (or the file can't
     /// be reached right now).
     pub hydrus_only: bool,
     /// What sending it to Hydrus ran into or left out (an archive that
@@ -1524,7 +1524,7 @@ impl Core {
         }
         self.note_previews(posts);
         // Every post that passes through is looked at for links to hosts
-        // StashDDL can't download from (lists too, as far as they go).
+        // The Argonaut can't download from (lists too, as far as they go).
         for p in posts {
             self.log_unsupported_links(p);
         }
@@ -4867,7 +4867,7 @@ impl Core {
                     "durationMs": f.duration_ms.or_else(|| l.and_then(|l| l.duration_ms)),
                 })
             }).collect::<Vec<_>>(),
-            "savedBy": concat!("StashDDL ", env!("CARGO_PKG_VERSION")),
+            "savedBy": concat!("The Argonaut ", env!("CARGO_PKG_VERSION")),
         });
         write_post_metadata(path, &meta)?;
         Ok(())
@@ -10064,7 +10064,7 @@ mod user_db_timing {
     #[test]
     #[ignore]
     fn booru_share() {
-        let Ok(path) = std::env::var("STASHDDL_TIMING_DB") else { return };
+        let Ok(path) = std::env::var("ARGONAUT_TIMING_DB").or_else(|_| std::env::var("STASHDDL_TIMING_DB")) else { return };
         let path = std::path::PathBuf::from(path);
         let db = Db::open(&path).unwrap();
         let tmp = path.parent().unwrap().join("dirs");
@@ -10093,7 +10093,7 @@ mod user_db_timing {
     #[test]
     #[ignore]
     fn rule_blocks() {
-        let Ok(path) = std::env::var("STASHDDL_TIMING_DB") else { return };
+        let Ok(path) = std::env::var("ARGONAUT_TIMING_DB").or_else(|_| std::env::var("STASHDDL_TIMING_DB")) else { return };
         let path = std::path::PathBuf::from(path);
         let db = Db::open(&path).unwrap();
         let tmp = path.parent().unwrap().join("dirs");
@@ -10135,11 +10135,11 @@ mod user_db_timing {
     }
 
     /// Times the slow pages against a copy of a real database
-    /// (STASHDDL_TIMING_DB). Run by hand.
+    /// (ARGONAUT_TIMING_DB). Run by hand.
     #[test]
     #[ignore]
     fn time_pages() {
-        let Ok(path) = std::env::var("STASHDDL_TIMING_DB") else { return };
+        let Ok(path) = std::env::var("ARGONAUT_TIMING_DB").or_else(|_| std::env::var("STASHDDL_TIMING_DB")) else { return };
         let path = std::path::PathBuf::from(path);
         let t = std::time::Instant::now();
         let db = Db::open(&path).unwrap();

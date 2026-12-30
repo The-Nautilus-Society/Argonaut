@@ -280,7 +280,7 @@ fn start_background_workers(core: Arc<Core>) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     env_logger::Builder::from_env(
-        env_logger::Env::default().default_filter_or("info,stashddl_lib=debug"),
+        env_logger::Env::default().default_filter_or("info,argonaut_lib=debug"),
     )
     // Local time, so the lines match the day the file is named after.
     .format(|buf, r| {
@@ -298,7 +298,7 @@ pub fn run() {
     .init();
 
     tauri::Builder::<core::Rt>::new()
-        // First, so a second launch (e.g. opening a stashddl:// link) hands its
+        // First, so a second launch (e.g. opening an argonaut:// or legacy link) hands its
         // arguments to the running app and quits. With the deep-link feature
         // the links among them reach the deep-link handler below.
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {

@@ -8,6 +8,7 @@ import { StashMascot } from "./StashMascot";
 type Layout = { bytes: number; optimized: boolean };
 export type OptimizationProgress = { job: ActivityJob | null; error: string | null; mode?: "optimize" | "backup"; sanitize?: boolean; canChoose?: boolean; backupElapsedSeconds?: number | null; backupAverageSeconds?: number | null; backupSampleCount?: number | null };
 
+// Keep the existing local-storage key so an upgrade does not reset reminders.
 const notice = "stashddl.databaseOptimizationNotice.v1";
 const day = 24 * 60 * 60 * 1000;
 const threshold = 1024 ** 3;
