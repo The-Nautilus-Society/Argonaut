@@ -36,6 +36,10 @@ pub struct OverlapPost {
     pub post_id: String,
     pub post_title: Option<String>,
     pub files: i64,
+    /// Distinct attachments in a complete cached post, if known.
+    pub total_files: Option<i64>,
+    /// Listed attachments whose exact content hash is not known.
+    pub unverified_files: i64,
 }
 
 /// What an archive of this post shares with the creator's other files.
@@ -416,32 +420,70 @@ fn hash_candidates(core: &Core, archive_id: i64, post_id: Option<&str>) -> Resul
     if sizes.is_empty() {
         return Ok(());
     }
-    let todo: Vec<(i64, String, String, Option<i64>)> = conn
+    let todo: Vec<(i64, String, Option<i64>)> = conn
         .prepare(
-            "SELECT id, url, dest, size FROM library_files
+            "SELECT id, dest, size FROM library_files
              WHERE site = ?1 AND service = ?2 AND creator_id = ?3 AND sha256 IS NULL
+               AND missing_at IS NULL AND (extracted_to IS NULL OR dest<>extracted_to)
                AND (?4 IS NULL OR post_id = ?4)",
         )?
         .query_map(params![site, service, creator_id, post_id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         })?
         .collect::<std::result::Result<_, _>>()?;
     drop(conn);
-    for (id, url, dest, size) in todo {
+    for (id, dest, size) in todo {
         let size = size.or_else(|| std::fs::metadata(&dest).ok().map(|m| m.len() as i64));
         if !size.is_some_and(|s| sizes.contains(&s)) {
             continue;
         }
-        let sha = crate::download::sha_in_path(&url)
-            .or_else(|| crate::download::sha256_of(Path::new(&dest)).ok());
-        if let Some(sha) = sha {
+        // A filename or source URL hash is not evidence of the bytes of a
+        // previously saved file, which could have been replaced on disk.
+        let path = Path::new(&dest);
+        let Ok(before) = std::fs::symlink_metadata(path) else { continue };
+        if !before.is_file() { continue; }
+        if let Ok(sha) = crate::download::sha256_of(path) {
+            if !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() &&
+                m.len()==before.len() && m.modified().ok()==before.modified().ok()) { continue; }
             core.db.conn()?.execute(
-                "UPDATE library_files SET sha256 = ?2 WHERE id = ?1",
-                params![id, sha.to_ascii_lowercase()],
+                "UPDATE library_files SET sha256 = ?2 WHERE id = ?1 AND dest = ?3 AND sha256 IS NULL",
+                params![id, sha, dest],
             )?;
         }
     }
     Ok(())
+}
+
+/// Count distinct current attachment URLs, not archive member rows. Only
+/// a full cached post can establish a denominator; partial listings have
+/// unknown coverage rather than a misleading full-coverage check.
+fn count_post_coverage(
+    post: &crate::sites::Post,
+    local_hashes: &HashMap<String, String>,
+    member_hashes: &HashSet<String>,
+) -> Option<(i64, i64, i64)> {
+    if !post.is_detail || post.unlisted_files > 0 || post.preview.is_some() || post.files.is_empty() {
+        return None;
+    }
+    let valid = |hash: &str| (hash.len()==64 && hash.bytes().all(|c| c.is_ascii_hexdigit()))
+        .then(|| hash.to_ascii_lowercase());
+    let mut attachments = HashMap::<&str, Option<String>>::new();
+    for file in &post.files {
+        let advertised = file.sha256.as_deref().and_then(valid);
+        let local = local_hashes.get(&file.url).and_then(|h| valid(h));
+        let sha = if post.is_preview_attachment(file)
+            || advertised.as_ref().zip(local.as_ref()).is_some_and(|(a,b)| a!=b) {
+            None
+        } else {
+            advertised.or(local)
+        };
+        attachments.entry(file.url.as_str())
+            .and_modify(|old| if *old != sha { *old = None; })
+            .or_insert(sha);
+    }
+    let matched = attachments.values().filter(|h| h.as_ref().is_some_and(|h| member_hashes.contains(h))).count() as i64;
+    let unknown = attachments.values().filter(|h| h.is_none()).count() as i64;
+    Some((matched,attachments.len() as i64,unknown))
 }
 
 /// Archive links for one post: which of its files are in an archive, and
@@ -543,9 +585,9 @@ pub fn post_links(
             [id],
             |r| r.get(0),
         )?;
-        let posts = conn
+        let mut posts = conn
             .prepare(
-                "SELECT lf.post_id, p.title, COUNT(DISTINCT af.rel_path) AS n
+                "SELECT lf.post_id, p.title, COUNT(DISTINCT lf.url) AS n
                  FROM archive_files af
                  JOIN library_files a ON a.id = af.archive_id
                  JOIN library_files lf ON lower(lf.sha256) = af.sha256 AND lf.id != a.id
@@ -560,9 +602,38 @@ pub fn post_links(
                     post_id: r.get(0)?,
                     post_title: r.get(1)?,
                     files: r.get(2)?,
+                    total_files: None,
+                    unverified_files: 0,
                 })
             })?
-            .collect::<std::result::Result<_, _>>()?;
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        if let Ok(source) = crate::sites::SiteId::parse(site) {
+            let hashes: HashSet<String> = conn.prepare_cached(
+                "SELECT DISTINCT lower(sha256) FROM archive_files WHERE archive_id=?1",
+            )?.query_map([id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            for overlap in &mut posts {
+                let Some(post) = Core::cached_post_on(&conn, source, service, creator_id, &overlap.post_id)? else { continue };
+                if !post.is_detail || post.unlisted_files > 0 || post.preview.is_some() || post.files.is_empty() {
+                    continue;
+                }
+                // No disk reads or remote requests for coverage. A previously
+                // verified original saved under this exact attachment URL can
+                // fill in a missing hash; preview/revision copies cannot.
+                let local: HashMap<String,String> = conn.prepare_cached(
+                    "SELECT url, MIN(lower(sha256)) FROM library_files
+                     WHERE site=?1 AND service=?2 AND creator_id=?3 AND post_id=?4
+                       AND missing_at IS NULL AND revision IS NULL AND quality IS NULL
+                       AND sha256 IS NOT NULL AND (extracted_to IS NULL OR dest<>extracted_to)
+                     GROUP BY url HAVING COUNT(DISTINCT lower(sha256))=1",
+                )?.query_map(params![site,service,creator_id,overlap.post_id], |r| Ok((r.get(0)?,r.get(1)?)))?
+                    .collect::<rusqlite::Result<_>>()?;
+                if let Some((matched,total,unknown)) = count_post_coverage(&post,&local,&hashes) {
+                    overlap.files = matched;
+                    overlap.total_files = Some(total);
+                    overlap.unverified_files = unknown;
+                }
+            }
+        }
         out.archives.push(ArchiveOverlap {
             archive_id: *id,
             members,
@@ -1109,6 +1180,7 @@ async fn extract_inner(
             ..
         }) => {
             let delete = delete.unwrap_or_else(|| core.settings().delete_archives_after_extract);
+            let save = core.content_commit.lock().await;
             let archive_deleted = if let Some(expected) = automatic.filter(|_| automatic_delete) {
                 let owner = core.clone();
                 let folder = dest.clone();
@@ -1123,6 +1195,7 @@ async fn extract_inner(
                 log::warn!("after extracting archive {id}: {e}");
                 false
             });
+            drop(save);
             if core.settings().warm_extracted_thumbnails {
                 job.archive_phase(name, "Generating thumbnails");
                 crate::media::warm_extracted_thumbnails(core, id, Path::new(&dest), &job).await;
@@ -1359,6 +1432,15 @@ mod tests {
         std::fs::write(pack.join("a.png"), b"image A").unwrap();
         std::fs::write(pack.join("sub/b.png"), b"image B").unwrap();
         std::fs::write(pack.join("extra.png"), b"only in the zip").unwrap();
+        // A misleading URL-shaped SHA must not associate different bytes.
+        let sha_a = crate::download::sha256_of(&pack.join("a.png")).unwrap();
+        let wrong = tmp.join("wrong.png");
+        std::fs::write(&wrong, b"image X").unwrap();
+        db.conn().unwrap().execute(
+            "INSERT INTO library_files(id,site,service,creator_id,post_id,url,dest,name,size,completed_at)
+             VALUES(5,'pawchive','patreon','c','wrong',?1,?2,'wrong.png',7,0)",
+            params![format!("https://x/{sha_a}.png"),wrong.to_string_lossy()],
+        ).unwrap();
 
         // Opening the archive's post indexes the earlier extraction.
         let l = super::post_links(&core, "pawchive", "patreon", "c", "p3").unwrap();
@@ -1383,6 +1465,42 @@ mod tests {
             .collect();
         posts.sort();
         assert_eq!(posts, vec![("p1", 1), ("p2", 1)]);
+        assert!(a.posts.iter().all(|p| p.total_files.is_none()));
+        assert_ne!(db.conn().unwrap().query_row("SELECT sha256 FROM library_files WHERE id=5", [], |r| r.get::<_,String>(0)).unwrap(), sha_a);
+
+        // Complete cached attachment listings must count even known matching
+        // files that were never saved separately. Repeated members and URLs
+        // do not inflate the coverage; unknown hashes are not absent.
+        let sha_extra = crate::download::sha256_of(&pack.join("extra.png")).unwrap();
+        let post = |id: &str, detail: bool, files: serde_json::Value| -> crate::sites::Post {
+            serde_json::from_value(serde_json::json!({
+                "site":"pawchive", "service":"patreon", "creatorId":"c", "id":id,
+                "title":id, "text":"", "published":0, "added":0, "tags":[],
+                "isDetail":detail, "files":files
+            })).unwrap()
+        };
+        let file = |url: &str, sha: Option<&str>| serde_json::json!({
+            "url":url, "name":"file.png", "kind":"image", "sha256":sha
+        });
+        let p1files = serde_json::json!([
+            file("https://x/a.png",None), file("https://x/never-saved.png",Some(&sha_extra)),
+            file("https://x/never-saved.png",Some(&sha_extra))
+        ]);
+        core.store_post_data(&post("p1",true,p1files.clone())).unwrap();
+        let sha_c = crate::download::sha256_of(&tmp.join("p2/c.png")).unwrap();
+        core.store_post_data(&post("p2",true,serde_json::json!([
+            file("https://x/b.png",None),file("https://x/c.png",Some(&sha_c)),file("https://x/unknown.png",None)
+        ]))).unwrap();
+        std::fs::write(pack.join("copy.png"),b"image A").unwrap();
+        super::index(&core,4,&pack).unwrap();
+        let result = super::post_links(&core,"pawchive","patreon","c","p3").unwrap();
+        let found = &result.archives[0].posts;
+        let full = found.iter().find(|p| p.post_id=="p1").unwrap();
+        assert_eq!((full.files,full.total_files,full.unverified_files),(2,Some(2),0));
+        let partial = found.iter().find(|p| p.post_id=="p2").unwrap();
+        assert_eq!((partial.files,partial.total_files,partial.unverified_files),(1,Some(3),1));
+        let incomplete = post("p1",false,p1files);
+        assert!(super::count_post_coverage(&incomplete,&Default::default(),&Default::default()).is_none());
 
         let l = super::post_links(&core, "pawchive", "patreon", "c", "p2").unwrap();
         assert_eq!(l.files.len(), 1, "only b.png is in the zip");
@@ -1573,8 +1691,29 @@ mod tests {
             )
             .unwrap();
         }
+        conn.execute(
+            "INSERT INTO library_files(id,site,service,creator_id,post_id,url,dest,name,size,completed_at)
+             VALUES(4,'pawchive','patreon','another','other','other-part',?1,'Set.part2.rar',4,0)",
+            [tmp.join("post/Set.part2.rar").to_string_lossy()],
+        ).unwrap();
         drop(conn);
         let folder = tmp.join("post/Set").to_string_lossy().into_owned();
+        assert!(!core.after_extract(1, &folder, true).unwrap());
+        assert!(tmp.join("post/Set.part1.rar").exists() && tmp.join("post/Set.part2.rar").exists());
+        let conn = db.conn().unwrap();
+        assert_eq!(conn.query_row("SELECT dest FROM library_files WHERE id=4", [], |r| r.get::<_,String>(0)).unwrap(),tmp.join("post/Set.part2.rar").to_string_lossy());
+        conn.execute("UPDATE library_files SET creator_id='c',post_id='p',url='other-part',sha256=?1,dest=?2 WHERE id=4",
+            params!["f".repeat(64),tmp.join("post/SET.PART2.RAR").to_string_lossy()]).unwrap();
+        drop(conn);
+        assert!(!core.after_extract(1, &folder, true).unwrap());
+        assert!(tmp.join("post/Set.part1.rar").exists() && tmp.join("post/Set.part2.rar").exists());
+        db.conn().unwrap().execute("DELETE FROM library_files WHERE id=4", []).unwrap();
+        let untracked = tmp.join("post/Set.part3.rar");
+        std::fs::write(&untracked,b"untracked").unwrap();
+        assert!(!core.after_extract(1, &folder, true).unwrap());
+        assert!(tmp.join("post/Set.part1.rar").exists() && tmp.join("post/Set.part2.rar").exists());
+        assert_eq!(std::fs::read(&untracked).unwrap(),b"untracked");
+        std::fs::remove_file(untracked).unwrap();
         assert!(core.after_extract(1, &folder, true).unwrap());
         assert!(
             !tmp.join("post/Set.part1.rar").exists() && !tmp.join("post/Set.part2.rar").exists()

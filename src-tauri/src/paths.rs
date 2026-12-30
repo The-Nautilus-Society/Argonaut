@@ -3,6 +3,8 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+use sha2::{Digest, Sha256};
+
 use crate::settings::Settings;
 use crate::sites::{MediaFile, Post};
 
@@ -118,6 +120,25 @@ fn date_parts(ts: i64) -> (String, String, String) {
     }
 }
 
+/// Keep the ID suffix even when a creator name is very long. A changed or
+/// excessively long ID token receives a stable digest rather than colliding
+/// after filesystem sanitization. Ordinary numeric IDs stay fully visible.
+pub(crate) fn identity_component(creator_name: &str, creator_id: &str, extra: bool) -> String {
+    let raw_id = sanitize(creator_id);
+    let mut id = raw_id.clone();
+    if raw_id != creator_id || id.len() > 64 || extra {
+        truncate_bytes(&mut id, 40);
+        let digest = hex::encode(Sha256::digest(creator_id.as_bytes()));
+        id.push('-');
+        id.push_str(&digest[..16]);
+    }
+    let suffix = format!(" [{id}]");
+    let mut name = sanitize(if creator_name.trim().is_empty() { creator_id } else { creator_name });
+    name = name.chars().take(MAX_COMPONENT.saturating_sub(suffix.chars().count())).collect();
+    truncate_bytes(&mut name, MAX_COMPONENT_BYTES - 1 - suffix.len());
+    sanitize(&format!("{}{suffix}", name.trim_end_matches(['.', ' '])))
+}
+
 /// The creator's folder (the rendered creator template under the root).
 pub fn creator_dir(
     s: &Settings,
@@ -126,6 +147,10 @@ pub fn creator_dir(
     creator_id: &str,
     creator_name: &str,
 ) -> PathBuf {
+    if s.creator_template == crate::settings::DEFAULT_CREATOR_TEMPLATE {
+        return PathBuf::from(&s.download_root).join(sanitize(service))
+            .join(identity_component(creator_name, creator_id, false));
+    }
     let mut vars: HashMap<&str, String> = HashMap::new();
     vars.insert("site", site.to_string());
     vars.insert("service", service.to_string());
@@ -155,6 +180,10 @@ pub struct PostPaths {
 }
 
 pub fn post_paths(s: &Settings, post: &Post, creator_name: &str) -> PostPaths {
+    post_paths_at(s, post, creator_name, None)
+}
+
+pub(crate) fn post_paths_at(s: &Settings, post: &Post, creator_name: &str, pinned: Option<PathBuf>) -> PostPaths {
     let (date, year, month) = date_parts(post.published);
     let mut vars: HashMap<&str, String> = HashMap::new();
     vars.insert("site", post.site.as_str().to_string());
@@ -174,10 +203,14 @@ pub fn post_paths(s: &Settings, post: &Post, creator_name: &str) -> PostPaths {
     vars.insert("year", year);
     vars.insert("month", month);
 
-    let mut dir = PathBuf::from(&s.download_root);
-    for c in render(&s.creator_template, &vars) {
-        dir.push(c);
-    }
+    let mut dir = pinned.unwrap_or_else(|| {
+        if s.creator_template == crate::settings::DEFAULT_CREATOR_TEMPLATE {
+            return creator_dir(s, post.site.as_str(), &post.service, &post.creator_id, creator_name);
+        }
+        let mut dir = PathBuf::from(&s.download_root);
+        for c in render(&s.creator_template, &vars) { dir.push(c); }
+        dir
+    });
     let creator_dir = dir.clone();
     let post_parts = render(&s.post_template, &vars);
     let flat = post_parts.is_empty() || s.post_template.trim().is_empty();
@@ -335,7 +368,7 @@ pub(crate) mod tests {
         let p = post_paths(&s, &post(), "Some Artist");
         assert_eq!(
             p.post_dir,
-            PathBuf::from("/dl/patreon/Some Artist/2026-01-07 Hello_ World _ Part_ [999]")
+            PathBuf::from("/dl/patreon/Some Artist [123]/2026-01-07 Hello_ World _ Part_ [999]")
         );
         let f = MediaFile {
             preview_only: false,

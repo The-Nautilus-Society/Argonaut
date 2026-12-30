@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
-use r2d2_sqlite::rusqlite::{params, Connection};
+use r2d2_sqlite::rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tauri::{Emitter, State};
@@ -922,6 +922,37 @@ fn profile_matches(p: &Profile, token: &str) -> bool {
             || p.social_queries.iter().any(|q|q.identifier.contains(t)),
     };
     matched != negated
+}
+
+/// Resolve a single account without building or searching the profile list.
+pub(crate) fn preferred_profile_name(conn: &Connection, service: &str, id: &str) -> Result<Option<String>> {
+    let account_name = |service: &str, id: &str| -> Result<Option<String>> {
+        Ok(conn.query_row(
+            "SELECT COALESCE(NULLIF(display_name,''),NULLIF(name,'')) FROM creators
+             WHERE service=?1 AND id=?2 AND COALESCE(name,'')<>'' ORDER BY site LIMIT 1",
+            params![service,id], |r| r.get::<_, Option<String>>(0),
+        ).optional()?.flatten())
+    };
+    let choice: Option<(String, String)> = conn.query_row(
+        "WITH scope(service,id) AS (
+            SELECT ?1,?2 UNION SELECT service,creator_id FROM account_groups WHERE grp =
+                (SELECT grp FROM account_groups WHERE service=?1 AND creator_id=?2)
+         ) SELECT n.mode,n.value FROM scope s JOIN creator_profile_names n
+            ON n.service=s.service AND n.creator_id=s.id
+         ORDER BY n.source='user' DESC,n.service,n.creator_id LIMIT 1",
+        params![service,id], |r| Ok((r.get(0)?,r.get(1)?)),
+    ).optional()?;
+    if let Some((mode, value)) = choice {
+        if mode == "text" && !value.trim().is_empty() { return Ok(Some(value)); }
+        if mode == "account" {
+            if let Some((s,i)) = account_ref(&value) {
+                if accounts::self_group(conn,service,id)?.iter().any(|(a,b)| a==s && b==i) {
+                    if let Some(name) = account_name(s,i)? { return Ok(Some(name)); }
+                }
+            }
+        }
+    }
+    account_name(service,id)
 }
 
 fn list_profiles(conn: &Connection, query: &str, offset: usize, limit: usize) -> Result<ProfilePage> {

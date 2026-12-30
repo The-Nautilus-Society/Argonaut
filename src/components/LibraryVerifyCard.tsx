@@ -28,6 +28,15 @@ export function LibraryVerifyCard() {
     onError: (error) => notify(String(error), "err"),
     onSettled: () => qc.invalidateQueries({ queryKey: key }),
   });
+  const recorded = useMutation({
+    mutationFn: api.previewRecordedLibraryDuplicates,
+    onError: (error) => notify(String(error), "err"),
+  });
+  const cancelRecorded = useMutation({
+    mutationFn: api.cancelRecordedLibraryDuplicates,
+    onError: (error) => notify(String(error), "err"),
+  });
+  const saved = recorded.data;
   const duplicates = useMutation({
     mutationFn: api.previewLibraryDuplicates,
     onError: (error) => notify(String(error), "err"),
@@ -46,25 +55,40 @@ export function LibraryVerifyCard() {
         {v?.running ? (
           <button className="btn" disabled={stop.isPending} onClick={() => stop.mutate()}>Stop verification</button>
         ) : (
-          <button className="btn" disabled={start.isPending || repair.isPending || duplicates.isPending || v?.repairing} onClick={() => start.mutate()}>
+          <button className="btn" disabled={start.isPending || repair.isPending || duplicates.isPending || recorded.isPending || v?.repairing} onClick={() => start.mutate()}>
             Verify file hashes
           </button>
         )}
         {v && v.repairable > 0 && !v.running && (
-          <button className="btn" disabled={repair.isPending || v.repairing || start.isPending || duplicates.isPending} onClick={enqueue}>
+          <button className="btn" disabled={repair.isPending || v.repairing || start.isPending || duplicates.isPending || recorded.isPending} onClick={enqueue}>
             {repair.isPending || v.repairing ? "Checking before queueing…" : "Queue replacement downloads…"}
           </button>
         )}
       </div>
       <div className="col gap-s">
         <h3>Exact duplicate preview</h3>
-        <p className="muted small">Check already hashed downloads and extracted archive members for identical SHA-256 bytes at different paths. This is read-only; nothing is removed or moved.</p>
+        <p className="muted small">Check downloaded files and extracted archive members using their saved SHA-256. The quick check reads only the database, even when the download drive is offline. Verify the actual bytes separately before relying on the matches. Neither check removes or moves anything.</p>
         <div className="row gap wrap">
-          <button className="btn" disabled={duplicates.isPending || v?.running || v?.repairing}
+          <button className="btn" disabled={recorded.isPending || duplicates.isPending || start.isPending || repair.isPending || v?.running || v?.repairing}
+            onClick={() => recorded.mutate()}>
+            {recorded.isPending ? "Checking saved hashes…" : "Check saved hashes"}
+          </button>
+          {recorded.isPending && <button className="btn" disabled={cancelRecorded.isPending} onClick={() => cancelRecorded.mutate()}>Stop saved hash check</button>}
+          <button className="btn" disabled={recorded.isPending || duplicates.isPending || start.isPending || repair.isPending || v?.running || v?.repairing}
             onClick={() => duplicates.mutate()}>
-            {duplicates.isPending ? "Checking duplicate paths…" : "Preview exact duplicates"}
+            {duplicates.isPending ? "Verifying duplicate paths…" : "Verify duplicate files on disk"}
           </button>
         </div>
+        {saved && (saved.cancelled ? <p className="muted small">Saved hash check stopped.</p> : <div className="muted small">
+          <p>{saved.recordedGroups.toLocaleString()} recorded matching groups, {saved.recordedPaths.toLocaleString()} distinct recorded paths, {saved.additionalPaths.toLocaleString()} potential extra paths. {saved.extraLogicalReferences.toLocaleString()} extra references point to the same recorded paths (not additional copies). {saved.conflictingPaths.toLocaleString()} path(s) with conflicting saved hashes and {saved.conflictingSizeGroups.toLocaleString()} group(s) with inconsistent saved sizes excluded.</p>
+          <p>Up to {formatBytes(saved.potentialBytes)} of recorded extra bytes{saved.unknownSizeGroups > 0 ? `; ${saved.unknownSizeGroups.toLocaleString()} groups have unknown sizes` : ""}. This is a database estimate, not verified current contents or disk space: some paths may be missing, changed, aliases or hard links. Files with no saved SHA-256 are not included.</p>
+          {saved.examples.length > 0 && <details>
+            <summary>Recorded examples (up to 20 groups)</summary>
+            <ul>{saved.examples.map((paths,i) => <li key={i}><ul>
+              {paths.map(path => <li key={path}><code style={{ overflowWrap: "anywhere" }}>{path}</code></li>)}
+            </ul></li>)}</ul>
+          </details>}
+        </div>)}
         {d && <div className="muted small">
           <p>{d.verifiedGroups.toLocaleString()} matching groups, {d.verifiedPaths.toLocaleString()} verified paths, {d.additionalPaths.toLocaleString()} additional paths across {d.candidateGroups.toLocaleString()} candidate groups. {d.unavailableOrChanged.toLocaleString()} missing, unreadable or changed path(s) excluded.</p>
           <p>At most {formatBytes(d.potentialBytes)} of repeated file bytes. Some may already share storage through hard links; physical space saved could be lower. Files without known hashes are not included. Editing a hard-linked file in place changes its other linked names too.</p>

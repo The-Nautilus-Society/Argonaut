@@ -2382,7 +2382,7 @@ async fn round(core: &Arc<Core>, c: &HydrusClient, session: &mut Session) -> Res
                 mark(core, &c.id, row.id, state, note.as_deref())?;
                 session.send_progress.settle(row.id, Some(state), &job);
                 if state == "done" {
-                    drop_media_archive(core, row);
+                    drop_media_archive(core, row).await;
                 }
             }
             Err(e @ Error::NetworkPaused) => return Err(e),
@@ -2920,7 +2920,7 @@ async fn send_archive(
 
 /// Once every client an archive of only images and videos goes to has what
 /// was inside, delete the archive (Settings); its extracted files stay.
-fn drop_media_archive(core: &Core, row: &Row) {
+async fn drop_media_archive(core: &Core, row: &Row) {
     let settings = core.settings().hydrus;
     if !settings.drop_media_archives || !Path::new(&row.dest).is_file() {
         return;
@@ -2952,6 +2952,7 @@ fn drop_media_archive(core: &Core, row: &Row) {
     if !media_archive_in_hydrus(core, row.id, targets) {
         return;
     }
+    let _save = core.content_commit.lock().await;
     match core.after_extract(row.id, &folder.to_string_lossy(), true) {
         Ok(true) => log::info!(
             "hydrus: deleted {} (its images and videos are in Hydrus)",
@@ -3239,7 +3240,7 @@ fn record_found(
         .clone()
         .filter(|n| !n.trim().is_empty())
         .unwrap_or_else(|| post.creator_id.clone());
-    let pp = crate::paths::post_paths(settings, post, &name);
+    let pp = crate::creator_paths::post_paths(&core.db, settings, post, &name)?;
     let dest = pp.post_dir.join(crate::paths::file_name(
         settings,
         post,

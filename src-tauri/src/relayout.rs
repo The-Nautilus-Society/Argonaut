@@ -179,8 +179,9 @@ fn rearrange(core: &Core, old_s: &Settings, new_s: &Settings) -> Result<MoveProg
             continue;
         };
         let name = creator_name(core, site, &service, &creator_id)?;
-        let old_pp = paths::post_paths(old_s, &post, &name);
-        let new_pp = paths::post_paths(new_s, &post, &name);
+        let old_pp = crate::creator_paths::recorded_post_paths(&core.db, old_s, &post, &name)?
+            .unwrap_or_else(|| paths::post_paths(old_s, &post, &name));
+        let new_pp = crate::creator_paths::post_paths(&core.db, new_s, &post, &name)?;
         let was = move_post(core, old_s, new_s, &post, &old_pp, &new_pp, &mut p)?;
         old_dirs.insert(was.post_dir.clone());
         // Also where the old pattern puts it: left empty by a rearranging
@@ -300,15 +301,20 @@ fn sweep(
             },
         };
         let name = creator_name(core, r.site, &r.service, &r.creator_id)?;
-        let new_pp = paths::post_paths(new_s, &post, &name);
+        let new_pp = crate::creator_paths::post_paths(&core.db, new_s, &post, &name)?;
         if dir == new_pp.post_dir || new_pp.post_dir.starts_with(&dir) || dir.starts_with(&new_pp.post_dir) {
+            continue;
+        }
+        // This folder contains a tracked path the per-post move explicitly
+        // left alone (e.g. an ambiguous legacy case-only identity).
+        if p.conflicts.iter().any(|path| Path::new(path).starts_with(&dir)) {
             continue;
         }
         // Another post's library files in it: not this post's own folder.
         let prefix = format!("{}{}", dir.to_string_lossy(), std::path::MAIN_SEPARATOR);
         let others: i64 = core.db.conn()?.query_row(
-            "SELECT COUNT(*) FROM library_files WHERE substr(dest, 1, length(?5)) = ?5
-               AND NOT (site = ?1 AND service = ?2 AND creator_id = ?3 AND post_id = ?4)",
+            &format!("SELECT COUNT(*) FROM library_files WHERE substr(dest, 1, length(?5)) = ?5 COLLATE {path_collation}
+               AND NOT (site = ?1 AND service = ?2 AND creator_id = ?3 AND post_id = ?4)", path_collation=crate::download::PATH_COLLATION),
             params![r.site.as_str(), r.service, r.creator_id, r.post_id, prefix],
             |row| row.get(0),
         )?;
@@ -522,12 +528,35 @@ fn move_post(
         )?
         .query_map(key, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<std::result::Result<_, _>>()?;
+    // A shared physical file belongs to the oldest retained mapping for
+    // layout purposes. Other posts must not move it into their own folder
+    // (or choose that other post's folder as their metadata source).
+    let shared: HashMap<String, bool> = conn.prepare_cached(
+        "SELECT DISTINCT l.dest, EXISTS(SELECT 1 FROM library_files owner
+             WHERE owner.id=(SELECT MIN(a.id) FROM library_files a WHERE a.dest=l.dest)
+               AND owner.site=l.site AND owner.service=l.service
+               AND owner.creator_id=l.creator_id AND owner.post_id=l.post_id)
+         FROM library_files l
+         WHERE l.site=?1 AND l.service=?2 AND l.creator_id=?3 AND l.post_id=?4
+           AND EXISTS(SELECT 1 FROM library_files a WHERE a.dest=l.dest
+             AND NOT (a.site=l.site AND a.service=l.service
+                      AND a.creator_id=l.creator_id AND a.post_id=l.post_id))",
+    )?.query_map(key, |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<std::result::Result<_, _>>()?;
+    let ambiguous: HashSet<String> = conn.prepare_cached(
+        &format!("SELECT DISTINCT l.dest FROM library_files l
+         WHERE l.site=?1 AND l.service=?2 AND l.creator_id=?3 AND l.post_id=?4
+           AND EXISTS(SELECT 1 FROM library_files a WHERE a.dest=l.dest COLLATE {}
+             AND (a.dest<>l.dest OR (a.sha256 IS NOT NULL AND l.sha256 IS NOT NULL
+                  AND a.sha256<>l.sha256 COLLATE NOCASE)))", crate::download::PATH_COLLATION),
+    )?.query_map(key, |r| r.get(0))?.collect::<std::result::Result<_,_>>()?;
     // Where the post's files are now, as the library knows it: not where
     // the old pattern would put them today (a post's title or the
     // creator's name may have changed since, or an earlier rearranging may
     // have stopped partway).
     let mut parents: HashMap<PathBuf, usize> = HashMap::new();
     for dest in lib.iter().map(|(_, d, _, _)| d).chain(queued.iter().map(|(_, d, _)| d)) {
+        if shared.get(dest) == Some(&false) || ambiguous.contains(dest) { continue; }
         let d = Path::new(dest);
         if d.exists() {
             if let Some(parent) = d.parent() {
@@ -544,12 +573,12 @@ fn move_post(
     let own_folder = {
         let prefix = format!("{}{}", here.to_string_lossy(), std::path::MAIN_SEPARATOR);
         let others: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM library_files WHERE substr(dest, 1, length(?5)) = ?5
-               AND NOT (site = ?1 AND service = ?2 AND creator_id = ?3 AND post_id = ?4)",
+            &format!("SELECT COUNT(*) FROM library_files WHERE substr(dest, 1, length(?5)) = ?5 COLLATE {}
+               AND NOT (site = ?1 AND service = ?2 AND creator_id = ?3 AND post_id = ?4)", crate::download::PATH_COLLATION),
             params![post.site.as_str(), post.service, post.creator_id, post.id, prefix],
             |r| r.get(0),
         )?;
-        others == 0 && here != Path::new(&old_s.download_root)
+        others == 0 && ambiguous.is_empty() && here != Path::new(&old_s.download_root)
     };
     drop(conn);
     let count = post.files.len();
@@ -577,6 +606,15 @@ fn move_post(
         .chain(queued.iter().map(|(_, d, u)| (d, u)))
     {
         if moved.contains_key(dest) {
+            continue;
+        }
+        if ambiguous.contains(dest) {
+            p.conflicts.push(dest.clone());
+            moved.insert(dest.clone(), PathBuf::from(dest));
+            continue;
+        }
+        if shared.get(dest) == Some(&false) {
+            moved.insert(dest.clone(), PathBuf::from(dest));
             continue;
         }
         let to = target(dest, url);
@@ -650,8 +688,27 @@ fn move_post(
     };
     let mut conn = core.db.conn()?;
     let tx = conn.transaction()?;
+    // Move the shared owner once, and repoint every reference together.
+    // A conflict or unavailable file leaves every mapping at its old path.
+    for (dest, to) in &moved {
+        if shared.get(dest) != Some(&true) || Path::new(dest).exists() || !to.exists() {
+            continue;
+        }
+        let new_dest = to.to_string_lossy();
+        tx.execute(
+            "UPDATE library_files SET dest=?2,
+                extracted_to=CASE WHEN extracted_to=?1 THEN ?2 ELSE extracted_to END
+             WHERE dest=?1", params![dest, new_dest],
+        )?;
+        tx.execute(
+            "UPDATE OR IGNORE downloads SET dest=?2 WHERE dest=?1 AND status='done'",
+            params![dest, new_dest],
+        )?;
+    }
     for (rowid, dest, _, ext_to) in &lib {
-        let new_dest = now_at(dest, &moved[dest]);
+        let new_dest = if shared.get(dest) == Some(&true) && !moved[dest].exists() {
+            dest.clone()
+        } else { now_at(dest, &moved[dest]) };
         let new_ext = ext_to.as_ref().map(|t| match extracted.get(t) {
             Some(n) => now_at(t, n),
             None if t == dest => new_dest.clone(),
@@ -665,7 +722,9 @@ fn move_post(
     for (id, dest, _) in &queued {
         tx.execute(
             "UPDATE OR IGNORE downloads SET dest = ?2 WHERE id = ?1",
-            params![id, now_at(dest, &moved[dest])],
+            params![id, if shared.get(dest) == Some(&true) && !moved[dest].exists() {
+                dest.clone()
+            } else { now_at(dest, &moved[dest]) }],
         )?;
     }
     tx.commit()?;
@@ -696,6 +755,12 @@ fn move_file(core: &Core, from: &Path, to: &Path, p: &mut MoveProgress) -> Resul
         return move_tree(core, from, to, p);
     }
     if let Ok(there) = std::fs::metadata(to) {
+        // Windows case-only spellings (or a symlink resolving to the
+        // same location) are not two copies. Removing the "source"
+        // would delete the very destination we intend to retain.
+        if crate::relocate::same_location(from, to) {
+            return Ok(());
+        }
         let same = there.len() == m.len()
             && matches!(
                 (crate::download::sha256_of(from), crate::download::sha256_of(to)),
@@ -950,6 +1015,67 @@ mod tests {
             "SELECT dest FROM library_files WHERE name='a.png'", [], |r| r.get(0)
         ).unwrap();
         assert_eq!(dest, nested_pp.post_dir.join("a.png").to_string_lossy());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn case_only_relayout_does_not_delete_same_file() {
+        let tmp=tempfile::tempdir().unwrap();
+        let app=tauri::test::mock_app();
+        let (core,_)=test_core(tmp.path(),&app);
+        let old=tmp.path().join("Artwork.PNG");
+        let new=tmp.path().join("artwork.png");
+        std::fs::write(&old,b"same physical file").unwrap();
+        assert!(new.exists());
+        let mut progress=MoveProgress::default();
+        move_file(&core,&old,&new,&mut progress).unwrap();
+        assert_eq!(std::fs::read(new).unwrap(),b"same physical file");
+        let dir = tmp.path().join("EmptyFolder");
+        std::fs::create_dir_all(&dir).unwrap();
+        let alias = tmp.path().join("emptyfolder");
+        move_tree(&core, &dir, &alias, &mut progress).unwrap();
+        assert!(dir.is_dir() && alias.is_dir());
+        assert!(progress.conflicts.is_empty());
+    }
+
+    #[test]
+    fn shared_path_relayout_moves_owner_once_and_repoints_aliases() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tauri::test::mock_app();
+        let (core, old_s) = test_core(tmp.path(), &app);
+        let owner = post("2", 1_767_744_000, &["owner.png"]);
+        let mut alias = post("1", 1_767_744_000, &["alias.png"]);
+        alias.creator_id = "43".into();
+        let before = paths::post_paths(&old_s, &owner, "42").post_dir
+            .join(paths::file_name(&old_s, &owner, &owner.files[0], 0, 1));
+        std::fs::create_dir_all(before.parent().unwrap()).unwrap();
+        std::fs::write(&before, b"shared file").unwrap();
+        let (sha, _) = crate::download::hashes_of(&before).unwrap();
+        let conn = core.db.conn().unwrap();
+        // The alias sorts before its physical owner in the rearrange pass.
+        for p in [&owner, &alias] {
+            conn.execute("INSERT INTO posts(site,service,creator_id,id,title,published,has_detail,data,fetched_at)
+                VALUES('kemono','patreon',?1,?2,'Hello',?3,1,?4,0)",
+                params![p.creator_id,p.id,p.published,serde_json::to_string(p).unwrap()]).unwrap();
+            conn.execute("INSERT INTO library_files(site,service,creator_id,post_id,url,dest,name,sha256,size,completed_at)
+                VALUES('kemono','patreon',?1,?2,?3,?4,?5,?6,11,0)",
+                params![p.creator_id,p.id,p.files[0].url,before.to_string_lossy(),p.files[0].name,sha]).unwrap();
+        }
+        drop(conn);
+        let mut new_s = old_s.clone();
+        new_s.creator_template = "{service}/{creator}".into();
+        new_s.file_template = "{filename}".into();
+        let target = paths::post_paths(&new_s, &owner, "42").post_dir.join("owner.png");
+        let progress = rearrange(&core,&old_s,&new_s).unwrap();
+        assert!(progress.conflicts.is_empty(), "{:?}", progress.conflicts);
+        assert_eq!(std::fs::read(&target).unwrap(), b"shared file");
+        assert!(!before.exists());
+        let conn=core.db.conn().unwrap();
+        let paths: Vec<(String,String)> = conn.prepare("SELECT dest,name FROM library_files ORDER BY id").unwrap()
+            .query_map([],|r|Ok((r.get(0)?,r.get(1)?))).unwrap()
+            .collect::<std::result::Result<_,_>>().unwrap();
+        assert_eq!(paths,vec![(target.to_string_lossy().into_owned(),"owner.png".to_string()),
+            (target.to_string_lossy().into_owned(),"alias.png".to_string())]);
     }
 
     /// A rearranging stopped partway (one post moved, one caught between a

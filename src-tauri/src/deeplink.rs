@@ -307,6 +307,31 @@ pub(crate) fn managed_link_dir(root: &Path, dir: &Path) -> std::io::Result<bool>
     Ok(dir != root)
 }
 
+/// A legacy folder can be adopted after queue history was cleared only
+/// when an app-owned creator shortcut identifies this exact platform ID.
+pub(crate) fn owned_creator_folder(root: &Path, dir: &Path, service: &str, creator_id: &str) -> bool {
+    if !managed_link_dir(root, dir).unwrap_or(false) { return false; }
+    let Ok(entries) = std::fs::read_dir(dir) else { return false; };
+    let mut found = false;
+    // A configured flat post layout can contain many files. Don't scan the
+    // whole directory merely to guess ownership; no evidence means no adoption.
+    for entry in entries.take(64).flatten() {
+        let path = entry.path();
+        if !path.extension().and_then(|ext| ext.to_str()).is_some_and(|e| matches!(e,"url"|"desktop"|"webloc")) {
+            continue;
+        }
+        if let Ok(Some((_, url))) = read_owned_link(&path) {
+            if let Some(page) = target(&url) {
+                if page.post_id.is_none() {
+                    if page.service != service || page.creator_id != creator_id { return false; }
+                    found = true;
+                }
+            }
+        }
+    }
+    found
+}
+
 pub(crate) fn migrate_link(path: &Path, expected: &str) -> std::io::Result<bool> {
     let Some((body, url)) = read_owned_link(path)? else { return Ok(false) };
     if !url.starts_with("stashddl://") || route(&url) != route(expected) || route(expected).is_none() {

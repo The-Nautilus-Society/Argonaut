@@ -6,6 +6,18 @@ CREATE TABLE IF NOT EXISTS settings (
     value TEXT NOT NULL
 );
 
+-- Local storage routing only; never shared in creator-profile exports.
+-- A platform's exact creator ID pins the folder across mirror spellings.
+CREATE TABLE IF NOT EXISTS creator_folder_paths (
+    root TEXT NOT NULL,
+    service TEXT NOT NULL,
+    creator_id TEXT NOT NULL,
+    folder TEXT NOT NULL,
+    folder_key TEXT NOT NULL,
+    PRIMARY KEY (root, service, creator_id),
+    UNIQUE (root, folder_key)
+) WITHOUT ROWID;
+
 -- Hourly download measurements (sparse; no invented data before tracking).
 CREATE TABLE IF NOT EXISTS download_history_hours (
     hour INTEGER PRIMARY KEY,
