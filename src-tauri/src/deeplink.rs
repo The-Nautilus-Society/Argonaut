@@ -501,6 +501,16 @@ mod tests {
         assert_eq!(files.len(), 1);
         let body = std::fs::read_to_string(files[0].path()).unwrap();
         assert!(body.contains("stashddl://post/kemono/patreon/123/456"));
+        if cfg!(windows) {
+            assert_eq!(
+                body,
+                "[InternetShortcut]\r\nURL=stashddl://post/kemono/patreon/123/456\r\n"
+            );
+        }
+        assert_eq!(
+            route("stashddl://post/kemono/patreon/123/456").as_deref(),
+            route("argonaut://post/kemono/patreon/123/456").as_deref()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

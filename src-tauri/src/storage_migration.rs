@@ -1,6 +1,6 @@
 //! One-time data name migration. Runs before the normal database is opened.
 //! Legacy filenames stay isolated here so existing profiles keep their library.
-use std::{fs, path::{Path, PathBuf}, time::Duration};
+use std::{fs, path::{Path, PathBuf}, time::{Duration, Instant}};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use crate::error::{Error, Result};
 
@@ -13,6 +13,42 @@ const OLD_DIR: &str = "StashDDL-data";
 const OLD_DB: &str = "stashddl.db";
 const LEGACY_IDENTIFIER: &str = "com.cuddlebear92.stashddl";
 const SIDECARS: &[&str] = &["-wal", "-shm", "-journal"];
+
+/// Rebuildable leftovers that can sit in an OS identifier folder. A folder
+/// that contains only these is a cache, not a library.
+const CACHE_DIRS: &[&str] = &[
+    "EBWebView",
+    "thumbs",
+    "cache",
+    "WebKit",
+    "webkit",
+    "GPUCache",
+    "Code Cache",
+    "DawnCache",
+    "DawnGraphiteCache",
+    "DawnWebGPUCache",
+    "GrShaderCache",
+    "ShaderCache",
+    "GraphiteDawnCache",
+];
+const CACHE_FILES: &[&str] = &["desktop.ini", "Thumbs.db", ".DS_Store"];
+
+#[cfg(not(test))]
+const RETRY_DELAYS_MS: &[u64] = &[0, 50, 100, 200, 400, 800, 1600];
+const PREVIOUS_RUNTIME_WAIT: Duration = Duration::from_secs(8);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DirKind {
+    Missing,
+    Empty,
+    CacheOnly,
+    UserData,
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_RENAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 fn entry(path: &Path, directory: bool) -> Result<bool> {
     match fs::symlink_metadata(path) {
@@ -32,6 +68,63 @@ fn entry(path: &Path, directory: bool) -> Result<bool> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e.into()),
     }
+}
+
+fn name_eq(name: &str, expected: &str) -> bool {
+    name.eq_ignore_ascii_case(expected)
+}
+
+fn is_cache_dir_name(name: &str) -> bool {
+    CACHE_DIRS.iter().any(|expected| name_eq(name, expected))
+}
+
+fn is_cache_file_name(name: &str) -> bool {
+    CACHE_FILES.iter().any(|expected| name_eq(name, expected))
+}
+
+fn classify_identifier_dir(path: &Path) -> Result<DirKind> {
+    if !entry(path, true)? {
+        return Ok(DirKind::Missing);
+    }
+    let mut saw_any = false;
+    let mut cache_only = true;
+    for item in fs::read_dir(path)? {
+        let item = item?;
+        saw_any = true;
+        let name = item.file_name();
+        let name = name.to_string_lossy();
+        let meta = fs::symlink_metadata(item.path())?;
+        if meta.file_type().is_symlink() {
+            cache_only = false;
+            continue;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & 0x400 != 0 {
+                cache_only = false;
+                continue;
+            }
+        }
+        if meta.is_dir() {
+            if !is_cache_dir_name(&name) {
+                cache_only = false;
+            }
+        } else if meta.is_file() {
+            if !is_cache_file_name(&name) {
+                cache_only = false;
+            }
+        } else {
+            cache_only = false;
+        }
+    }
+    Ok(if !saw_any {
+        DirKind::Empty
+    } else if cache_only {
+        DirKind::CacheOnly
+    } else {
+        DirKind::UserData
+    })
 }
 
 fn refuse_sidecars(root: &Path, name: &str) -> Result<()> {
@@ -134,8 +227,45 @@ fn local_parent(path: &Path) -> Result<PathBuf> {
     Ok(parent)
 }
 
+fn retry_delays() -> &'static [u64] {
+    #[cfg(test)]
+    {
+        &[0, 0, 0]
+    }
+    #[cfg(not(test))]
+    {
+        RETRY_DELAYS_MS
+    }
+}
+
+fn move_new_with_retry(from: &Path, to: &Path) -> Result<()> {
+    let mut last = None;
+    for (attempt, delay) in retry_delays().iter().enumerate() {
+        if *delay > 0 {
+            std::thread::sleep(Duration::from_millis(*delay));
+        }
+        match move_new(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                log::warn!(
+                    "rename {} -> {} failed on attempt {}: {e}",
+                    from.display(),
+                    to.display(),
+                    attempt + 1
+                );
+                last = Some(e);
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| Error::other("rename failed")))
+}
+
 #[cfg(windows)]
 fn move_new(from: &Path, to: &Path) -> Result<()> {
+    #[cfg(test)]
+    if FAIL_RENAME.with(|flag| flag.get()) {
+        return Err(Error::other(rename_failure(from, to, 0x8007_0005u32 as i32, "Access is denied.")));
+    }
     use std::os::windows::ffi::OsStrExt;
     use windows::{core::PCWSTR, Win32::Storage::FileSystem::MoveFileW};
     let wide = |p: &Path| -> Result<Vec<u16>> {
@@ -166,6 +296,14 @@ fn rename_failure(from: &Path, to: &Path, code: i32, error: impl std::fmt::Displ
 
 #[cfg(not(windows))]
 fn move_new(from: &Path, to: &Path) -> Result<()> {
+    #[cfg(test)]
+    if FAIL_RENAME.with(|flag| flag.get()) {
+        return Err(Error::other(format!(
+            "could not rename \"{}\" to \"{}\": Access is denied. Fully quit all copies of The Argonaut, then try again.",
+            from.display(),
+            to.display()
+        )));
+    }
     if to.try_exists()? {
         return Err(Error::other(format!("destination already exists: {}", to.display())));
     }
@@ -205,14 +343,14 @@ fn migrate(root: &Path, legacy_root: Option<&Path>) -> Result<()> {
             // lost legacy profile. Resolve missing files before retrying.
             let name = locate_db(old)?.ok_or_else(|| Error::other("the old portable folder has no database"))?;
             settle_database(old, name, true)?;
-            move_new(old, root)?;
+            move_new_with_retry(old, root)?;
         }
     }
     match locate_db(root)? {
         // Handles both installed mode and a restart between the two moves.
         Some(OLD_DB) => {
             settle_database(root, OLD_DB, old_root.is_some())?;
-            move_new(&root.join(OLD_DB), &root.join(DB_FILE))?;
+            move_new_with_retry(&root.join(OLD_DB), &root.join(DB_FILE))?;
         }
         Some(_) => {}
         // A truly fresh directory may be missing or empty. Never replace
@@ -234,9 +372,56 @@ pub(crate) fn prepare(app_dir: &Path, system_data: &Path, portable: bool) -> Res
     Ok(root)
 }
 
-/// Move an installed OS folder from the legacy identifier to the current one.
-/// Portable profiles keep their data beside the executable and skip this.
-pub(crate) fn migrate_identifier_dir(current: &Path) -> Result<()> {
+fn remove_cache_only_dir(path: &Path) -> Result<()> {
+    match classify_identifier_dir(path)? {
+        DirKind::Missing => Ok(()),
+        DirKind::Empty => {
+            fs::remove_dir(path)?;
+            Ok(())
+        }
+        DirKind::CacheOnly => {
+            fs::remove_dir_all(path)?;
+            Ok(())
+        }
+        DirKind::UserData => Err(Error::other(format!(
+            "refusing to replace user data at {}",
+            path.display()
+        ))),
+    }
+}
+
+fn migrate_user_identifier_dir(legacy: &Path, current: &Path) -> Result<()> {
+    match classify_identifier_dir(current)? {
+        DirKind::Missing => {}
+        DirKind::Empty | DirKind::CacheOnly => remove_cache_only_dir(current)?,
+        DirKind::UserData => {
+            return Err(Error::other(format!(
+                "both {} and {} exist; neither was changed",
+                legacy.display(),
+                current.display()
+            )));
+        }
+    }
+    if let Some(parent) = current.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    move_new_with_retry(legacy, current).map_err(|e| {
+        Error::other(format!(
+            "The Argonaut could not safely migrate {}: {e}. No new library was created.",
+            current.display()
+        ))
+    })
+}
+
+/// Move an OS folder from the legacy identifier to the current one.
+/// Cache-only leftovers never block startup. Portable mode never blocks on
+/// these OS folders, because the library lives beside the executable.
+#[cfg(test)]
+fn migrate_identifier_dir(current: &Path) -> Result<()> {
+    migrate_os_identifier_dir(current, false)
+}
+
+pub(crate) fn migrate_os_identifier_dir(current: &Path, portable: bool) -> Result<()> {
     let Some(name) = current.file_name().and_then(|n| n.to_str()) else {
         return Ok(());
     };
@@ -244,29 +429,160 @@ pub(crate) fn migrate_identifier_dir(current: &Path) -> Result<()> {
         return Ok(());
     }
     let legacy = current.with_file_name(LEGACY_IDENTIFIER);
-    if !entry(&legacy, true)? {
+    let kind = match classify_identifier_dir(&legacy) {
+        Ok(kind) => kind,
+        Err(e) if portable => {
+            log::warn!(
+                "portable mode: could not inspect {}: {e}",
+                legacy.display()
+            );
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
+    match kind {
+        DirKind::Missing => return Ok(()),
+        DirKind::Empty => {
+            let _ = fs::remove_dir(&legacy);
+            return Ok(());
+        }
+        DirKind::CacheOnly => {
+            log::info!(
+                "leaving rebuildable cache folder {} in place; the new profile will start fresh",
+                legacy.display()
+            );
+            return Ok(());
+        }
+        DirKind::UserData => {}
+    }
+    if portable {
+        log::info!(
+            "portable mode: leaving OS identifier folder {} untouched",
+            legacy.display()
+        );
         return Ok(());
     }
-    if entry(current, true)? {
-        let empty = fs::read_dir(current)?.next().transpose()?.is_none();
-        if !empty {
-            return Err(Error::other(format!(
-                "both {} and {} exist; neither was changed",
-                legacy.display(),
-                current.display()
-            )));
+    migrate_user_identifier_dir(&legacy, current)
+}
+
+fn env_path(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name).map(PathBuf::from)
+}
+
+fn push_legacy_candidate(out: &mut Vec<PathBuf>, base: Option<PathBuf>) {
+    if let Some(base) = base {
+        out.push(base.join(LEGACY_IDENTIFIER));
+    }
+}
+
+fn legacy_os_profile_candidates() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    #[cfg(windows)]
+    {
+        push_legacy_candidate(&mut out, env_path("LOCALAPPDATA"));
+        push_legacy_candidate(&mut out, env_path("APPDATA"));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = env_path("HOME") {
+            out.push(home.join("Library/Application Support").join(LEGACY_IDENTIFIER));
+            out.push(home.join("Library/Caches").join(LEGACY_IDENTIFIER));
         }
-        fs::remove_dir(current)?;
     }
-    if let Some(parent) = current.parent() {
-        fs::create_dir_all(parent)?;
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let home = env_path("HOME");
+        push_legacy_candidate(
+            &mut out,
+            env_path("XDG_DATA_HOME").or_else(|| home.as_ref().map(|h| h.join(".local/share"))),
+        );
+        push_legacy_candidate(
+            &mut out,
+            env_path("XDG_CACHE_HOME").or_else(|| home.as_ref().map(|h| h.join(".cache"))),
+        );
+        push_legacy_candidate(
+            &mut out,
+            env_path("XDG_CONFIG_HOME").or_else(|| home.as_ref().map(|h| h.join(".config"))),
+        );
     }
-    move_new(&legacy, current).map_err(|e| {
-        Error::other(format!(
-            "The Argonaut could not safely migrate {}: {e}. No new library was created.",
-            current.display()
-        ))
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            out.push(dir.join(OLD_DIR));
+            if dir.join("TheArgonaut.exe.old").exists()
+                || dir.join("stashddl.exe.old").exists()
+                || dir.join("argonaut.old").exists()
+            {
+                out.push(dir.to_path_buf());
+            }
+        }
+    }
+    out
+}
+
+fn legacy_profile_may_exist() -> bool {
+    legacy_os_profile_candidates().into_iter().any(|path| path.exists())
+}
+
+fn process_name_is_argonaut(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "theargonaut.exe" | "stashddl.exe" | "theargonaut" | "stashddl" | "argonaut"
+    )
+}
+
+fn update_relaunch_leftover() -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let Some(dir) = exe.parent() else { return false };
+    dir.join("TheArgonaut.exe.old").exists()
+        || dir.join("stashddl.exe.old").exists()
+        || dir.join("argonaut.old").exists()
+}
+
+fn process_holds_legacy_webview(name: &str, cmd: &[std::ffi::OsString]) -> bool {
+    let mut blob = name.to_ascii_lowercase();
+    for arg in cmd {
+        blob.push(' ');
+        blob.push_str(&arg.to_string_lossy().to_ascii_lowercase());
+    }
+    blob.contains(LEGACY_IDENTIFIER)
+}
+
+fn previous_runtime_busy() -> bool {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+    let me = sysinfo::Pid::from_u32(std::process::id());
+    let wait_for_other_app = update_relaunch_leftover();
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
+    );
+    sys.processes().iter().any(|(pid, process)| {
+        if *pid == me {
+            return false;
+        }
+        let name = process.name().to_string_lossy();
+        (wait_for_other_app && process_name_is_argonaut(&name))
+            || process_holds_legacy_webview(&name, process.cmd())
     })
+}
+
+/// After an update relaunch the previous copy and its WebView2 helpers can
+/// still hold the old identifier folder. Wait briefly before migrating.
+pub(crate) fn wait_for_previous_runtime() {
+    if !legacy_profile_may_exist() {
+        return;
+    }
+    let deadline = Instant::now() + PREVIOUS_RUNTIME_WAIT;
+    while previous_runtime_busy() {
+        if Instant::now() >= deadline {
+            log::warn!(
+                "a previous Argonaut or WebView process still appears to be running; identifier migration will retry"
+            );
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
 }
 
 /// A mode switch may have an old database in the *other* profile. It has
@@ -326,6 +642,95 @@ mod tests {
         migrate_identifier_dir(&current).unwrap();
         assert!(!legacy.exists());
         assert_eq!(fs::read_to_string(current.join("keep.txt")).unwrap(), "legacy");
+    }
+
+    fn cache_only_legacy(dir: &Path) {
+        fs::create_dir_all(dir.join("EBWebView").join("Default")).unwrap();
+        fs::write(dir.join("EBWebView").join("Local State"), "{}").unwrap();
+        fs::create_dir_all(dir.join("thumbs")).unwrap();
+        fs::write(dir.join("thumbs").join("old.jpg"), "thumb").unwrap();
+    }
+
+    #[test]
+    fn cache_only_identifier_folder_never_blocks_startup() {
+        let temp = tempfile::tempdir().unwrap();
+        let legacy = temp.path().join(LEGACY_IDENTIFIER);
+        let current = temp.path().join(IDENTIFIER);
+        cache_only_legacy(&legacy);
+        migrate_identifier_dir(&current).unwrap();
+        assert!(legacy.join("EBWebView").join("Local State").is_file());
+        assert!(!current.exists());
+        fs::create_dir_all(current.join("EBWebView")).unwrap();
+        migrate_identifier_dir(&current).unwrap();
+        assert!(legacy.exists());
+        assert!(current.join("EBWebView").is_dir());
+    }
+
+    #[test]
+    fn locked_cache_folder_is_skipped_and_locked_library_is_kept() {
+        let temp = tempfile::tempdir().unwrap();
+        let legacy = temp.path().join(LEGACY_IDENTIFIER);
+        let current = temp.path().join(IDENTIFIER);
+        cache_only_legacy(&legacy);
+        FAIL_RENAME.with(|flag| flag.set(true));
+        migrate_identifier_dir(&current).unwrap();
+        FAIL_RENAME.with(|flag| flag.set(false));
+        assert!(legacy.join("thumbs").join("old.jpg").is_file());
+        assert!(!current.exists());
+
+        fs::remove_dir_all(&legacy).unwrap();
+        drop(fixture(&legacy, OLD_DB));
+        FAIL_RENAME.with(|flag| flag.set(true));
+        assert!(migrate_identifier_dir(&current).is_err());
+        FAIL_RENAME.with(|flag| flag.set(false));
+        assert!(legacy.join(OLD_DB).is_file());
+        assert!(!current.exists());
+        migrate_identifier_dir(&current).unwrap();
+        assert!(current.join(OLD_DB).is_file());
+        assert!(!legacy.exists());
+    }
+
+    #[test]
+    fn portable_mode_does_not_migrate_or_block_on_os_identifier_folders() {
+        let temp = tempfile::tempdir().unwrap();
+        let legacy = temp.path().join(LEGACY_IDENTIFIER);
+        let current = temp.path().join(IDENTIFIER);
+        drop(fixture(&legacy, OLD_DB));
+        fs::create_dir(&current).unwrap();
+        fs::write(current.join("keep.txt"), "new").unwrap();
+        migrate_os_identifier_dir(&current, true).unwrap();
+        assert!(legacy.join(OLD_DB).is_file());
+        assert_eq!(fs::read_to_string(current.join("keep.txt")).unwrap(), "new");
+
+        let portable_root = tempfile::tempdir().unwrap();
+        drop(fixture(&portable_root.path().join(OLD_DIR), OLD_DB));
+        prepare(portable_root.path(), temp.path(), true).unwrap();
+        assert!(portable_root.path().join(DATA_DIR).join(DB_FILE).is_file());
+    }
+
+    #[test]
+    fn both_identifier_folders_with_user_data_are_left_untouched() {
+        let temp = tempfile::tempdir().unwrap();
+        let legacy = temp.path().join(LEGACY_IDENTIFIER);
+        let current = temp.path().join(IDENTIFIER);
+        drop(fixture(&legacy, OLD_DB));
+        drop(fixture(&current, DB_FILE));
+        assert!(migrate_identifier_dir(&current).is_err());
+        assert!(legacy.join(OLD_DB).is_file());
+        assert!(current.join(DB_FILE).is_file());
+    }
+
+    #[test]
+    fn user_data_replaces_a_cache_only_new_identifier_folder() {
+        let temp = tempfile::tempdir().unwrap();
+        let legacy = temp.path().join(LEGACY_IDENTIFIER);
+        let current = temp.path().join(IDENTIFIER);
+        drop(fixture(&legacy, OLD_DB));
+        cache_only_legacy(&current);
+        migrate_identifier_dir(&current).unwrap();
+        assert!(current.join(OLD_DB).is_file());
+        assert!(!legacy.exists());
+        assert!(!current.join("EBWebView").exists());
     }
 
     #[test]

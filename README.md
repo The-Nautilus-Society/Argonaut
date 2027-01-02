@@ -690,9 +690,12 @@ src-tauri/src/
 Data lives in the OS app-data directory (`argonaut.db`) and thumbnails in the app
 cache directory, or both in `Argonaut-data/` next to the app in portable mode.
 On first start, an existing `stashddl.db`, `StashDDL-data/` folder, or
-`com.cuddlebear92.stashddl` app-data folder is moved to the Argonaut names.
-If both the old and new names already exist, the app stops and leaves both
-untouched.
+`com.cuddlebear92.stashddl` library folder is moved to the Argonaut names.
+If both the old and new library folders already exist, the app stops and
+leaves both untouched. A leftover OS folder that only holds a rebuildable
+WebView cache or thumbnails is left in place and does not block startup.
+Portable mode keeps the library in `Argonaut-data/` and does not require
+those OS identifier folders.
 A log is kept in `logs/` beside the database, one file a day (`argonaut-YYYY-MM-DD.log`);
 earlier days are zipped. Settings → **Log** shows today's, with errors and warnings marked,
 and copies the whole file for a bug report.

@@ -84,16 +84,17 @@ pub fn resolve(app: &tauri::App<Rt>) -> Result<Dirs> {
         .path()
         .app_cache_dir()
         .map_err(|e| Error::other(e.to_string()))?;
-    crate::storage_migration::migrate_identifier_dir(&system_data)?;
-    crate::storage_migration::migrate_identifier_dir(&system_cache)?;
-    if let Ok(config) = app.path().app_config_dir() {
-        crate::storage_migration::migrate_identifier_dir(&config)?;
-    }
-    if let Ok(local) = app.path().app_local_data_dir() {
-        crate::storage_migration::migrate_identifier_dir(&local)?;
-    }
     let app_dir = app_dir().unwrap_or_else(|| system_data.clone());
     let portable = app_dir.join(MARKER).is_file();
+    crate::storage_migration::wait_for_previous_runtime();
+    crate::storage_migration::migrate_os_identifier_dir(&system_data, portable)?;
+    crate::storage_migration::migrate_os_identifier_dir(&system_cache, portable)?;
+    if let Ok(config) = app.path().app_config_dir() {
+        crate::storage_migration::migrate_os_identifier_dir(&config, portable)?;
+    }
+    if let Ok(local) = app.path().app_local_data_dir() {
+        crate::storage_migration::migrate_os_identifier_dir(&local, portable)?;
+    }
     let data = crate::storage_migration::prepare(&app_dir, &system_data, portable)?;
     let cache = if portable { data.join("cache") } else { system_cache.clone() };
     std::fs::create_dir_all(&data)?;

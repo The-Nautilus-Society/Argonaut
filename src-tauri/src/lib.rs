@@ -296,6 +296,10 @@ pub fn run() {
     .target(env_logger::Target::Pipe(Box::new(logfile::Sink)))
     .init();
 
+    // Identifier migration and the first WebView must not race a previous
+    // copy that is still shutting down after an update relaunch.
+    storage_migration::wait_for_previous_runtime();
+
     tauri::Builder::<core::Rt>::new()
         // First, so a second launch (e.g. opening an argonaut:// or legacy link) hands its
         // arguments to the running app and quits. With the deep-link feature

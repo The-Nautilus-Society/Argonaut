@@ -8,7 +8,9 @@ compiled executable and on both portable artifacts.
 The Cargo package, Tauri product name, bundle identifier, database filename
 and portable data folder now use Argonaut names. First start moves an
 existing library from the previous names. A collision between old and new
-paths stops startup and leaves both copies untouched.
+library paths stops startup and leaves both copies untouched. OS identifier
+folders that only contain a WebView cache or thumbnails are not treated as
+libraries, and portable mode does not block on those folders.
 
 Some old strings remain as interoperability identifiers, not UI names:
 
