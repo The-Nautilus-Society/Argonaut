@@ -1507,6 +1507,47 @@ pub fn tags_for(
         .collect()
 }
 
+/// Ignore known machine-generated storage names, not merely long or
+/// numbered artwork. Do not change the filename in the library itself.
+fn descriptive_filename(stem: &str) -> bool {
+    let lower = stem.trim().to_ascii_lowercase();
+    let digest = |s: &str| matches!(s.len(), 32 | 40 | 64)
+        && s.bytes().all(|b| b.is_ascii_hexdigit());
+    if digest(&lower) {
+        return false;
+    }
+    // A UUID is a storage identifier, not a descriptive name.
+    if lower.len() == 36 {
+        let uuid = lower.split('-').collect::<Vec<_>>();
+        if uuid.len() == 5 && uuid.iter().zip([8, 4, 4, 4, 12]).all(|(part, len)|
+            part.len() == len && part.bytes().all(|b| b.is_ascii_hexdigit())) {
+            return false;
+        }
+    }
+    // Common image CDN name: 1242x2208_<complete digest>.
+    if let Some((size, hash)) = lower.split_once('_') {
+        if let Some((w, h)) = size.split_once('x') {
+            let dimension = |n: &str| (1..=5).contains(&n.len())
+                && n.bytes().all(|b| b.is_ascii_digit());
+            if dimension(w) && dimension(h) && digest(hash) {
+                return false;
+            }
+        }
+    }
+    // Provider-generated video name: a long numeric-leading compact ID
+    // followed by "_source". A normal title ending in "_source" stays.
+    if let Some(id) = lower.strip_suffix("_source") {
+        if (20..=28).contains(&id.len())
+            && id.as_bytes().first().is_some_and(|b| b.is_ascii_digit())
+            && id.bytes().all(|b| b.is_ascii_alphanumeric())
+            && id.bytes().filter(|b| b.is_ascii_digit()).count() >= 3
+            && id.bytes().filter(|b| b.is_ascii_alphabetic()).count() >= 6 {
+            return false;
+        }
+    }
+    !lower.is_empty()
+}
+
 /// `tags_for`, each with its kind (`crate::hydrus::TAG_KINDS`).
 pub fn kinded_tags(
     service: &str,
@@ -1541,7 +1582,9 @@ pub fn kinded_tags(
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or(file_name);
-    add("filename", format!("filename:{stem}"));
+    if descriptive_filename(stem) {
+        add("filename", format!("filename:{stem}"));
+    }
     if let Some(n) = page_from_name(file_name) {
         add("page", format!("page:{n}"));
     }
@@ -4889,6 +4932,35 @@ mod tests {
         // No name, or the name is only the id: no creator tag.
         let tags = tags_for("fanbox", "123", Some("123"), None, "a.jpg");
         assert_eq!(tags, vec!["fanbox id:123", "filename:a"]);
+    }
+
+    #[test]
+    fn filename_tags_skip_only_known_opaque_storage_names() {
+        // Synthetic strings in the same formats as provider-generated IDs.
+        for file in [
+            "0x2abc3de45fghij678kl_source.mp4",
+            "1242x2208_0123456789abcdef0123456789abcdef.jpg",
+            "0123456789ABCDEF0123456789ABCDEF.png",
+            "12345678-abcd-1234-5678-123456789abc.webp",
+        ] {
+            let tags = tags_for("patreon", "123", None, None, file);
+            assert_eq!(tags, vec!["patreon id:123"], "{file}");
+        }
+        for file in [
+            "comic-page-14-july-2024.png",
+            "nurse-peach-sketch-nov-2024.jpg",
+            "artwork_source.psd",
+            "1242x2208_wallpaper.png",
+            "2026_11_06_124000.png",
+            "Illustration of a Truly Very Long Title.png",
+            "日本語のイラスト 01.png",
+            "0005.png",
+        ] {
+            let tags = tags_for("patreon", "123", None, None, file);
+            assert!(tags.iter().any(|t| t.starts_with("filename:")), "{file}: {tags:?}");
+        }
+        assert_eq!(tags_for("patreon", "123", None, None, "0005.png"),
+            vec!["patreon id:123", "filename:0005", "page:5"]);
     }
 
     #[test]

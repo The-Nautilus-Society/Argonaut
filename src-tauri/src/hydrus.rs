@@ -254,7 +254,7 @@ pub const TAG_KINDS: &[TagKind] = &[
     },
     TagKind {
         id: "filename",
-        label: "Original filename",
+        label: "Original filename (descriptive names)",
         namespace: "filename",
         public: true,
         requires_public_opt_in: true,
