@@ -1065,6 +1065,19 @@ pub async fn hydrus_export_siblings(core: S<'_>, path: String) -> Result<usize> 
     Ok(pairs.len())
 }
 
+/// Export the static Hydrus URL-class package chosen through the save dialog.
+#[tauri::command]
+pub async fn hydrus_export_url_classes(path: String, format: String) -> Result<()> {
+    let bytes: &[u8] = match format.as_str() {
+        "png" => include_bytes!("../resources/argonaut-hydrus-url-classes.png"),
+        "json" => include_bytes!("../resources/argonaut-hydrus-url-classes.json"),
+        "zip" => include_bytes!("../resources/argonaut-hydrus-url-classes.zip"),
+        _ => return Err(crate::error::Error::other("Unknown URL class export format")),
+    };
+    std::fs::write(&path, bytes)?;
+    Ok(())
+}
+
 /// The kinds of tag The Argonaut sends to Hydrus.
 #[tauri::command]
 pub async fn hydrus_tag_kinds() -> &'static [crate::hydrus::TagKind] {

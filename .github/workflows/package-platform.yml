@@ -62,6 +62,12 @@ jobs:
           workspaces: src-tauri -> target
           key: ${{ inputs.platform }}
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Generate bundled Hydrus URL classes
+        run: python scripts/generate-hydrus-url-classes.py
+
       - run: npm ci
 
       - name: Set version
