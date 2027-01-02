@@ -754,6 +754,112 @@ fn coverage_state(sync: Option<&str>, membership: Option<&str>) -> CoverageState
     }
 }
 
+/// Overall import coverage counts each known SHA-256 once, even when
+/// several creators or Boorus reference it. A hash is complete only when
+/// every destination required by its aliases is complete.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverallHydrus {
+    pub overall: ClientCounts,
+    pub clients: Vec<ClientCounts>,
+    pub unhashed: i64,
+}
+
+const OVERALL_HASH_ROWS: &str = "
+    SELECT l.id, l.site, l.service, l.creator_id, l.post_id, lower(l.sha256),
+           c.value, s.state, h.state
+    FROM library_files l
+    CROSS JOIN json_each(?1) c
+    LEFT JOIN hydrus_sync s ON s.client_id=c.value AND s.library_id=l.id
+    LEFT JOIN hydrus_files h ON h.client_id=c.value AND h.sha256=lower(l.sha256)
+    WHERE l.quality IS NULL
+    ORDER BY lower(l.sha256), l.id";
+
+fn count_coverage(counts: &mut ClientCounts, state: CoverageState) {
+    match state {
+        CoverageState::Sent => counts.sent += 1,
+        CoverageState::Deleted => { counts.deleted += 1; counts.not_sent += 1; }
+        CoverageState::Held => { counts.held += 1; counts.not_sent += 1; }
+        CoverageState::Waiting => counts.waiting += 1,
+        CoverageState::Retry => { counts.waiting += 1; counts.retrying += 1; }
+    }
+}
+
+fn flush_hash(result: &mut OverallHydrus, states: &mut HashMap<String, CoverageState>) {
+    if states.is_empty() { return; }
+    // Any outstanding eligible delivery keeps this hash outstanding.
+    // A retry takes precedence over waiting, then held/deleted.
+    let mut overall = CoverageState::Sent;
+    for client in &mut result.clients {
+        if let Some(state) = states.remove(&client.client_id) {
+            count_coverage(client, state);
+            fn rank(s: CoverageState) -> u8 {
+                match s {
+                    CoverageState::Sent => 0, CoverageState::Deleted => 1,
+                    CoverageState::Held => 2, CoverageState::Waiting => 3, CoverageState::Retry => 4,
+                }
+            }
+            if rank(state) > rank(overall) { overall = state; }
+        }
+    }
+    count_coverage(&mut result.overall, overall);
+}
+
+fn overall_counts_on(
+    conn: &r2d2_sqlite::rusqlite::Connection,
+    targets: &Targets,
+) -> Result<OverallHydrus> {
+    let mut result = OverallHydrus {
+        overall: ClientCounts::default(),
+        clients: targets.clients.iter().map(|c| ClientCounts {
+            client_id: c.id.clone(), ..Default::default()
+        }).collect(),
+        unhashed: 0,
+    };
+    if result.clients.is_empty() { return Ok(result); }
+    let ids = serde_json::to_string(&targets.clients.iter().map(|c| &c.id).collect::<Vec<_>>())?;
+    let mut stmt = conn.prepare_cached(OVERALL_HASH_ROWS)?;
+    let mut rows = stmt.query([ids])?;
+    // Rows for one normalized hash are contiguous: bounded aggregation
+    // memory, independent of library size or number of Booru links.
+    let mut hash = None::<String>;
+    let mut states = HashMap::new();
+    let mut last_unhashed = None;
+    while let Some(r) = rows.next()? {
+        let id: i64 = r.get(0)?;
+        let site: String = r.get(1)?;
+        let service: String = r.get(2)?;
+        let creator: String = r.get(3)?;
+        let post: String = r.get(4)?;
+        let sha: Option<String> = r.get(5)?;
+        let client: String = r.get(6)?;
+        if !targets.ids(&site, &service, &creator, &post).contains(&client) { continue; }
+        let Some(sha) = sha.filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())) else {
+            if last_unhashed != Some(id) {
+                result.unhashed += 1;
+                last_unhashed = Some(id);
+            }
+            continue;
+        };
+        if hash.as_ref() != Some(&sha) {
+            flush_hash(&mut result, &mut states);
+            hash = Some(sha);
+        }
+        let sync: Option<String> = r.get(7)?;
+        let membership: Option<String> = r.get(8)?;
+        let state = coverage_state(sync.as_deref(), membership.as_deref());
+        states.entry(client).and_modify(|s: &mut CoverageState| *s = (*s).max(state)).or_insert(state);
+    }
+    flush_hash(&mut result, &mut states);
+    Ok(result)
+}
+
+pub fn overall_overview(core: &Core) -> Result<OverallHydrus> {
+    let targets = Targets::load(core);
+    let conn = core.db.conn()?;
+    overall_counts_on(&conn, &targets)
+}
+
 fn booru_counts_on(
     conn: &r2d2_sqlite::rusqlite::Connection,
     targets: &Targets,
@@ -799,13 +905,7 @@ fn booru_counts_on(
             let counts = boards.entry(board).or_insert_with(|| ClientCounts {
                 client_id: c.id.clone(), ..Default::default()
             });
-            match state {
-                CoverageState::Sent => counts.sent += 1,
-                CoverageState::Deleted => { counts.deleted += 1; counts.not_sent += 1; }
-                CoverageState::Held => { counts.held += 1; counts.not_sent += 1; }
-                CoverageState::Waiting => counts.waiting += 1,
-                CoverageState::Retry => { counts.waiting += 1; counts.retrying += 1; }
-            }
+            count_coverage(counts, state);
         }
         for (board, counts) in boards {
             out.entry(board).or_default().push(counts);
@@ -845,6 +945,7 @@ pub struct PriorityCreator {
 pub struct SyncControls {
     pub paused: bool,
     pub priorities: Vec<PriorityCreator>,
+    pub booru_priorities: Vec<String>,
 }
 
 pub(crate) fn imports_paused(core: &Core) -> Result<bool> {
@@ -866,7 +967,9 @@ pub fn sync_controls(core: &Core) -> Result<SyncControls> {
     let priorities = stmt.query_map([], |r| Ok(PriorityCreator {
         site: r.get(0)?, service: r.get(1)?, creator_id: r.get(2)?,
     }))?.collect::<std::result::Result<Vec<_>, _>>()?;
-    Ok(SyncControls { paused, priorities })
+    let mut boards = conn.prepare_cached("SELECT booru FROM hydrus_booru_priorities ORDER BY booru")?;
+    let booru_priorities = boards.query_map([], |r| r.get(0))?.collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(SyncControls { paused, priorities, booru_priorities })
 }
 
 /// Priority follows the creator's linked site identities, just like routing.
@@ -882,6 +985,17 @@ pub fn set_creator_priority(core: &Core, site: SiteId, service: &str, creator_id
         }, params![site.as_str(), service, id])?;
     }
     tx.commit()?;
+    core.hydrus.push_wake.notify_one();
+    Ok(())
+}
+
+/// Site priority applies only to already known local library records.
+pub fn set_booru_priority(core: &Core, booru: crate::boorus::Booru, priority: bool) -> Result<()> {
+    core.db.conn()?.execute(if priority {
+        "INSERT OR IGNORE INTO hydrus_booru_priorities(booru) VALUES(?1)"
+    } else {
+        "DELETE FROM hydrus_booru_priorities WHERE booru=?1"
+    }, [booru.key()])?;
     core.hydrus.push_wake.notify_one();
     Ok(())
 }
@@ -1108,6 +1222,21 @@ const SEND_CANDIDATES: &str = "FROM library_files l
            OR (s.state = 'retry' AND s.next_attempt_at <= ?2)
            OR (s.state = 'done' AND s.meta_version < ?3))";
 
+// Same match rules as the coverage view. Separate hash probes use the
+// Booru SHA/MD5 indexes; no scan of the remote-only catalog.
+const PRIORITY_BOORU_MATCH: &str = "
+      AND (EXISTS (SELECT 1 FROM hydrus_booru_priorities p
+                   WHERE substr(l.post_id,1,length(p.booru)+7)='booru-'||p.booru||'-'
+                     AND instr(substr(l.post_id,length(p.booru)+8),'-')=0)
+        OR (length(l.sha256)=64 AND EXISTS (
+              SELECT 1 FROM booru_posts b JOIN hydrus_booru_priorities p ON p.booru=b.booru
+              WHERE b.sha256=lower(l.sha256)))
+        OR (length(l.sha256)=64 AND length(l.md5)=32 AND EXISTS (
+              SELECT 1 FROM booru_posts b JOIN hydrus_booru_priorities p ON p.booru=b.booru
+              WHERE b.md5=lower(l.md5)
+                AND (b.sha256 IS NULL OR b.sha256=lower(l.sha256))
+                AND (b.md5_ok IS NULL OR b.md5_ok IN (1,'1')))))";
+
 fn send_plan(core: &Core, targets: &Targets, client_id: &str) -> Result<u64> {
     let conn = core.db.conn()?;
     let candidates = SEND_CANDIDATES.replace("(s.state = 'retry' AND s.next_attempt_at <= ?2)", "s.state = 'retry'");
@@ -1163,7 +1292,12 @@ fn pending(core: &Core, targets: &Targets, client_id: &str, limit: usize) -> Res
             let priority_candidates = SEND_CANDIDATES.replace("FROM library_files l",
                 "FROM hydrus_creator_priorities p CROSS JOIN library_files l ON
                   l.site=p.site AND l.service=p.service AND l.creator_id=p.creator_id");
-            let priority = query(&priority_candidates)?;
+            let mut priority = query(&priority_candidates)?;
+            if priority.is_empty() && conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM hydrus_booru_priorities)", [], |r| r.get::<_, bool>(0)
+            )? {
+                priority = query(&format!("{SEND_CANDIDATES}{PRIORITY_BOORU_MATCH}"))?;
+            }
             if priority.is_empty() {
                 (query(SEND_CANDIDATES)?, false)
             } else {
@@ -1507,6 +1641,47 @@ pub fn tags_for(
         .collect()
 }
 
+/// Ignore known machine-generated storage names, not merely long or
+/// numbered artwork. Do not change the filename in the library itself.
+fn descriptive_filename(stem: &str) -> bool {
+    let lower = stem.trim().to_ascii_lowercase();
+    let digest = |s: &str| matches!(s.len(), 32 | 40 | 64)
+        && s.bytes().all(|b| b.is_ascii_hexdigit());
+    if digest(&lower) {
+        return false;
+    }
+    // A UUID is a storage identifier, not a descriptive name.
+    if lower.len() == 36 {
+        let uuid = lower.split('-').collect::<Vec<_>>();
+        if uuid.len() == 5 && uuid.iter().zip([8, 4, 4, 4, 12]).all(|(part, len)|
+            part.len() == len && part.bytes().all(|b| b.is_ascii_hexdigit())) {
+            return false;
+        }
+    }
+    // Common image CDN name: 1242x2208_<complete digest>.
+    if let Some((size, hash)) = lower.split_once('_') {
+        if let Some((w, h)) = size.split_once('x') {
+            let dimension = |n: &str| (1..=5).contains(&n.len())
+                && n.bytes().all(|b| b.is_ascii_digit());
+            if dimension(w) && dimension(h) && digest(hash) {
+                return false;
+            }
+        }
+    }
+    // Provider-generated video name: a long numeric-leading compact ID
+    // followed by "_source". A normal title ending in "_source" stays.
+    if let Some(id) = lower.strip_suffix("_source") {
+        if (20..=28).contains(&id.len())
+            && id.as_bytes().first().is_some_and(|b| b.is_ascii_digit())
+            && id.bytes().all(|b| b.is_ascii_alphanumeric())
+            && id.bytes().filter(|b| b.is_ascii_digit()).count() >= 3
+            && id.bytes().filter(|b| b.is_ascii_alphabetic()).count() >= 6 {
+            return false;
+        }
+    }
+    !lower.is_empty()
+}
+
 /// `tags_for`, each with its kind (`crate::hydrus::TAG_KINDS`).
 pub fn kinded_tags(
     service: &str,
@@ -1541,7 +1716,9 @@ pub fn kinded_tags(
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or(file_name);
-    add("filename", format!("filename:{stem}"));
+    if descriptive_filename(stem) {
+        add("filename", format!("filename:{stem}"));
+    }
     if let Some(n) = page_from_name(file_name) {
         add("page", format!("page:{n}"));
     }
@@ -4218,6 +4395,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn overall_coverage_counts_unique_hashes_and_requires_all_routed_destinations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = crate::db::Db::open(&tmp.path().join("overall-hash.db")).unwrap();
+        let conn = db.conn().unwrap();
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        let c = "c".repeat(64);
+        let a_upper = a.to_uppercase();
+        for (id, creator, post, sha) in [
+            (1,"one","1",Some(a.as_str())),
+            (2,"two","booru-danbooru-4",Some(a_upper.as_str())),
+            (3,"three","booru-gelbooru-8",Some(a.as_str())),
+            (4,"one","2",Some(b.as_str())),
+            (5,"one","3",Some(c.as_str())),
+            (6,"one","4",None),
+            (7,"unrouted","5",Some("malformed")),
+        ] {
+            conn.execute("INSERT INTO library_files(id,site,service,creator_id,post_id,url,dest,name,sha256,completed_at)
+                VALUES(?1,'kemono','patreon',?2,?3,?4,?4,?4,?5,0)",
+                params![id,creator,post,format!("file-{id}"),sha]).unwrap();
+        }
+        conn.execute("INSERT INTO hydrus_files(client_id,sha256,state,checked_at)
+            VALUES('h1',?1,'present',0),('h1',?2,'present',0),('h1',?3,'trashed',0)",
+            params![a,b,c]).unwrap();
+        conn.execute("INSERT INTO hydrus_sync(client_id,library_id,state,updated_at)
+            VALUES('h1',5,'done',0),('h2',2,'retry',0)", []).unwrap();
+        let mut targets = Targets {
+            clients: vec![HydrusClient { id:"h1".into(), ..Default::default() },
+                HydrusClient { id:"h2".into(), ..Default::default() }],
+            global: vec!["h1".into()], ..Default::default()
+        };
+        targets.posts.insert(("patreon".into(),"booru-danbooru-4".into()),vec!["h2".into()]);
+        targets.creators.insert(("kemono".into(),"patreon".into(),"unrouted".into()),vec![]);
+        let r = overall_counts_on(&conn, &targets).unwrap();
+        assert_eq!((r.overall.sent,r.overall.waiting,r.overall.retrying,r.overall.deleted,r.unhashed),(1,1,1,1,1));
+        assert_eq!((r.clients[0].sent,r.clients[0].deleted),(2,1));
+        assert_eq!((r.clients[1].sent,r.clients[1].retrying),(0,1));
+        conn.execute("INSERT INTO hydrus_files(client_id,sha256,state,checked_at) VALUES('h2',?1,'present',0)",[a]).unwrap();
+        let r = overall_counts_on(&conn, &targets).unwrap();
+        assert_eq!((r.overall.sent,r.overall.waiting,r.overall.deleted,r.overall.not_sent),(2,0,1,1));
+        assert_eq!((r.clients[1].sent,r.clients[1].waiting),(1,0));
+    }
+
+    #[test]
     fn booru_coverage_deduplicates_per_site_and_respects_routing_and_hashes() {
         let tmp = tempfile::tempdir().unwrap();
         let db = crate::db::Db::open(&tmp.path().join("booru-sync.db")).unwrap();
@@ -4343,6 +4564,68 @@ mod tests {
         assert_eq!(pending(&core, &targets, &client.id, 1).unwrap()[0].creator_id, "ordinary");
         set_creator_priority(&core, SiteId::parse("kemono").unwrap(), "patreon", "priority", false).unwrap();
         assert!(sync_controls(&core).unwrap().priorities.is_empty());
+    }
+
+    #[tokio::test]
+    async fn booru_import_priority_matches_known_files_and_preserves_backoff() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tauri::test::mock_app();
+        let db = crate::db::Db::open(&tmp.path().join("booru-priority.db")).unwrap();
+        let client = HydrusClient { id: "h1".into(), ..Default::default() };
+        let mut settings = crate::settings::Settings::default();
+        settings.hydrus.clients = vec![client.clone()];
+        settings.hydrus.default_client = client.id.clone();
+        settings.hydrus.always_push = true;
+        let core = Arc::new(Core::new(
+            app.handle().clone(), db.clone(), Arc::new(crate::http::Http::new(db.clone()).unwrap()),
+            settings, crate::storage::Dirs::for_test(tmp.path()),
+        ));
+        let sha = "a".repeat(64);
+        let md5 = "b".repeat(32);
+        let conflict = "c".repeat(64);
+        let other_md5 = "d".repeat(32);
+        let conn = core.db.conn().unwrap();
+        for i in 0..510 {
+            conn.execute(
+                "INSERT INTO library_files(site,service,creator_id,post_id,url,dest,name,completed_at)
+                 VALUES('kemono','patreon','ordinary','1',?1,?1,?1,0)", [format!("ordinary-{i}")],
+            ).unwrap();
+        }
+        for (name, post, hash, md) in [
+            ("direct", "booru-danbooru-1", None, None),
+            ("matched", "2", Some(sha.as_str()), None),
+            ("conflicting-md5", "3", Some(conflict.as_str()), Some(md5.as_str())),
+            ("md5-match", "4", Some(conflict.as_str()), Some(other_md5.as_str())),
+            ("different", "booru-gelbooru-1", None, None),
+        ] {
+            conn.execute(
+                "INSERT INTO library_files(site,service,creator_id,post_id,url,dest,name,sha256,md5,completed_at)
+                 VALUES('kemono','patreon','fixture',?1,?2,?2,?2,?3,?4,0)", params![post,name,hash,md],
+            ).unwrap();
+        }
+        conn.execute(
+            "INSERT INTO booru_posts(booru,post_id,url,sha256,md5,md5_ok,fetched_at)
+             VALUES('danbooru','7','https://example.invalid/7',?1,?2,1,0)", params![sha,md5],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO booru_posts(booru,post_id,url,md5,fetched_at)
+             VALUES('danbooru','8','https://example.invalid/8',?1,0)", [&other_md5],
+        ).unwrap();
+        drop(conn);
+        let targets = Targets::load(&core);
+        let board = crate::boorus::Booru::parse("danbooru").unwrap();
+        set_booru_priority(&core, board, true).unwrap();
+        assert_eq!(sync_controls(&core).unwrap().booru_priorities, vec!["danbooru"]);
+        let rows = pending(&core, &targets, &client.id, 25).unwrap();
+        assert_eq!(rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), vec!["direct", "matched", "md5-match"]);
+        core.db.conn().unwrap().execute(
+            "INSERT INTO hydrus_sync(client_id,library_id,state,meta_version,attempts,next_attempt_at,updated_at)
+             VALUES(?1,?2,'retry',0,1,?3,0)", params![client.id,rows[0].id,now()+3600],
+        ).unwrap();
+        assert_eq!(pending(&core, &targets, &client.id, 25).unwrap()[0].name, "matched");
+        set_booru_priority(&core, board, false).unwrap();
+        assert!(sync_controls(&core).unwrap().booru_priorities.is_empty());
+        assert_eq!(pending(&core, &targets, &client.id, 1).unwrap()[0].creator_id, "ordinary");
     }
 
     #[tokio::test]
@@ -4889,6 +5172,35 @@ mod tests {
         // No name, or the name is only the id: no creator tag.
         let tags = tags_for("fanbox", "123", Some("123"), None, "a.jpg");
         assert_eq!(tags, vec!["fanbox id:123", "filename:a"]);
+    }
+
+    #[test]
+    fn filename_tags_skip_only_known_opaque_storage_names() {
+        // Synthetic strings in the same formats as provider-generated IDs.
+        for file in [
+            "0x2abc3de45fghij678kl_source.mp4",
+            "1242x2208_0123456789abcdef0123456789abcdef.jpg",
+            "0123456789ABCDEF0123456789ABCDEF.png",
+            "12345678-abcd-1234-5678-123456789abc.webp",
+        ] {
+            let tags = tags_for("patreon", "123", None, None, file);
+            assert_eq!(tags, vec!["patreon id:123"], "{file}");
+        }
+        for file in [
+            "comic-page-14-july-2024.png",
+            "nurse-peach-sketch-nov-2024.jpg",
+            "artwork_source.psd",
+            "1242x2208_wallpaper.png",
+            "2026_11_06_124000.png",
+            "Illustration of a Truly Very Long Title.png",
+            "日本語のイラスト 01.png",
+            "0005.png",
+        ] {
+            let tags = tags_for("patreon", "123", None, None, file);
+            assert!(tags.iter().any(|t| t.starts_with("filename:")), "{file}: {tags:?}");
+        }
+        assert_eq!(tags_for("patreon", "123", None, None, "0005.png"),
+            vec!["patreon id:123", "filename:0005", "page:5"]);
     }
 
     #[test]

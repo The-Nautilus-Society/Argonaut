@@ -2545,9 +2545,10 @@ export const api = {
   hydrusCancelThumbnails: () => invoke<void>("hydrus_cancel_thumbnails"),
   hydrusRebuildFolders: (id: string) => invoke<[number, number]>("hydrus_rebuild_folders", { id }),
   hydrusResend: (id: string) => invoke<void>("hydrus_resend", { id }),
-  hydrusSyncControls: () => invoke<{ paused: boolean; priorities: Array<{ site: string; service: string; creatorId: string }> }>("hydrus_sync_controls"),
+  hydrusSyncControls: () => invoke<{ paused: boolean; priorities: Array<{ site: string; service: string; creatorId: string }>; booruPriorities: string[] }>("hydrus_sync_controls"),
   hydrusSetImportPaused: (paused: boolean) => invoke<void>("hydrus_set_import_paused", { paused }),
   hydrusSetCreatorPriority: (siteId: string, service: string, creatorId: string, priority: boolean) => invoke<void>("hydrus_set_creator_priority", { siteId, service, creatorId, priority }),
+  hydrusSetBooruPriority: (booru: BooruKey, priority: boolean) => invoke<void>("hydrus_set_booru_priority", { booru, priority }),
   hydrusImportFailures: (id: string, offset = 0) => invoke<{ rows: HydrusImportFailure[]; hasMore: boolean }>("hydrus_import_failures", { id, offset }),
   hydrusRetryImport: (id: string, libraryId: number) => invoke<boolean>("hydrus_retry_import", { id, libraryId }),
   hydrusRepairUrls: (id: string) => invoke<{ checked: number; refreshed: number; failed: number }>("hydrus_repair_urls", { id }),
@@ -2555,6 +2556,8 @@ export const api = {
   hydrusFindFiles: (id: string) => invoke<FoundInHydrus>("hydrus_find_files", { id }),
   hydrusTagKinds: () => invoke<TagKind[]>("hydrus_tag_kinds"),
   /** Save the creator siblings .txt; returns the number of pairs. */
+  hydrusDragUrlClasses: () => invoke<void>("hydrus_drag_url_classes"),
+  hydrusExportUrlClasses: (path: string, format: "png" | "json" | "zip") => invoke<void>("hydrus_export_url_classes", { path, format }),
   hydrusExportSiblings: (path: string) => invoke<number>("hydrus_export_siblings", { path }),
   hydrusCreatorTags: (r: Ref) => invoke<CreatorTags>("hydrus_creator_tags", { ...r }),
   hydrusSetCreatorTags: (r: Ref, tags: CreatorTags) =>
@@ -2566,6 +2569,7 @@ export const api = {
   /** null: back to the creator's. */
   hydrusSetPostClients: (r: Ref, postId: string, clients: string[] | null) =>
     invoke<void>("hydrus_set_post_clients", { ...r, postId, clients }),
+  hydrusOverallOverview: () => invoke<{ overall: ClientCounts; clients: ClientCounts[]; unhashed: number }>("hydrus_overall_overview"),
   hydrusCreatorOverview: () => invoke<CreatorHydrus[]>("hydrus_creator_overview"),
   hydrusBooruOverview: () => invoke<BooruHydrus[]>("hydrus_booru_overview"),
   hydrusCleanupPreview: () => invoke<CleanupPlan>("hydrus_cleanup_preview"),

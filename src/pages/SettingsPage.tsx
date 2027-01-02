@@ -23,6 +23,7 @@ import { PreviewPostsPanel } from "../components/PreviewPostsPanel";
 import { LogOverlay } from "../components/LogOverlay";
 import { ShortcutsCard } from "../components/ShortcutsCard";
 import { HydrusTagRules } from "../components/HydrusTagRules";
+import { HydrusUrlClasses } from "../components/HydrusUrlClasses";
 import { useTauriEvent } from "../lib/events";
 import { LibraryCheckRow } from "../components/LibraryCheckRow";
 import { LibraryVerifyCard } from "../components/LibraryVerifyCard";
@@ -675,7 +676,8 @@ export function SettingsPage() {
 
             <section className="card">
               <h2>Network pause</h2>
-              <LocalHydrusWhilePaused />
+              <HydrusUrlClasses />
+      <LocalHydrusWhilePaused />
               <p className="muted small">Only a Hydrus Client API on this computer can stay connected. LAN and remote clients stay paused.</p>
             </section>
             <ProxyCard s={s} set={set} />
