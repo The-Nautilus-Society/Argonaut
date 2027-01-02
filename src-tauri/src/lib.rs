@@ -442,6 +442,7 @@ pub fn run() {
             commands::hydrus_tag_kinds,
             commands::hydrus_export_siblings,
             commands::hydrus_export_url_classes,
+            commands::hydrus_drag_url_classes,
             commands::hydrus_creator_tags,
             commands::hydrus_set_creator_tags,
             commands::hydrus_set_creator_clients,
