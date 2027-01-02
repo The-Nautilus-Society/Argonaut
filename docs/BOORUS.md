@@ -327,12 +327,14 @@ range** to enter a smaller section of a gap longer than 10,000 IDs.
   from Sankaku and Idol Complex. The client resolves missing URLs by site and
   post ID when opening or downloading the file. The local cache is unchanged.
   Downloads' SHA-256s, Hydrus-only posts and booru.org boards are not exported.
-- Publish the V2 manifest and its new files together in `booru-cache/`.
+- Publish the V2 manifest and its new files together in the
+  [Argonaut-Cache](https://github.com/The-Nautilus-Society/Argonaut-Cache)
+  `booru-cache/` folder. The desktop client reads that public feed.
   For a pull request, choose a single site's contribution in the exporter.
   It reads the published manifest, changes only that site, and rebuilds
   **Every booru**. Import any missing published archives for that site before
   exporting. Keep the other sites' files and previously referenced files for
-  in-flight downloads. The build and CI workflows ignore archive-only commits.
+  in-flight downloads.
 - To tidy your checkout, choose **Review old archives…**. The **After export**
   preference defaults to keeping old archives. It can open a review or, after
   a one-time confirmation, remove obsolete archives automatically following

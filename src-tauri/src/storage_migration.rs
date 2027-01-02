@@ -1,14 +1,17 @@
-//! One-time Windows data name migration. Runs before the normal database is opened.
-//! Keep the old backup archive format and OS storage root.
+//! One-time data name migration. Runs before the normal database is opened.
+//! Legacy filenames stay isolated here so existing profiles keep their library.
 use std::{fs, path::{Path, PathBuf}, time::Duration};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use crate::error::{Error, Result};
 
 pub(crate) const DATA_DIR: &str = "Argonaut-data";
 pub(crate) const DB_FILE: &str = "argonaut.db";
+pub(crate) const IDENTIFIER: &str = "com.cuddlebear92.argonaut";
 
+// Legacy names from earlier StashDDL installs. Do not use these for new files.
 const OLD_DIR: &str = "StashDDL-data";
 const OLD_DB: &str = "stashddl.db";
+const LEGACY_IDENTIFIER: &str = "com.cuddlebear92.stashddl";
 const SIDECARS: &[&str] = &["-wal", "-shm", "-journal"];
 
 fn entry(path: &Path, directory: bool) -> Result<bool> {
@@ -155,19 +158,24 @@ fn rename_failure(from: &Path, to: &Path, code: i32, error: impl std::fmt::Displ
     let hint = match code as u32 {
         // Access denied / sharing / lock violation.
         0x8007_0005 | 0x8007_0020 | 0x8007_0021 =>
-            "\nFully quit all copies of The Argonaut and StashDDL, including in the system tray, then try again. If it still fails, restart Windows and retry before changing permissions on these paths or their parent folder",
+            "\nFully quit all copies of The Argonaut, including in the system tray, then try again. If it still fails, restart Windows and retry before changing permissions on these paths or their parent folder",
         _ => "",
     };
     format!("Windows could not rename \"{}\" to \"{}\": {error}{hint}", from.display(), to.display())
 }
 
-#[cfg(all(test, not(windows)))]
+#[cfg(not(windows))]
 fn move_new(from: &Path, to: &Path) -> Result<()> {
     if to.try_exists()? {
-        return Err(Error::other("test destination already exists"));
+        return Err(Error::other(format!("destination already exists: {}", to.display())));
     }
-    fs::rename(from, to)?;
-    Ok(())
+    fs::rename(from, to).map_err(|e| {
+        Error::other(format!(
+            "could not rename \"{}\" to \"{}\": {e}. Fully quit all copies of The Argonaut, then try again.",
+            from.display(),
+            to.display()
+        ))
+    })
 }
 
 fn locate_db(root: &Path) -> Result<Option<&'static str>> {
@@ -226,9 +234,43 @@ pub(crate) fn prepare(app_dir: &Path, system_data: &Path, portable: bool) -> Res
     Ok(root)
 }
 
+/// Move an installed OS folder from the legacy identifier to the current one.
+/// Portable profiles keep their data beside the executable and skip this.
+pub(crate) fn migrate_identifier_dir(current: &Path) -> Result<()> {
+    let Some(name) = current.file_name().and_then(|n| n.to_str()) else {
+        return Ok(());
+    };
+    if name != IDENTIFIER {
+        return Ok(());
+    }
+    let legacy = current.with_file_name(LEGACY_IDENTIFIER);
+    if !entry(&legacy, true)? {
+        return Ok(());
+    }
+    if entry(current, true)? {
+        let empty = fs::read_dir(current)?.next().transpose()?.is_none();
+        if !empty {
+            return Err(Error::other(format!(
+                "both {} and {} exist; neither was changed",
+                legacy.display(),
+                current.display()
+            )));
+        }
+        fs::remove_dir(current)?;
+    }
+    if let Some(parent) = current.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    move_new(&legacy, current).map_err(|e| {
+        Error::other(format!(
+            "The Argonaut could not safely migrate {}: {e}. No new library was created.",
+            current.display()
+        ))
+    })
+}
+
 /// A mode switch may have an old database in the *other* profile. It has
 /// already run the basename migration; settle its WAL before backing it up.
-#[cfg(windows)]
 pub(crate) fn settle_switch_target(root: &Path) -> Result<()> {
     settle_database(root, DB_FILE, false)
 }
@@ -262,6 +304,28 @@ mod tests {
             assert!(message.contains("system error"));
             assert_eq!(message.contains("system tray"), code != 0x8007_00b7);
         }
+    }
+
+    #[test]
+    fn identifier_folder_moves_once_and_refuses_two_populated_roots() {
+        let temp = tempfile::tempdir().unwrap();
+        let legacy = temp.path().join(LEGACY_IDENTIFIER);
+        let current = temp.path().join(IDENTIFIER);
+        drop(fixture(&legacy, OLD_DB));
+        migrate_identifier_dir(&current).unwrap();
+        assert!(!legacy.exists());
+        assert!(current.join(OLD_DB).is_file());
+        migrate_identifier_dir(&current).unwrap();
+        fs::create_dir(&legacy).unwrap();
+        fs::write(legacy.join("keep.txt"), "legacy").unwrap();
+        assert!(migrate_identifier_dir(&current).is_err());
+        assert!(legacy.join("keep.txt").is_file());
+        assert!(current.join(OLD_DB).is_file());
+        fs::remove_dir_all(&current).unwrap();
+        fs::create_dir(&current).unwrap();
+        migrate_identifier_dir(&current).unwrap();
+        assert!(!legacy.exists());
+        assert_eq!(fs::read_to_string(current.join("keep.txt")).unwrap(), "legacy");
     }
 
     #[test]

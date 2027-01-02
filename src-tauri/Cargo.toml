@@ -1,7 +1,5 @@
 [package]
-# Legacy package/binary identity on non-Windows bundles; do not rename it
-# until installed upgrade and package-manager migration are verified.
-name = "stashddl"
+name = "argonaut"
 version = "0.2.0"
 description = "Download manager and follow/sync tool for Kemono-family sites"
 authors = ["CuddleBear92"]

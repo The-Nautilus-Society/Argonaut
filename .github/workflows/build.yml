@@ -22,7 +22,7 @@ on:
     # linked-accounts mapping on its own: it ships with the next release
     # (or run this workflow by hand). Neither do the gallery-dl sync's
     # records of the version reviewed (tools/gallery-dl-sync).
-    paths-ignore: ["README.md", "docs/**", "src-tauri/data/linked_accounts.zip", "tools/gallery-dl-sync/**", "booru-cache/**"]
+    paths-ignore: ["README.md", "docs/**", "src-tauri/data/linked_accounts.zip", "tools/gallery-dl-sync/**"]
   pull_request:
   workflow_dispatch:
 
@@ -128,7 +128,7 @@ jobs:
     outputs:
       macos_published: ${{ steps.publish.outputs.macos_published }}
     concurrency:
-      group: stashddl-release-assets
+      group: argonaut-release-assets
       queue: max
     permissions:
       contents: write
@@ -295,7 +295,7 @@ jobs:
     if: ${{ needs.version.outputs.release == 'true' && (github.run_attempt != '1' || needs.release.outputs.macos_published != 'true') }}
     runs-on: ubuntu-latest
     concurrency:
-      group: stashddl-release-assets
+      group: argonaut-release-assets
       queue: max
     permissions:
       contents: write
