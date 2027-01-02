@@ -1065,6 +1065,52 @@ pub async fn hydrus_export_siblings(core: S<'_>, path: String) -> Result<usize> 
     Ok(pairs.len())
 }
 
+const HYDRUS_CLASSES_PNG: &[u8] = include_bytes!("../resources/argonaut-hydrus-url-classes.png");
+
+/// Drag only the unmodified bundled PNG, never a user's library file.
+#[tauri::command]
+pub async fn hydrus_drag_url_classes(app: tauri::AppHandle<crate::core::Rt>, core: S<'_>) -> Result<()> {
+    #[cfg(windows)]
+    {
+        // Keep a tiny versioned cache file, so the receiving app can still
+        // read it after the native drag completes. No arbitrary path input.
+        let dir = core.dirs.system_cache.join("hydrus-url-classes");
+        std::fs::create_dir_all(&dir)?;
+        use sha2::Digest;
+        let hash = hex::encode(sha2::Sha256::digest(HYDRUS_CLASSES_PNG));
+        let path = dir.join(format!("argonaut-url-classes-{}.png", &hash[..16]));
+        if std::fs::read(&path).ok().as_deref() != Some(HYDRUS_CLASSES_PNG) {
+            use std::io::Write;
+            let mut out = tempfile::NamedTempFile::new_in(&dir)?;
+            out.write_all(HYDRUS_CLASSES_PNG)?;
+            out.persist(&path).map_err(|e| e.error)?;
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.run_on_main_thread(move || {
+            let _ = tx.send(crate::outbound_drag::copy_files(&[path]).map_err(|e| crate::error::Error::other(e.to_string())));
+        }).map_err(|e| crate::error::Error::other(e.to_string()))?;
+        rx.await.map_err(|e| crate::error::Error::other(e.to_string()))?
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, core);
+        Err(crate::error::Error::other("File dragging is available on Windows only"))
+    }
+}
+
+/// Export the static Hydrus URL-class package chosen through the save dialog.
+#[tauri::command]
+pub async fn hydrus_export_url_classes(path: String, format: String) -> Result<()> {
+    let bytes: &[u8] = match format.as_str() {
+        "png" => HYDRUS_CLASSES_PNG,
+        "json" => include_bytes!("../resources/argonaut-hydrus-url-classes.json"),
+        "zip" => include_bytes!("../resources/argonaut-hydrus-url-classes.zip"),
+        _ => return Err(crate::error::Error::other("Unknown URL class export format")),
+    };
+    std::fs::write(&path, bytes)?;
+    Ok(())
+}
+
 /// The kinds of tag The Argonaut sends to Hydrus.
 #[tauri::command]
 pub async fn hydrus_tag_kinds() -> &'static [crate::hydrus::TagKind] {

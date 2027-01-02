@@ -39,6 +39,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri -> target
+      - name: Check bundled Hydrus URL classes are current
+        run: python3 scripts/generate-hydrus-url-classes.py --check
       - run: npm ci
       - run: npm run build
       - run: node --test scripts/release-names.test.mjs scripts/nightly-migration.test.mjs

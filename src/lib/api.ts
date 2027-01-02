@@ -2555,6 +2555,8 @@ export const api = {
   hydrusFindFiles: (id: string) => invoke<FoundInHydrus>("hydrus_find_files", { id }),
   hydrusTagKinds: () => invoke<TagKind[]>("hydrus_tag_kinds"),
   /** Save the creator siblings .txt; returns the number of pairs. */
+  hydrusDragUrlClasses: () => invoke<void>("hydrus_drag_url_classes"),
+  hydrusExportUrlClasses: (path: string, format: "png" | "json" | "zip") => invoke<void>("hydrus_export_url_classes", { path, format }),
   hydrusExportSiblings: (path: string) => invoke<number>("hydrus_export_siblings", { path }),
   hydrusCreatorTags: (r: Ref) => invoke<CreatorTags>("hydrus_creator_tags", { ...r }),
   hydrusSetCreatorTags: (r: Ref, tags: CreatorTags) =>
