@@ -42,7 +42,7 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: node --test scripts/release-names.test.mjs
-      - run: node --experimental-strip-types --test scripts/linked-overlap.test.mjs
+      - run: node --experimental-strip-types --test scripts/linked-overlap.test.mjs scripts/file-search.test.mjs
       - name: Install pinned 7-Zip CLI for RAR fixtures
         run: |
           set -euo pipefail

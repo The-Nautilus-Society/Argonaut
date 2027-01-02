@@ -5,6 +5,8 @@ import { Link, useNavigate } from "react-router-dom";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, type SavedGalleryFile, type SavedGallerySource, type SavedGalleryCursor } from "../lib/api";
 import { useTauriEvent } from "../lib/events";
+import { useDebounced } from "../lib/useDebounced";
+import { hashQuery, isFilePath } from "../lib/fileSearch";
 import { cachedLibraryThumb, extractedSrc, extractedThumbSrc, localSrc, localOnlyThumbSrc, viewKind } from "../lib/media";
 import { appPostPath, useLinkState } from "../lib/nav";
 import { useSites } from "../lib/site";
@@ -242,22 +244,30 @@ export function SavedFileGrid({ files, columns, gallery }: { files: SavedGallery
   </>;
 }
 
-export function DownloadedFiles({ site, setSite }: { site: string; setSite: (s: string) => void }) {
+export function DownloadedFiles({ site, setSite, search, setSearch }: { site: string; setSite: (s: string) => void; search: string; setSearch: (s: string) => void }) {
+  const query = useDebounced(search);
   useSavedFileRefresh("savedFiles");
   const files = useInfiniteQuery({
-    queryKey: ["savedFiles", site], initialPageParam: null as SavedGalleryCursor | null,
-    queryFn: ({ pageParam }) => api.savedFileGallery(site, pageParam, 60),
+    queryKey: ["savedFiles", site, query], initialPageParam: null as SavedGalleryCursor | null,
+    queryFn: ({ pageParam }) => api.savedFileGallery(site, pageParam, 60, query),
     getNextPageParam: (page) => page.next ?? undefined,
   });
   const items = files.data?.pages.flatMap((p) => p.items) ?? [];
   return <>
-    <div className="toolbar"><SavedSiteFilter site={site} onChange={setSite} /></div>
+    <div className="toolbar">
+      <input className="search" aria-label="Search saved files" placeholder="File name, path, MD5 or SHA-256…" value={search} onChange={(e) => setSearch(e.target.value)}
+        onPaste={(e) => {
+          const pasted = e.clipboardData.getData("text").trim();
+          if (hashQuery(pasted) || isFilePath(pasted)) { e.preventDefault(); setSearch(pasted); }
+        }} />
+      <SavedSiteFilter site={site} onChange={setSite} />
+    </div>
     {files.isError && <p className="error">{String(files.error)}</p>}
     {files.isPending && <p className="muted">Loading saved files…</p>}
-    {files.isSuccess && !items.length && !files.hasNextPage && <p className="empty">No saved files for this source.</p>}
+    {files.isSuccess && !items.length && !files.hasNextPage && <p className="empty">{query ? "No saved files match that search." : "No saved files for this source."}</p>}
     {files.isFetchNextPageError && <button type="button" className="btn small"
       onClick={() => void files.fetchNextPage({ cancelRefetch: false })}>Retry loading more</button>}
-    <SavedFileGrid key={site} files={items} gallery={{
+    <SavedFileGrid key={JSON.stringify([site, query])} files={items} gallery={{
       hasMore: files.hasNextPage, loadedPages: files.data?.pages.length ?? 0,
       fetchMore: async () => (await files.fetchNextPage({ cancelRefetch: false, throwOnError: true })).data?.pages.length ?? 0,
     }} />

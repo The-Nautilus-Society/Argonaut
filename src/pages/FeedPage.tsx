@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { hashQuery } from "../lib/fileSearch";
 import { RevealHeader } from "../components/RevealHeader";
 import { useUrlState } from "../lib/urlState";
 import { useParams } from "react-router-dom";
@@ -25,6 +26,8 @@ function SiteFeedPage({ site, files }: { site: SiteId; files: boolean }) {
   // Search and filters live in the URL, so coming back here restores them.
   const [search, setSearch] = useUrlState("q");
   const [q, setQ] = useState(search);
+  useEffect(() => setQ(search), [search]);
+  const digest = hashQuery(search);
   const [sort, setSort] = useUrlState("sort");
   const [tag, setTag] = useUrlState("tag");
   const [tagText, setTagText] = useState(tag);
@@ -34,7 +37,7 @@ function SiteFeedPage({ site, files }: { site: SiteId; files: boolean }) {
     enabled: !!info?.hasTagFeed,
     staleTime: 6 * 3600_000,
   });
-  const tagFilter = info?.hasTagFeed ? tag : "";
+  const tagFilter = info?.hasTagFeed && !digest ? tag : "";
   const [kindParam, setKind] = useUrlState("kind", "posts");
   const kind: "posts" | "dms" = kindParam === "dms" ? "dms" : "posts";
   const dms = !files && kind === "dms" && !!info?.hasDms;
@@ -74,13 +77,19 @@ function SiteFeedPage({ site, files }: { site: SiteId; files: boolean }) {
         )}
         <form
           className="toolbar"
+          onPasteCapture={(e) => {
+            const pasted = e.clipboardData.getData("text").trim();
+            if (!dms && hashQuery(pasted) && (e.target as HTMLElement).classList.contains("search")) {
+              e.preventDefault(); setQ(pasted); setSearch(pasted);
+            }
+          }}
           onSubmit={(e) => {
             e.preventDefault();
             setSearch(q.trim());
-            setTag(tagText.trim());
+            if (!hashQuery(q)) setTag(tagText.trim());
           }}
         >
-          <input className="search" placeholder={dms ? "Search DMs (3+ characters)…" : "Search posts: title, post ID or date (3+ characters)…"} value={q} onChange={(e) => setQ(e.target.value)} />
+          <input className="search" placeholder={dms ? "Search DMs (3+ characters)…" : "Search posts, date, MD5 or SHA-256…"} value={q} onChange={(e) => setQ(e.target.value)} />
           {info?.hasTagFeed && !dms && (
             <>
               <input
@@ -119,7 +128,8 @@ function SiteFeedPage({ site, files }: { site: SiteId; files: boolean }) {
         </form>
       </header>
       </RevealHeader>
-      {search && info && !info.hasPostSearch && (
+      {digest && !dms && <p className="muted small pad">Exact {digest.kind.toUpperCase()} lookup in the local cache.</p>}
+      {!digest && search && info && !info.hasPostSearch && (
         <div className="muted small pad">
           {info.label} can't search all of its posts, so this searches the posts The Argonaut has already seen (followed,
           browsed and downloaded creators). To search everything a creator posted, use the search on their page.
@@ -127,7 +137,7 @@ function SiteFeedPage({ site, files }: { site: SiteId; files: boolean }) {
       )}
       {posts.isError && <div className="error">{String(posts.error)}</div>}
       {posts.isLoading && <div className="muted pad"><span className="spinner" /> Loading…</div>}
-      {files ? <BrowseFilesGrid key={JSON.stringify([search, tagFilter, sort])} pages={posts.data?.pages ?? []}
+      {files ? <BrowseFilesGrid key={JSON.stringify([search, tagFilter, sort])} pages={posts.data?.pages ?? []} digest={digest}
         hasMore={!!posts.hasNextPage}
         fetchMore={async () => (await posts.fetchNextPage({ cancelRefetch: false, throwOnError: true })).data?.pages.length ?? 0} /> : (
       <div className="grid posts">

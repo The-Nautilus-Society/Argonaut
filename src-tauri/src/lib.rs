@@ -16,6 +16,7 @@ mod booru_tag_store;
 mod booru_url_store;
 mod boorus;
 mod filedetails;
+mod file_search;
 mod logfile;
 mod previews;
 mod autotags;
@@ -590,6 +591,7 @@ pub fn run() {
             commands::dismiss_gif_suggestion,
             commands::library_check_status,
             commands::cancel_library_check,
+            commands::verify_library_file,
             commands::library_verify_status,
             commands::start_library_verify,
             commands::cancel_library_verify,

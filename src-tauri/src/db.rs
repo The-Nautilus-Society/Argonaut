@@ -481,6 +481,7 @@ impl Db {
         }
         conn.execute_batch("CREATE INDEX IF NOT EXISTS library_files_recent
              ON library_files (completed_at DESC, id DESC) WHERE missing_at IS NULL;
+             CREATE INDEX IF NOT EXISTS archive_files_md5 ON archive_files (md5) WHERE md5 IS NOT NULL;
              CREATE INDEX IF NOT EXISTS library_archives_recent
              ON library_files (completed_at DESC, id DESC) WHERE extracted_to IS NOT NULL AND extracted_missing_at IS NULL;")?;
         crate::booru_share::install_contribution_tracking(&conn)?;

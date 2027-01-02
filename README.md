@@ -221,7 +221,10 @@ a location you choose.
 - **Downloaded page**: everything on disk, followed or not. A **Creators** view (the browse grid
   with banners, plus posts, files and size downloaded per creator, sortable by recent, size, files or
   name) and a **Posts** view (everything downloaded, newest first, with saved/partial/LQ badges).
-  Both can be filtered by site and searched.
+  Both can be filtered by site and searched. In **Files**, paste a drive, absolute folder or
+  full file path, or a raw MD5/SHA-256 (also `md5:` / `sha256:`) to find matching saved files.
+  Outside text fields, Ctrl+V routes these references to file search. Browse Posts, Files and
+  Boorus also accept exact hashes and search the local cache, without a provider request.
 - **My Creator**: every followed creator plus everyone you've downloaded from without following,
   with a follow checkbox and sortable columns (follow state, name, posts, latest post, % downloaded,
   storage, last check, auto, on). Filter by All / Following / Not followed, or search. For each creator, the posts, images and videos, the latest
@@ -529,6 +532,13 @@ a location you choose.
     in another post isn't downloaded again. One with other files too (PSD, PDF, …) is kept, or also
     imported as it is (Settings). Archives that need a password nobody gave, are broken, or hold more
     archives are kept and noted on the post page; extracting one by hand sends it again.
+  - **Import integrity**: local-path imports have a five-minute response deadline; a slow or failed
+    individual file can be deferred without holding up later files. On failure, Argonaut checks the
+    source SHA-256; after successful imports it verifies the mapped Hydrus destination bytes when local
+    storage is available. Unmapped destinations are explicitly API-confirmed but not disk-verified.
+    Failed checks keep the local copy; repeated per-file failures are held after three attempts and can
+    be revisited with *Send everything again*. *Verify now* in file details checks an individual saved
+    file against its recorded SHA-256 without changing it.
   - **In the library**: post tiles and the viewer say when a file is in Hydrus or only in Hydrus,
     and the Downloaded list filters on *In Hydrus* / *Not in Hydrus*.
   - **Reading from Hydrus's storage**: The Argonaut keeps a map of which folder holds each `fXX`

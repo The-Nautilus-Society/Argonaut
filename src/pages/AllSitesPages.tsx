@@ -3,6 +3,7 @@ import { RevealHeader } from "../components/RevealHeader";
 import { useInfiniteQuery, useMutation, useQuery } from "@tanstack/react-query";
 import { api, isTextOnly, ref, uniquePages, type FeedCursor, type Post } from "../lib/api";
 import { useUrlState } from "../lib/urlState";
+import { hashQuery } from "../lib/fileSearch";
 import { usePersistent } from "../lib/usePersistent";
 import { useDebounced } from "../lib/useDebounced";
 import { useSites } from "../lib/site";
@@ -117,10 +118,12 @@ export function AllPostsPage({ files = false }: { files?: boolean }) {
   const active = useActiveSites();
   const [search, setSearch] = useUrlState("q");
   const [q, setQ] = useState(search);
+  useEffect(() => setQ(search), [search]);
+  const digest = hashQuery(search);
   const [tag, setTag] = useUrlState("tag");
   const [tagText, setTagText] = useState(tag);
   const tagSites = active.filter((s) => s.hasTagFeed);
-  const tagFilter = tagSites.length ? tag : "";
+  const tagFilter = tagSites.length && !digest ? tag : "";
   const noSearch = active.filter((s) => !s.hasPostSearch);
 
   const posts = useInfiniteQuery({
@@ -151,15 +154,21 @@ export function AllPostsPage({ files = false }: { files?: boolean }) {
         <h1>All sites: {files ? "files" : "posts"}</h1>
         <form
           className="toolbar"
+          onPasteCapture={(e) => {
+            const pasted = e.clipboardData.getData("text").trim();
+            if (hashQuery(pasted) && (e.target as HTMLElement).classList.contains("search")) {
+              e.preventDefault(); setQ(pasted); setSearch(pasted);
+            }
+          }}
           onSubmit={(e) => {
             e.preventDefault();
             setSearch(q.trim());
-            setTag(tagText.trim());
+            if (!hashQuery(q)) setTag(tagText.trim());
           }}
         >
           <input
             className="search"
-            placeholder="Search posts: title, post ID or date (3+ characters)…"
+            placeholder="Search posts, date, MD5 or SHA-256…"
             value={q}
             onChange={(e) => setQ(e.target.value)}
           />
@@ -185,7 +194,8 @@ export function AllPostsPage({ files = false }: { files?: boolean }) {
         </div>
       </header>
       </RevealHeader>
-      {search && noSearch.length > 0 && (
+      {digest && <p className="muted small pad">Exact {digest.kind.toUpperCase()} lookup in the local cache.</p>}
+      {!digest && search && noSearch.length > 0 && (
         <div className="muted small pad">
           {noSearch.map((s) => s.label).join(", ")} can't search all of its posts, so for{" "}
           {noSearch.length === 1 ? "it" : "them"} this searches the posts The Argonaut has already seen.
@@ -194,7 +204,7 @@ export function AllPostsPage({ files = false }: { files?: boolean }) {
       {errors.length > 0 && <div className="error">Not loaded this time: {errors.join("; ")}</div>}
       {posts.isError && <div className="error">{String(posts.error)}</div>}
       {posts.isLoading && <div className="muted pad"><span className="spinner" /> Loading…</div>}
-      {files ? <BrowseFilesGrid key={JSON.stringify([search, tagFilter])} pages={posts.data?.pages ?? []}
+      {files ? <BrowseFilesGrid key={JSON.stringify([search, tagFilter])} pages={posts.data?.pages ?? []} digest={digest}
         merged hasMore={!!posts.hasNextPage}
         fetchMore={async () => (await posts.fetchNextPage({ cancelRefetch: false, throwOnError: true })).data?.pages.length ?? 0} /> : (
       <div className="grid posts">

@@ -5,6 +5,7 @@ import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tansta
 import { api, type BooruKey, type BooruListed } from "../lib/api";
 import { applyBooruSearchToGaps } from "../lib/booruGaps";
 import { booruCacheSearch } from "../lib/booruCacheSearch";
+import { hashQuery } from "../lib/fileSearch";
 import { useUrlState } from "../lib/urlState";
 import { ask } from "../lib/ask";
 import { useLocation, useNavigate } from "react-router-dom";
@@ -42,6 +43,7 @@ export function BoorusPage() {
   const [text, setText] = useState(q);
   useEffect(() => setText(q), [q]);
   const { cache, terms } = booruCacheSearch(q);
+  const digest = hashQuery(terms);
   const direct = !!only && !cache && /^id:[a-zA-Z0-9]+$/.test(terms);
   const queueName = cache ? terms || "Booru cache search" : q;
   // A live uncached search is classified just before each page is persisted.
@@ -52,7 +54,7 @@ export function BoorusPage() {
     queryKey: postsKey,
     queryFn: async ({ pageParam }) => {
       const page = await api.booruBrowse(q, only || null, pageParam);
-      if (cache !== "cache:yes") await applyBooruSearchToGaps(qc, page.items);
+      if (!digest && cache !== "cache:yes") await applyBooruSearchToGaps(qc, page.items);
       return page;
     },
     initialPageParam: null as string | null,
@@ -78,6 +80,10 @@ export function BoorusPage() {
       <div className="toolbar booru-toolbar">
         <form
           className="row gap"
+          onPasteCapture={(e) => {
+            const pasted = e.clipboardData.getData("text").trim();
+            if (hashQuery(pasted)) { e.preventDefault(); setText(pasted); setQ(pasted); }
+          }}
           onSubmit={async (e) => {
             e.preventDefault();
             const value = text.trim();
@@ -99,7 +105,7 @@ export function BoorusPage() {
             value={text}
             onChange={setText}
             booru={only}
-            placeholder="Tags, post URL, or id:123…"
+            placeholder="Tags, post URL, MD5, SHA-256…"
             autoFocus
             cacheFilters
           />
@@ -135,7 +141,8 @@ export function BoorusPage() {
           the other boorus' posts as small icons.
         </div>
       )}
-      {cache && <p className="muted small">
+      {digest && <p className="muted small">Exact {digest.kind.toUpperCase()} search of the local Booru cache.</p>}
+      {!digest && cache && <p className="muted small">
         {cache === "cache:yes" ? "Searching the local Booru cache only." :
           "Showing live results that were not cached when each page was loaded. This filter needs the site and a missing ID may not be a live post."}
       </p>}

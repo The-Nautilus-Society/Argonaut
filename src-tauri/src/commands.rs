@@ -2353,6 +2353,11 @@ pub async fn cancel_library_check() {
 }
 
 #[tauri::command]
+pub async fn verify_library_file(core: S<'_>, id: i64, member: Option<String>) -> Result<crate::library_verify::Outcome> {
+    blocking(core, move |core| crate::library_verify::verify_file(core, id, member.as_deref())).await
+}
+
+#[tauri::command]
 pub fn library_verify_status() -> crate::library_verify::Verification {
     crate::library_verify::status()
 }

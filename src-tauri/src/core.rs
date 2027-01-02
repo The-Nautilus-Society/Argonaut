@@ -1703,6 +1703,12 @@ impl Core {
         }
         let q = &q;
         let term = q.q.as_deref().map(str::trim).filter(|t| !t.is_empty());
+        if !q.dms {
+            if let Some(hash) = term.and_then(crate::file_search::HashQuery::parse) {
+                // No provider request or cache write for exact file hashes.
+                return self.search_cached_file_posts(site, &hash, q.offset);
+            }
+        }
         let page = match site.family() {
             // The site ignores the search text: search the posts we've stored.
             _ if term.is_some() && !site.has_post_search() => {
@@ -1743,6 +1749,37 @@ impl Core {
                 .map(|c| c.name);
         }
         Ok(page)
+    }
+
+    /// Match only indexed file identities, including compact mirror keys.
+    fn search_cached_file_posts(&self, site: SiteId, hash: &crate::file_search::HashQuery, offset: i64) -> Result<Page<Post>> {
+        const PAGE: i64 = 50;
+        let key = match hash {
+            crate::file_search::HashQuery::Md5(value) => format!("md5:{value}"),
+            crate::file_search::HashQuery::Sha256(value) => value.clone(),
+        };
+        let column = hash.column();
+        let conn = self.db.conn()?;
+        let sql = format!("WITH matches AS (
+            SELECT site,service,creator_id,post_id FROM file_mirrors
+              WHERE file_key IN (?1,unhex(?1)) AND site=?2
+            UNION SELECT site,service,creator_id,post_id FROM library_files
+              WHERE {column} IN (?3,upper(?3)) AND site=?2
+        ) SELECT p.data FROM matches m JOIN posts p
+            ON p.site=m.site AND p.service=m.service AND p.creator_id=m.creator_id AND p.id=m.post_id
+            ORDER BY p.published DESC,p.service,p.creator_id,p.id LIMIT ?4 OFFSET ?5");
+        let mut st = conn.prepare_cached(&sql)?;
+        let offset = offset.max(0);
+        let mut items = st.query_map(params![key,site.as_str(),hash.value(),PAGE+1,offset], |r| json_col::<Post>(r.get(0)?))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let has_more = items.len() as i64 > PAGE;
+        items.truncate(PAGE as usize);
+        let next_offset = offset + items.len() as i64;
+        drop(st);
+        drop(conn);
+        let settings = self.settings();
+        items.retain(|p| !self.is_blacklisted(site,&p.service,&p.creator_id) && !settings.service_hidden(site,&p.service));
+        Ok(Page { items, offset, next_offset, has_more, total: None })
     }
 
     /// Posts already stored locally (followed, browsed, downloaded) matching
@@ -9622,6 +9659,39 @@ mod favorites_tests {
             .search_stored_posts(SiteId::Pawchive, Some(("patreon", "other")), "patch", 0)
             .unwrap();
         assert!(by_creator.items.is_empty());
+    }
+
+    #[test]
+    fn cached_file_hash_search_uses_exact_mirror_keys_and_saved_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let tmp = temp.path();
+        let app = tauri::test::mock_app();
+        let db = Db::open(&tmp.join("t.db")).unwrap();
+        let http = Arc::new(Http::new(db.clone()).unwrap());
+        let core = Core::new(app.handle().clone(), db.clone(), http, Settings::default(), crate::storage::Dirs::for_test(tmp));
+        let a = post("100", "Exact cache fixture", 5);
+        let b = post("101", "Saved fixture", 4);
+        let c = post("102", "Unrelated", 3);
+        core.store_posts(&[a.clone(),b.clone(),c]).unwrap();
+        let sha = "ab".repeat(32);
+        let md5 = "cd".repeat(16);
+        let conn = db.conn().unwrap();
+        for key in [sha.clone(),format!("md5:{md5}")] {
+            conn.execute(crate::mirror_store::RECORD, params![key,a.site.as_str(),a.service,a.creator_id,a.id,"https://example.invalid/file",1]).unwrap();
+        }
+        conn.execute("INSERT INTO library_files(site,service,creator_id,post_id,url,dest,name,sha256,md5,completed_at)
+          VALUES(?1,?2,?3,?4,'https://example.invalid/saved','/fixture/file','file',?5,?6,1)",
+          params![b.site.as_str(),b.service,b.creator_id,b.id,sha,md5]).unwrap();
+        drop(conn);
+        for compact in [false,true] {
+            if compact { crate::mirror_store::repack(&db.conn().unwrap(),false).unwrap(); }
+            for input in [format!("SHA256:{}",sha.to_uppercase()), md5.clone()] {
+                let hash = crate::file_search::HashQuery::parse(&input).unwrap();
+                let results = core.search_cached_file_posts(a.site,&hash,0).unwrap();
+                assert_eq!(results.items.iter().map(|p|p.id.as_str()).collect::<Vec<_>>(),["100","101"]);
+                assert!(core.search_cached_file_posts(SiteId::Kemono,&hash,0).unwrap().items.is_empty());
+            }
+        }
     }
 
     #[test]

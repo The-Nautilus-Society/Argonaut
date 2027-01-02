@@ -43,7 +43,7 @@ export interface Creator {
 
 export interface BrowseFileIndex {
   files: MediaFile[];
-  saved: { id: number; url: string; name: string; sha256: string | null; quality: string | null;
+  saved: { id: number; url: string; name: string; sha256: string | null; md5: string | null; quality: string | null;
     originalUrl: string | null; extracted: boolean; sameSource: boolean }[];
 }
 
@@ -1609,6 +1609,9 @@ export interface LibraryCheck {
   error?: string | null;
 }
 
+/** Fresh read of one indexed local file's bytes, compared to its recorded SHA-256. */
+export type FileVerificationOutcome = "matched" | "mismatch" | "missing" | "unreadable" | "noBaseline" | "changed" | "cancelled";
+
 export interface LibraryVerification {
   runId: number;
   running: boolean;
@@ -1625,6 +1628,7 @@ export interface LibraryVerification {
   changed: number;
   repairable: number;
   examples: string[];
+  unreadableExamples: string[];
   error?: string | null;
 }
 
@@ -2217,6 +2221,7 @@ export const api = {
   checkLibraryFiles: (hash: boolean) => invoke<LibraryCheck>("check_library_files", { hash }),
   libraryCheckStatus: () => invoke<LibraryCheck>("library_check_status"),
   cancelLibraryCheck: () => invoke<void>("cancel_library_check"),
+  verifyLibraryFile: (id: number, member?: string) => invoke<FileVerificationOutcome>("verify_library_file", { id, member: member ?? null }),
   libraryVerifyStatus: () => invoke<LibraryVerification>("library_verify_status"),
   startLibraryVerify: () => invoke<LibraryVerification>("start_library_verify"),
   cancelLibraryVerify: () => invoke<void>("cancel_library_verify"),
@@ -2275,8 +2280,8 @@ export const api = {
   siteHealth: () => invoke<SiteHealth[]>("site_health"),
   libraryCreators: (siteId: SiteId | "all", q: string, sort: string) =>
     invoke<LibraryCreator[]>("library_creators", { siteId: siteId === "all" ? null : siteId, q, sort }),
-  savedFileGallery: (site: string, cursor: SavedGalleryCursor | null, limit: number) =>
-    invoke<{ items: SavedGalleryFile[]; next: SavedGalleryCursor | null }>("saved_file_gallery", { site, cursor, limit }),
+  savedFileGallery: (site: string, cursor: SavedGalleryCursor | null, limit: number, search = "") =>
+    invoke<{ items: SavedGalleryFile[]; next: SavedGalleryCursor | null }>("saved_file_gallery", { site, cursor, limit, search }),
   libraryPosts: (query: LibraryQuery, offset: number, limit = 60) =>
     invoke<Page<LibraryPost>>("library_posts", { query, offset, limit }),
   managedCreators: () => invoke<ManagedCreator[]>("managed_creators"),

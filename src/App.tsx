@@ -11,6 +11,7 @@ import { useTauriEvent } from "./lib/events";
 import { BooruCheckOverlay, BooruCheckWaiting } from "./components/BooruCheckWaiting";
 import { Notifier, Toasts, notify } from "./components/Toasts";
 import { copyText, currentPageLink, urlIn } from "./lib/clipboard";
+import { filePasteRoute, hashQuery } from "./lib/fileSearch";
 import { LoginStatusRing, refreshHostAccount, useLoginStatuses, type LoginStatuses } from "./components/LoginStatus";
 import { HomePage } from "./pages/HomePage";
 import { BrowsePage } from "./pages/BrowsePage";
@@ -160,6 +161,7 @@ function BackKey() {
  */
 function ClipboardLinks() {
   const navigate = useNavigate();
+  const location = useLocation();
   const { site, setSite } = useCurrentSite();
   const { data: settings } = useQuery({ queryKey: ["settings"], queryFn: api.settings, staleTime: Infinity });
   useEffect(() => {
@@ -194,8 +196,14 @@ function ClipboardLinks() {
         .catch(err => notify(String(err), "err"));
     };
     const onPaste = async (e: ClipboardEvent) => {
-      if (inField(e.target)) return;
-      const url = urlIn(e.clipboardData?.getData("text") ?? "");
+      const text = e.clipboardData?.getData("text") ?? "";
+      // The Browse creator field otherwise searches for the hash as a name.
+      // Other focused inputs keep their ordinary editing/paste behavior.
+      if (inField(e.target) && !(location.pathname.startsWith("/browse/") &&
+        (e.target as HTMLElement).classList.contains("search") && hashQuery(text))) return;
+      const searchRoute = filePasteRoute(text, location.pathname, location.search);
+      if (searchRoute) { e.preventDefault(); navigate(searchRoute); return; }
+      const url = urlIn(text);
       if (!url) return;
       e.preventDefault();
       notify("Opening the pasted link…");
@@ -225,7 +233,7 @@ function ClipboardLinks() {
       document.removeEventListener("copy", onCopy);
       document.removeEventListener("paste", paste);
     };
-  }, [navigate, site, setSite, settings]);
+  }, [navigate, site, setSite, settings, location.pathname, location.search]);
   return null;
 }
 

@@ -5,6 +5,7 @@ import { api, externalHost, isArchiveName, postDisplayTitle, type BrowseFileInde
 import { cachedLibraryThumb, kindFromName, localOnlyThumbSrc, localSrc, viewKind } from "../lib/media";
 import { appPostPath, useLinkState } from "../lib/nav";
 import { useTauriEvent } from "../lib/events";
+import type { HashQuery } from "../lib/fileSearch";
 import { FileIcon } from "./FileIcon";
 import { MediaViewer, type ViewerItem } from "./MediaViewer";
 import { Thumb } from "./Thumb";
@@ -71,7 +72,7 @@ function FilePreview({ file, saved }: Pick<Row, "file" | "saved">) {
     fallback={<FileIcon name={file.name} kind={kind} />} />;
 }
 
-export function BrowseFilesGrid({ pages, hasMore, fetchMore, merged = false }: Feed & { merged?: boolean }) {
+export function BrowseFilesGrid({ pages, hasMore, fetchMore, merged = false, digest }: Feed & { merged?: boolean; digest?: HashQuery | null }) {
   const qc = useQueryClient();
   const linkState = useLinkState();
   const [selection, setSelection] = useState<string>();
@@ -90,7 +91,8 @@ export function BrowseFilesGrid({ pages, hasMore, fetchMore, merged = false }: F
   useTauriEvent("download-status", refresh);
   useTauriEvent("downloads-changed", refresh);
   useTauriEvent<JobEvent>("job", (event) => { if (event.kind === "extract" && event.done) refresh(); });
-  const rows = groups.flatMap((page, i) => page.flatMap((p, j) => expandPost(p, local[i].data?.[j], local[i].isPending, postKey(p, merged))));
+  const rows = groups.flatMap((page, i) => page.flatMap((p, j) => expandPost(p, local[i].data?.[j], local[i].isPending, postKey(p, merged))))
+    .filter(({ file, saved }) => !digest || [file[digest.kind], saved?.[digest.kind]].some((value) => value?.toLowerCase() === digest.value));
   const playable = rows.flatMap((row) => {
     const item = viewerItem(row);
     return item ? [{ key: row.key, item }] : [];

@@ -31,6 +31,7 @@ pub struct Verification {
     changed: u64,
     repairable: usize,
     examples: Vec<String>,
+    unreadable_examples: Vec<String>,
     error: Option<String>,
 }
 
@@ -92,13 +93,15 @@ fn download_root(core: &Core) -> Result<PathBuf> {
     Ok(root)
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum Outcome { Matched, Mismatch, Missing, Unreadable, NoBaseline, Changed, Cancelled }
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Outcome { Matched, Mismatch, Missing, Unreadable, NoBaseline, Changed, Cancelled }
+
+fn absent(e: io::Error) -> Outcome {
+    if e.kind() == io::ErrorKind::NotFound { Outcome::Missing } else { Outcome::Unreadable }
+}
 
 fn inspect(path: &Path, root: &Path, expected: Option<&str>, buf: &mut [u8], cancelled: impl Fn() -> bool) -> Outcome {
-    fn absent(e: io::Error) -> Outcome {
-        if e.kind() == io::ErrorKind::NotFound { Outcome::Missing } else { Outcome::Unreadable }
-    }
     let canonical = match path.canonicalize() {
         Ok(path) if path.starts_with(root) => path,
         Ok(_) => return Outcome::Unreadable,
@@ -133,6 +136,57 @@ fn inspect(path: &Path, root: &Path, expected: Option<&str>, buf: &mut [u8], can
     if hex::encode(hash.finalize()).eq_ignore_ascii_case(expected) { Outcome::Matched } else { Outcome::Mismatch }
 }
 
+
+// Shared byte check for trusted local paths selected by the Hydrus sender.
+pub(crate) fn verify_path(path: &Path, root: &Path, expected: &str) -> Outcome {
+    let root = match root.canonicalize() {
+        Ok(path) if path.is_dir() => path,
+        // A temporarily inaccessible root is not proof that its file is gone.
+        _ => return Outcome::Unreadable,
+    };
+    let mut buf = vec![0; 256 * 1024];
+    inspect(path, &root, Some(expected), &mut buf, || false)
+}
+
+// Verify only a recorded local file, never an arbitrary path from the UI and
+// never a Hydrus copy. The saved SHA-256 remains the expected identity.
+pub fn verify_file(core: &Core, id: i64, member: Option<&str>) -> Result<Outcome> {
+    let root = download_root(core)?;
+    let (dest, expected) = {
+        let conn = core.db.conn()?;
+        let row = if let Some(rel) = member {
+            conn.query_row(
+                "SELECT l.extracted_to, a.sha256 FROM archive_files a JOIN library_files l ON l.id=a.archive_id
+                 WHERE a.archive_id=?1 AND a.rel_path=?2 AND l.extracted_to IS NOT NULL",
+                params![id, rel], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+            ).optional()?
+        } else {
+            conn.query_row(
+                "SELECT dest, sha256 FROM library_files WHERE id=?1 AND dest <> ''
+                 AND (extracted_to IS NULL OR extracted_to <> dest)",
+                [id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+            ).optional()?
+        };
+        row.ok_or_else(|| Error::other("No recorded local file or indexed archive member"))?
+    };
+    let (dest, root) = if let Some(rel) = member {
+        let rel = Path::new(rel);
+        if rel.as_os_str().is_empty() || !rel.components().all(|part| matches!(part, Component::Normal(_))) {
+            return Ok(Outcome::Unreadable);
+        }
+        let folder = match Path::new(&dest).canonicalize() {
+            Ok(path) if path.starts_with(&root) && path.is_dir() => path,
+            Ok(_) => return Ok(Outcome::Unreadable),
+            Err(e) => return Ok(absent(e)),
+        };
+        (folder.join(rel), folder)
+    } else {
+        (PathBuf::from(dest), root)
+    };
+    let mut buf = vec![0; 256 * 1024];
+    Ok(inspect(&dest, &root, expected.as_deref(), &mut buf, || false))
+}
+
 fn scanned(outcome: Outcome, path: &Path, member: bool, repair: Option<Target>) {
     let mut state = RUN.lock();
     let summary = &mut state.status;
@@ -141,7 +195,12 @@ fn scanned(outcome: Outcome, path: &Path, member: bool, repair: Option<Target>) 
     match outcome {
         Outcome::Matched => summary.matched += 1,
         Outcome::Missing => summary.missing += 1,
-        Outcome::Unreadable => summary.unreadable += 1,
+        Outcome::Unreadable => {
+            summary.unreadable += 1;
+            if summary.unreadable_examples.len() < 20 {
+                summary.unreadable_examples.push(path.to_string_lossy().into_owned());
+            }
+        },
         Outcome::NoBaseline => summary.unverified += 1,
         Outcome::Changed => summary.changed += 1,
         Outcome::Cancelled => unreachable!(),
@@ -535,6 +594,59 @@ mod tests {
         assert_eq!(result["cancelled"], false);
         assert!(!root.exists());
         assert_eq!(db.conn().unwrap().query_row("SELECT COUNT(*) FROM library_files", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+    }
+
+
+    #[test]
+    fn targeted_verification_reads_only_selected_recorded_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("library");
+        fs::create_dir_all(&root).unwrap();
+        let db = crate::db::Db::open(&tmp.path().join("fixture.db")).unwrap();
+        let app = tauri::test::mock_app();
+        let settings = crate::settings::Settings { download_root: root.to_string_lossy().into_owned(), ..Default::default() };
+        let core = Core::new(app.handle().clone(), db.clone(),
+            Arc::new(crate::http::Http::new(db.clone()).unwrap()), settings, crate::storage::Dirs::for_test(tmp.path()));
+        let expected = hex::encode(Sha256::digest(b"original"));
+        let file = root.join("file.bin");
+        let outside = tmp.path().join("outside.bin");
+        let extracted = root.join("extracted");
+        fs::create_dir(&extracted).unwrap();
+        let member = extracted.join("member.bin");
+        for path in [&file, &outside, &member] {
+            fs::write(path, b"original").unwrap();
+        }
+        let conn = db.conn().unwrap();
+        for (id, dest) in [(1, &file), (2, &outside), (3, &extracted)] {
+            let key = format!("fixture{id}");
+            conn.execute(
+                "INSERT INTO library_files(id,site,service,creator_id,post_id,url,dest,name,sha256,size,completed_at)
+                 VALUES(?1,'pawchive','patreon','fixture',?2,?2,?3,'file.bin',?4,8,0)",
+                params![id, key, dest.to_string_lossy(), expected],
+            ).unwrap();
+        }
+        conn.execute("UPDATE library_files SET extracted_to=dest WHERE id=3", []).unwrap();
+        conn.execute(
+            "INSERT INTO archive_files(archive_id,rel_path,size,sha256) VALUES(3,'member.bin',8,?1)",
+            [&expected],
+        ).unwrap();
+        drop(conn);
+        assert_eq!(verify_file(&core, 1, None).unwrap(), Outcome::Matched);
+        assert_eq!(verify_file(&core, 2, None).unwrap(), Outcome::Unreadable);
+        assert_eq!(verify_file(&core, 3, Some("member.bin")).unwrap(), Outcome::Matched);
+        assert!(verify_file(&core, 3, Some("../outside.bin")).is_err());
+        assert!(verify_file(&core, 3, None).is_err());
+        fs::write(&file, b"changed!").unwrap();
+        fs::write(&member, b"changed!").unwrap();
+        assert_eq!(verify_file(&core, 1, None).unwrap(), Outcome::Mismatch);
+        assert_eq!(verify_file(&core, 3, Some("member.bin")).unwrap(), Outcome::Mismatch);
+        fs::remove_file(&member).unwrap();
+        assert_eq!(verify_file(&core, 3, Some("member.bin")).unwrap(), Outcome::Missing);
+        let conn = db.conn().unwrap();
+        assert_eq!(conn.query_row("SELECT sha256 FROM library_files WHERE id=1", [], |r| r.get::<_,String>(0)).unwrap(), expected);
+        assert_eq!(conn.query_row("SELECT sha256 FROM archive_files WHERE archive_id=3", [], |r| r.get::<_,String>(0)).unwrap(), expected);
+        assert_eq!(fs::read(&file).unwrap(), b"changed!");
+        assert_eq!(fs::read(&outside).unwrap(), b"original");
     }
 
     #[test]

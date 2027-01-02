@@ -8,7 +8,7 @@ pub struct BrowseFilePost { site: SiteId, service: String, creator_id: String, p
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BrowseSavedFile {
-    id: i64, url: String, name: String, sha256: Option<String>, quality: Option<String>, original_url: Option<String>, extracted: bool, same_source: bool,
+    id: i64, url: String, name: String, sha256: Option<String>, md5: Option<String>, quality: Option<String>, original_url: Option<String>, extracted: bool, same_source: bool,
 }
 #[derive(Serialize)]
 pub struct BrowseFileIndex { files: Vec<MediaFile>, saved: Vec<BrowseSavedFile> }
@@ -19,7 +19,7 @@ impl Core {
         let mut saved = conn.prepare_cached(
             "SELECT id, url, name, sha256, quality, original_url,
                     (extracted_to IS NOT NULL AND extracted_missing_at IS NULL),
-                    (site = ?1 AND creator_id = ?3)
+                    (site = ?1 AND creator_id = ?3), md5
              FROM library_files
              WHERE service = ?2 AND post_id = ?4
                AND ((site = ?1 AND creator_id = ?3) OR (site != ?1 AND sha256 IS NOT NULL))
@@ -31,7 +31,7 @@ impl Core {
                 .map(|p| p.files).unwrap_or_default();
             let saved = saved.query_map(params![post.site.as_str(), post.service, post.creator_id, post.post_id], |r| Ok(BrowseSavedFile {
                     id: r.get(0)?, url: r.get(1)?, name: r.get(2)?, sha256: r.get(3)?, quality: r.get(4)?,
-                    original_url: r.get(5)?, extracted: r.get(6)?, same_source: r.get(7)?,
+                    original_url: r.get(5)?, extracted: r.get(6)?, same_source: r.get(7)?, md5: r.get(8)?,
                 }))?.collect::<std::result::Result<Vec<_>, _>>()?;
             Ok(BrowseFileIndex { files, saved })
         }).collect()

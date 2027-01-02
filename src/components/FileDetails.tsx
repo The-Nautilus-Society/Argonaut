@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery } from "@tanstack/react-query";
 import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
 import { api, BLOCKED_FILE, BLOCKED_POST, externalHost, isArchiveName, type ExtractedDetails, type FileDetails, type LocalFile, type MediaFile, type MediaKind, type SiteId } from "../lib/api";
 import { formatBytes, formatDateTime, formatDuration } from "../lib/media";
@@ -78,7 +78,29 @@ function DetailRowList({ rows, loading }: { rows: [string, ReactNode][]; loading
   );
 }
 
-export function ExtractedFileRows({ name, kind, info, loading }: { name: string; kind: MediaKind; info?: ExtractedDetails; loading?: boolean }) {
+/** Verification is opt-in; opening details never reads a file's full contents. */
+function VerifyNow({ id, member }: { id: number; member?: string }) {
+  const check = useMutation({ mutationFn: () => api.verifyLibraryFile(id, member) });
+  const result = check.data && ({
+    matched: "Matches the saved SHA-256",
+    mismatch: "Does not match the saved SHA-256",
+    missing: "Local file not found",
+    unreadable: "Unreadable or outside the download folder",
+    noBaseline: "No saved SHA-256 to compare against",
+    changed: "File changed while checking; try again",
+    cancelled: "Verification stopped",
+  })[check.data];
+  return <span className="fd-list">
+    <button className="btn small" disabled={check.isPending} onClick={() => check.mutate()} title="Read the local file and compare with its saved SHA-256. Does not change or delete files.">
+      {check.isPending ? "Verifying…" : "Verify now"}
+    </button>
+    <span aria-live="polite" className={check.data === "matched" ? "fd-ok" : "fd-warn"}>
+      {check.isError ? String(check.error) : result}
+    </span>
+  </span>;
+}
+
+export function ExtractedFileRows({ name, kind, info, loading, archiveId, relPath }: { name: string; kind: MediaKind; info?: ExtractedDetails; loading?: boolean; archiveId: number; relPath: string }) {
   const rows: [string, ReactNode][] = [["Name", <Copyable value={name} what="Name" mono={false} />], ["Kind", kind]];
   if (info) {
     rows.unshift(["Status", <span className="fd-ok">Extracted</span>]);
@@ -92,6 +114,7 @@ export function ExtractedFileRows({ name, kind, info, loading }: { name: string;
     rows.push(["Other saved copies", info.matchingFiles == null ? "Not indexed" : info.matchingFiles ? info.matchingFiles.toLocaleString() : "None known"]);
     rows.push(["Path", <span className="fd-url"><Copyable value={info.path} what="Path" /><button className="link small" onClick={() => void revealItemInDir(info.path).catch((e) => notify(`Could not show file in folder: ${e}`, "err"))} title="Show in its folder">📂</button></span>]);
   }
+  rows.push(["Local hash check", <VerifyNow key={JSON.stringify([archiveId, relPath])} id={archiveId} member={relPath} />]);
   return <DetailRowList rows={rows} loading={loading} />;
 }
 
@@ -224,6 +247,7 @@ export function FileDetailRows({ f, d: cached, loading }: { f: DetailsFile; d?: 
     </span>
   ));
   add("Uploaded", time(uploaded));
+  if (lib?.dest && lib.extractedTo !== lib.dest) add("Local hash check", <VerifyNow key={lib.id + ":" + lib.dest + ":" + lib.sha256} id={lib.id} />);
   add("Downloaded", time(lib?.completedAt));
   add("File modified", time(disk?.exists ? disk.modified : null));
   add("File created", time(disk?.exists ? disk.created : null));
@@ -433,6 +457,7 @@ export function LibraryFileRows({ booru, libraryId }: { booru?: BooruFileInfo; l
       </span>
     ) : null,
   );
+  if (lib?.dest && lib.extractedTo !== lib.dest) add("Local hash check", <VerifyNow key={lib.id + ":" + lib.dest + ":" + lib.sha256} id={lib.id} />);
   add("Downloaded", time(lib?.completedAt));
   add("File modified", time(disk?.exists ? disk.modified : null));
   add("File created", time(disk?.exists ? disk.created : null));

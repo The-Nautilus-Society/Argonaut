@@ -969,7 +969,7 @@ function ViewerDetails({ item: it, index, count, onTagSearch, onTagMenuOpen, pos
       </div>
       {q.isError && <div className="err small">{String(q.error)}</div>}
       {member.isError && <div className="err small">{String(member.error)}</div>}
-      {extracted ? <ExtractedFileRows name={it.name} kind={it.kind} info={member.data} loading={member.isLoading} />
+      {extracted ? <ExtractedFileRows name={it.name} kind={it.kind} info={member.data} loading={member.isLoading} archiveId={extracted.archiveId} relPath={extracted.relPath} />
         : item ? <FileDetailRows f={item.file} d={d} loading={q.isLoading} /> : <LibraryFileRows booru={it.booru} libraryId={libraryId} />}
       {!!postLinks?.length && <dl className="fd-rows">
         <div className="fd-row">

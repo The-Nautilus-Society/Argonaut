@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use r2d2_sqlite::rusqlite::params;
+use r2d2_sqlite::rusqlite::{params, OptionalExtension};
 use serde_json::Value;
 
 use crate::core::Core;
@@ -1024,18 +1024,40 @@ fn mark(core: &Core, client_id: &str, id: i64, state: &str, error: Option<&str>)
     Ok(())
 }
 
-/// Try again later, waiting longer after each failure (up to six hours).
-fn retry_later(core: &Core, client_id: &str, id: i64, error: &str) -> Result<()> {
+const IMPORT_RETRY: &str = "Import check failed: ";
+const IMPORT_INTEGRITY: &str = "Import integrity failure: ";
+const IMPORT_ATTEMPTS: i64 = 3;
+const VERIFIED_IMPORT: &str = "Hydrus API confirms the expected SHA-256; mapped destination bytes verified";
+const UNMAPPED_IMPORT: &str = "Hydrus API confirms the expected SHA-256; destination not verified (no local shard mapping)";
+
+/// Existing per-item cooldown for transient errors. Stop repeatedly sending
+/// the same file after bounded import failures; explicit Resend clears it.
+fn retry_later(core: &Core, client_id: &str, id: i64, error: &str) -> Result<Option<&'static str>> {
+    if error.starts_with(IMPORT_INTEGRITY) {
+        mark(core, client_id, id, "skipped", Some(error))?;
+        return Ok(Some("skipped"));
+    }
     let conn = core.db.conn()?;
-    let attempts: i64 = conn
+    let (previous, previous_error): (i64, Option<String>) = conn
         .query_row(
-            "SELECT attempts FROM hydrus_sync WHERE client_id = ?1 AND library_id = ?2",
+            "SELECT attempts, error FROM hydrus_sync WHERE client_id = ?1 AND library_id = ?2",
             params![client_id, id],
-            |r| r.get(0),
-        )
-        .unwrap_or(0)
-        + 1;
-    let wait = (60 * attempts * attempts).min(6 * 3600);
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).optional()?.unwrap_or_default();
+    let import_failure = error.starts_with(IMPORT_RETRY);
+    let attempts = if import_failure && !previous_error.as_deref().is_some_and(|e| e.starts_with(IMPORT_RETRY)) {
+        1
+    } else {
+        previous.saturating_add(1)
+    };
+    if import_failure && attempts >= IMPORT_ATTEMPTS {
+        drop(conn);
+        mark(core, client_id, id, "skipped", Some(&format!(
+            "{error}; held after {attempts} attempts. Use Send everything again after fixing the issue."
+        )))?;
+        return Ok(Some("skipped"));
+    }
+    let wait = (60i64.saturating_mul(attempts).saturating_mul(attempts)).min(6 * 3600);
     conn.execute(
         "INSERT INTO hydrus_sync (client_id, library_id, state, attempts, next_attempt_at, error, updated_at)
          VALUES (?1, ?2, 'retry', ?3, ?4, ?5, ?6)
@@ -1043,7 +1065,7 @@ fn retry_later(core: &Core, client_id: &str, id: i64, error: &str) -> Result<()>
            next_attempt_at = excluded.next_attempt_at, error = excluded.error, updated_at = excluded.updated_at",
         params![client_id, id, attempts, now() + wait, error, now()],
     )?;
-    Ok(())
+    Ok(None)
 }
 
 pub(crate) fn record_states(core: &Core, client_id: &str, states: &[FileState]) -> Result<()> {
@@ -1669,15 +1691,17 @@ async fn confirm_domains(api: &Api, sha: &str, domains: &[String]) -> Result<()>
 async fn upload(api: &Api, path: &str, domains: &[String]) -> Result<crate::hydrus::Imported> {
     use tokio::io::AsyncReadExt;
     let file = tokio::fs::File::open(path).await?;
-    let stream = futures_util::stream::unfold(file, |mut f| async move {
+    let stream = futures_util::stream::unfold(Some(file), |state| async move {
+        let mut f = state?;
         let mut buf = vec![0u8; 256 * 1024];
         match f.read(&mut buf).await {
             Ok(0) => None,
             Ok(n) => {
                 buf.truncate(n);
-                Some((Ok::<_, std::io::Error>(buf), f))
+                Some((Ok::<_, std::io::Error>(buf), Some(f)))
             }
-            Err(e) => Some((Err(e), f)),
+            // Once the source read fails, never poll the damaged stream again.
+            Err(e) => Some((Err(e), None)),
         }
     });
     api.add_file_stream(reqwest::Body::wrap_stream(stream), domains)
@@ -1732,6 +1756,84 @@ async fn import(
     }
 }
 
+// Re-read the actual source on an import failure. This can distinguish
+// source corruption from a failed decoder, transfer or destination write.
+async fn import_failure(core: &Core, path: Option<&str>, sha: &str, reason: &str, vetoed: bool) -> Error {
+    use crate::library_verify::Outcome;
+    let outcome = if let Some(path) = path {
+        let root = core.download_root();
+        let (path, sha) = (PathBuf::from(path), sha.to_owned());
+        tokio::task::spawn_blocking(move || crate::library_verify::verify_path(&path, &root, &sha)).await.ok()
+    } else {
+        // A cleaned-up archive member has no local source file; never
+        // compare the enclosing archive itself to the member hash.
+        Some(Outcome::Missing)
+    };
+    let (prefix, source) = match outcome {
+        Some(Outcome::Mismatch) => (IMPORT_INTEGRITY, "local source SHA-256 differs from the saved hash"),
+        Some(Outcome::Matched) => (if vetoed { "vetoed: " } else { IMPORT_RETRY }, "local source SHA-256 matches the saved hash"),
+        Some(Outcome::Missing) => (IMPORT_RETRY, "local source not found"),
+        Some(Outcome::Unreadable) => (IMPORT_RETRY, "local source unreadable or outside the download folder"),
+        Some(Outcome::NoBaseline) => (IMPORT_RETRY, "no valid saved SHA-256 for the local source"),
+        Some(Outcome::Changed) => (IMPORT_RETRY, "local source changed during verification"),
+        _ => (IMPORT_RETRY, "local source verification could not be completed"),
+    };
+    // A proven destination mismatch remains terminal even when the local
+    // source matches (or cannot be checked). Never report it as a retry success.
+    let prefix = if reason.starts_with(IMPORT_INTEGRITY) { IMPORT_INTEGRITY } else { prefix };
+    let reason = reason.strip_prefix(IMPORT_INTEGRITY).or_else(|| reason.strip_prefix(IMPORT_RETRY)).unwrap_or(reason);
+    Error::other(format!("{prefix}{reason}; {source}"))
+}
+
+fn import_check_pending(core: &Core, client: &str, id: i64) -> Result<bool> {
+    Ok(core.db.conn()?.query_row(
+        // Earlier builds did not distinguish import errors from metadata
+        // failures. Verify mapped destinations on pending retries too; this
+        // never hashes all already-imported files merely to refresh metadata.
+        "SELECT EXISTS(SELECT 1 FROM hydrus_sync WHERE client_id=?1 AND library_id=?2 AND state='retry')",
+        params![client,id], |r| r.get(0),
+    )?)
+}
+
+/// Verify only a destination whose storage shard is already mapped locally,
+/// using the exact known digest and the extension Hydrus reports. No remote
+/// download, folder scan or API-provided arbitrary path.
+async fn verify_import_destination(core: &Core, api: &Api, c: &HydrusClient, sha: &str, known: Option<&FileState>) -> Result<&'static str> {
+    use crate::library_verify::Outcome;
+    let Some(folder) = crate::hydrus_store::mapped_shard(core, &c.id, sha)? else {
+        return Ok(UNMAPPED_IMPORT);
+    };
+    let failed = |s: &str| Error::other(format!("{IMPORT_RETRY}{s}"));
+    let states;
+    let state = if let Some(state) = known.filter(|s| s.hash.eq_ignore_ascii_case(sha)) {
+        Some(state)
+    } else {
+        states = match api.file_states(&[sha.to_owned()]).await {
+            Ok(states) => states,
+            Err(e @ (Error::Unauthorized(_) | Error::NetworkPaused)) => return Err(e),
+            Err(e) => return Err(failed(&format!("could not confirm mapped destination metadata: {e}"))),
+        };
+        states.iter().find(|s| s.hash.eq_ignore_ascii_case(sha))
+    };
+    let ext = state.filter(|s| s.state == "present").and_then(|s| s.ext.as_deref())
+        .and_then(|ext| ext.strip_prefix('.'))
+        .filter(|ext| !ext.is_empty() && ext.len() <= 16 && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+            && !ext.eq_ignore_ascii_case("thumbnail"))
+        .ok_or_else(|| failed("Hydrus did not confirm the mapped destination's file extension"))?;
+    let hash = sha.to_ascii_lowercase();
+    let path = folder.join(format!("{hash}.{ext}"));
+    let outcome = tokio::task::spawn_blocking(move || crate::library_verify::verify_path(&path, &folder, &hash))
+        .await.map_err(|_| failed("could not read mapped destination"))?;
+    match outcome {
+        Outcome::Matched => Ok(VERIFIED_IMPORT),
+        Outcome::Mismatch => Err(Error::other(format!("{IMPORT_INTEGRITY}mapped Hydrus destination SHA-256 differs from the expected hash; any local copy kept"))),
+        Outcome::Missing => Err(failed("mapped Hydrus destination file not found; any local copy kept")),
+        Outcome::Unreadable => Err(failed("mapped Hydrus destination unavailable or unreadable; any local copy kept")),
+        Outcome::Changed => Err(failed("mapped Hydrus destination changed while checking; any local copy kept")),
+        _ => Err(failed("mapped Hydrus destination could not be verified; any local copy kept")),
+    }
+}
+
 /// Send one file and its metadata. Returns the state to record.
 #[allow(clippy::too_many_arguments)]
 async fn send_one(
@@ -1746,8 +1848,11 @@ async fn send_one(
     times: Option<&HashMap<String, i64>>,
     extra: &Extra,
     job: &crate::activity::Running,
-) -> Result<&'static str> {
-    let path = extra.path.as_deref().unwrap_or(&row.dest);
+) -> Result<(&'static str, Option<&'static str>)> {
+    // Archive-member metadata can be sent after its source was cleaned up.
+    // In that case the archive path is not a valid member integrity baseline.
+    let source_path = if extra.name.is_some() { extra.path.as_deref() } else { Some(row.dest.as_str()) };
+    let path = source_path.unwrap_or(&row.dest);
     // The creator's own options: their name in Hydrus, their tag service
     // and config in this client, and extra tags.
     let own = creator_tags(core, &row.site, &row.service, &row.creator_id);
@@ -1755,36 +1860,53 @@ async fn send_one(
     let domains = domains_of(&configs);
     let file_name = extra.name.as_deref().unwrap_or(&row.name);
     let mut newly_imported = false;
-    match known.map(|k| k.state) {
-        Some("deleted") | Some("trashed") => return Ok("deleted"),
-        Some("present") => {}
+    let verify_destination = match known.map(|k| k.state) {
+        Some("deleted") | Some("trashed") => return Ok(("deleted", None)),
+        Some("present") => import_check_pending(core, &c.id, row.id)?,
         _ => {
-            let r = import(api, c, path, &domains).await?;
+            let r = match import(api, c, path, &domains).await {
+                Ok(r) => r,
+                // A real connection failure pauses this client, not the rest
+                // of its file queue. The round defers just this item first.
+                Err(e @ (Error::NetworkPaused | Error::Unauthorized(_) | Error::Unreachable(_))) => return Err(e),
+                Err(e) => return Err(import_failure(core, source_path, sha, &e.to_string(), false).await),
+            };
             match r.status {
                 1 | 2 => {}
-                3 => return Ok("deleted"),
+                3 => return Ok(("deleted", None)),
                 7 => {
                     let why = if r.note.is_empty() {
-                        "turned down by Hydrus's import options".into()
+                        "turned down by Hydrus's import options"
                     } else {
-                        r.note
+                        &r.note
                     };
-                    return Err(Error::Other(format!("vetoed: {why}")));
+                    return Err(import_failure(core, source_path, sha, why, true).await);
                 }
                 _ => {
-                    return Err(Error::Other(if r.note.is_empty() {
-                        "Hydrus couldn't import the file".into()
-                    } else {
-                        r.note
-                    }))
+                    let why = if r.note.is_empty() { "Hydrus couldn't import the file" } else { &r.note };
+                    return Err(import_failure(core, source_path, sha, why, false).await);
                 }
             }
             if !r.hash.as_deref().is_some_and(|hash| hash.eq_ignore_ascii_case(sha)) {
-                return Err(Error::other("Hydrus did not confirm the expected SHA-256; metadata was not changed"));
+                return Err(import_failure(core, source_path, sha,
+                    "Hydrus did not confirm the expected SHA-256; metadata was not changed", false).await);
             }
             newly_imported = r.status == 1;
+            true
         }
-    }
+    };
+    let verification = if verify_destination {
+        session.send_progress.detail(job, &c.name, &format!("Verifying {file_name}"));
+        let note = match verify_import_destination(core, api, c, sha, known.filter(|s| s.state == "present")).await {
+            Ok(note) => note,
+            Err(e @ (Error::NetworkPaused | Error::Unauthorized(_))) => return Err(e),
+            Err(e) => return Err(import_failure(core, source_path, sha, &e.to_string(), false).await),
+        };
+        log::info!("hydrus {}: {}: {note}", c.name, file_name);
+        Some(note)
+    } else {
+        None
+    };
     confirm_domains(api, sha, &domains).await?;
     // The file is genuinely in Hydrus now, even when later metadata work
     // needs a retry. Show live numbers and route review tabs independently.
@@ -1835,7 +1957,7 @@ async fn send_one(
     // row remains retryable until both parts have succeeded.
     let url_result = send_urls(core, api, c, session, row, sha, &booru_posts).await;
     if matches!(&url_result, Err(Error::NetworkPaused | Error::Unreachable(_))) {
-        return url_result.map(|_| "done");
+        return url_result.map(|_| ("done", verification));
     }
     if core.db.conn().ok().is_some_and(|conn| crate::boorus::stored_hash_mismatch(&conn, row.id)) {
         tags.push(("booru mismatch", crate::boorus::HASH_MISMATCH_TAG.into()));
@@ -1976,7 +2098,7 @@ async fn send_one(
         }
     }
     url_result?;
-    Ok("done")
+    Ok(("done", verification))
 }
 
 /// Do not persist expiring download authorisation or credentials as known
@@ -2347,8 +2469,16 @@ async fn round(core: &Arc<Core>, c: &HydrusClient, session: &mut Session) -> Res
                 let sha = row.sha256.clone().unwrap_or_default().to_ascii_lowercase();
                 ready.push((row, sha));
             } else {
-                mark(core, &c.id, row.id, "skipped", Some("not on disk"))?;
-                session.send_progress.settle(row.id, Some("skipped"), &job);
+                match std::fs::metadata(p) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                        let state = retry_later(core, &c.id, row.id, &format!("{IMPORT_RETRY}couldn't read local source metadata: {e}"))?;
+                        session.send_progress.settle(row.id, state, &job);
+                    }
+                    _ => {
+                        mark(core, &c.id, row.id, "skipped", Some("not on disk"))?;
+                        session.send_progress.settle(row.id, Some("skipped"), &job);
+                    }
+                }
             }
             continue;
         }
@@ -2365,8 +2495,8 @@ async fn round(core: &Arc<Core>, c: &HydrusClient, session: &mut Session) -> Res
                         h
                     }
                     _ => {
-                        retry_later(core, &c.id, row.id, "couldn't read the file")?;
-                        session.send_progress.settle(row.id, None, &job);
+                        let state = retry_later(core, &c.id, row.id, &format!("{IMPORT_RETRY}couldn't read the local file to calculate its SHA-256"))?;
+                        session.send_progress.settle(row.id, state, &job);
                         continue;
                     }
                 }
@@ -2387,6 +2517,8 @@ async fn round(core: &Arc<Core>, c: &HydrusClient, session: &mut Session) -> Res
             }
             Err(e @ Error::NetworkPaused) => return Err(e),
             Err(e @ Error::Unreachable(_)) => {
+                let state = retry_later(core, &c.id, row.id, &e.to_string())?;
+                session.send_progress.settle(row.id, state, &job);
                 core.hydrus.lost(&c.id, "Stopped answering");
                 return Err(e);
             }
@@ -2396,8 +2528,8 @@ async fn round(core: &Arc<Core>, c: &HydrusClient, session: &mut Session) -> Res
             }
             Err(e) => {
                 log::warn!("hydrus {}: {}: {e}", c.name, row.name);
-                retry_later(core, &c.id, row.id, &e.to_string())?;
-                session.send_progress.settle(row.id, None, &job);
+                let state = retry_later(core, &c.id, row.id, &e.to_string())?;
+                session.send_progress.settle(row.id, state, &job);
             }
         }
     }
@@ -2453,8 +2585,8 @@ async fn round(core: &Arc<Core>, c: &HydrusClient, session: &mut Session) -> Res
         )
         .await
         {
-            Ok(state) => {
-                mark(core, &c.id, row.id, state, None)?;
+            Ok((state, note)) => {
+                mark(core, &c.id, row.id, state, note)?;
                 session.send_progress.settle(row.id, Some(state), &job);
                 if state == "done" && known.get(sha).map(|k| k.state) != Some("present") {
                     imported.push(sha.clone());
@@ -2462,6 +2594,8 @@ async fn round(core: &Arc<Core>, c: &HydrusClient, session: &mut Session) -> Res
             }
             Err(e @ Error::NetworkPaused) => return Err(e),
             Err(e @ Error::Unreachable(_)) => {
+                let state = retry_later(core, &c.id, row.id, &e.to_string())?;
+                session.send_progress.settle(row.id, state, &job);
                 core.hydrus.lost(&c.id, "Stopped answering");
                 return Err(e);
             }
@@ -2475,8 +2609,8 @@ async fn round(core: &Arc<Core>, c: &HydrusClient, session: &mut Session) -> Res
             }
             Err(e) => {
                 log::warn!("hydrus {}: {}: {e}", c.name, row.name);
-                retry_later(core, &c.id, row.id, &e.to_string())?;
-                session.send_progress.settle(row.id, None, &job);
+                let state = retry_later(core, &c.id, row.id, &e.to_string())?;
+                session.send_progress.settle(row.id, state, &job);
             }
         }
         if busy {
@@ -2791,6 +2925,11 @@ async fn send_archive(
     let mut sent = 0usize;
     let mut imported = Vec::new();
     let mut failed: Vec<String> = Vec::new();
+    let mut failed_count = 0usize;
+    let mut terminal_failure = false;
+    let mut import_retry = false;
+    let mut verified = 0;
+    let mut unverified = 0;
     for (i, m) in contents.media.iter().enumerate() {
         session.send_progress.detail(job, &c.name, &format!("{} · Member {}/{}", row.name, i+1, contents.media.len()));
         let file = folder
@@ -2829,9 +2968,11 @@ async fn send_archive(
         )
         .await
         {
-            Ok(state) => {
+            Ok((state, note)) => {
                 if state == "done" {
                     sent += 1;
+                    verified += (note == Some(VERIFIED_IMPORT)) as usize;
+                    unverified += (note == Some(UNMAPPED_IMPORT)) as usize;
                     if known.get(&m.sha).map(|k| k.state) != Some("present") {
                         imported.push(m.sha.clone());
                     }
@@ -2840,17 +2981,27 @@ async fn send_archive(
             Err(e @ (Error::NetworkPaused | Error::Unreachable(_) | Error::Unauthorized(_))) => return Err(e),
             Err(e) => {
                 log::warn!("hydrus {}: {} in {}: {e}", c.name, m.rel, row.name);
-                failed.push(m.rel.clone());
+                let reason = e.to_string();
+                terminal_failure |= reason.starts_with(IMPORT_INTEGRITY);
+                import_retry |= reason.starts_with(IMPORT_RETRY);
+                failed_count += 1;
+                if failed.len() < 20 {
+                    failed.push(format!("{} ({reason})", m.rel));
+                }
             }
         }
     }
     refresh_import_states(core, api, &c.id, &imported).await?;
-    if !failed.is_empty() {
-        return Err(Error::other(format!(
-            "{} of its files didn't go in: {}",
-            failed.len(),
-            failed.join(", ")
-        )));
+    if failed_count > 0 {
+        let reason = format!("{failed_count} of its files didn't go in: {}{}",
+            failed.join(", "), if failed_count > failed.len() { ", …" } else { "" });
+        // Keep the archive and successful members; don't retry a proven
+        // corrupt member on every pass. Explicit Resend can revisit it.
+        if terminal_failure {
+            return skipped(format!("{IMPORT_INTEGRITY}{reason}"));
+        }
+        let prefix = if import_retry { IMPORT_RETRY } else { "" };
+        return Err(Error::other(format!("{prefix}{reason}")));
     }
 
     // The archive itself: imported as it is when it holds more than media
@@ -2863,6 +3014,9 @@ async fn send_archive(
             if sent == 1 { "" } else { "s" },
             if sent == 1 { "" } else { "s" }
         ));
+    }
+    if verified + unverified > 0 {
+        notes.push(format!("Hydrus destination SHA-256: {verified} verified, {unverified} unverified (no local mapping)"));
     }
     if !contents.other.is_empty() {
         if settings.archive_other == "import" && path.is_file() {
@@ -2878,7 +3032,7 @@ async fn send_archive(
             let states = api.file_states(std::slice::from_ref(&sha)).await?;
             record_states(core, &c.id, &states)?;
             let extra = Extra::default().with_password(password.as_deref());
-            let state = send_one(
+            let (state, note) = send_one(
                 core,
                 api,
                 c,
@@ -2899,6 +3053,7 @@ async fn send_archive(
                 "imported as it is for its {}",
                 listing("other files", &contents.other)
             ));
+            if let Some(note) = note { notes.push(note.to_owned()); }
         } else {
             notes.push(format!(
                 "kept for its {}",
@@ -4344,6 +4499,7 @@ mod tests {
         pages: Arc<parking_lot::Mutex<HashMap<String, HashSet<String>>>>,
         inbox: Arc<parking_lot::Mutex<HashSet<String>>>,
         failed_pages: Arc<parking_lot::Mutex<HashMap<String, u16>>>,
+        failed_imports: Arc<parking_lot::Mutex<HashSet<String>>>,
     }
 
     async fn fake_hydrus(
@@ -4363,6 +4519,8 @@ mod tests {
         let inbox: Arc<parking_lot::Mutex<HashSet<String>>> = Default::default();
         let failed_pages: Arc<parking_lot::Mutex<HashMap<String, u16>>> = Default::default();
         let (pages2, inbox2, failed_pages2) = (pages.clone(), inbox.clone(), failed_pages.clone());
+        let failed_imports: Arc<parking_lot::Mutex<HashSet<String>>> = Default::default();
+        let failed_imports2 = failed_imports.clone();
         let (log2, deleted, have2, urls2, accept_app2) =
             (log.clone(), Arc::new(deleted), have.clone(), urls.clone(), accept_app.clone());
         tokio::spawn(async move {
@@ -4374,6 +4532,7 @@ mod tests {
                 let (log, have, deleted, storage, urls, accept_app) =
                     (log2.clone(), have.clone(), deleted.clone(), storage.clone(), urls2.clone(), accept_app2.clone());
                 let (pages, inbox, failed_pages) = (pages2.clone(), inbox2.clone(), failed_pages2.clone());
+                let failed_imports = failed_imports2.clone();
                 tokio::spawn(async move {
                     let (rd, mut w) = sock.into_split();
                     let mut rd = BufReader::new(rd);
@@ -4433,6 +4592,10 @@ mod tests {
                                     .collect();
                                 (200, serde_json::json!({ "metadata": meta }).to_string())
                             }
+                            "/add_files/add_file" if serde_json::from_str::<Value>(&body).ok()
+                                .and_then(|v| v["path"].as_str().map(str::to_owned))
+                                .is_some_and(|path| failed_imports.lock().contains(&path)) =>
+                                (400, r#"{"error":"fixture decoder failure"}"#.into()),
                             "/add_files/add_file" => {
                                 let v: Value = serde_json::from_str(&body).unwrap();
                                 let h = sha256_of(Path::new(v["path"].as_str().unwrap())).unwrap();
@@ -4540,7 +4703,109 @@ mod tests {
                 });
             }
         });
-        Fake { log, url, have, urls, accept_app, pages, inbox, failed_pages }
+        Fake { log, url, have, urls, accept_app, pages, inbox, failed_pages, failed_imports }
+    }
+
+    #[tokio::test]
+    async fn import_integrity_failures_do_not_starve_other_files_and_retry_is_bounded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("downloads");
+        std::fs::create_dir(&root).unwrap();
+        let app = tauri::test::mock_app();
+        let db = crate::db::Db::open(&tmp.path().join("fixture.db")).unwrap();
+        let http = Arc::new(crate::http::Http::new(db.clone()).unwrap());
+        let settings = crate::settings::Settings { download_root: root.to_string_lossy().into_owned(), ..Default::default() };
+        let core = Arc::new(Core::new(app.handle().clone(), db, http, settings, crate::storage::Dirs::for_test(tmp.path())));
+        let storage = tmp.path().join("storage");
+        let fake = fake_hydrus(storage.clone(), vec![], vec![]).await;
+        let c = HydrusClient { id: "h1".into(), url: fake.url.clone(), access_key: "fixture".into(), ..Default::default() };
+        let mut settings = core.settings();
+        settings.hydrus.clients = vec![c.clone()];
+        settings.hydrus.default_client = c.id.clone();
+        settings.hydrus.always_push = true;
+        core.update_settings(settings).unwrap();
+        let mut ids = HashMap::new();
+        let mut paths = HashMap::new();
+        let mut dests = HashMap::new();
+        {
+            let conn = core.db.conn().unwrap();
+            for (name, saved, actual, mapped) in [
+                ("stuck.png", "decoder fixture", "decoder fixture", None),
+                ("good.png", "good fixture", "good fixture", Some("good fixture")),
+                ("source-bad.png", "original fixture", "corrupt fixture", None),
+                ("dest-bad.png", "destination fixture", "destination fixture", Some("corrupt destination")),
+                ("dest-later.png", "missing destination fixture", "missing destination fixture", Some("")),
+                ("unmapped.png", "remote fixture", "remote fixture", None),
+            ] {
+                let path = root.join(name);
+                std::fs::write(&path, actual).unwrap();
+                let baseline = {
+                    let saved_fixture = tmp.path().join("saved.bin");
+                    std::fs::write(&saved_fixture, saved).unwrap();
+                    sha256_of(&saved_fixture).unwrap()
+                };
+                conn.execute(
+                    "INSERT INTO library_files(site,service,creator_id,post_id,url,dest,name,sha256,completed_at)
+                     VALUES('kemono','patreon','fixture','7',?1,?2,?1,?3,0)",
+                    params![name, path.to_string_lossy(), baseline],
+                ).unwrap();
+                ids.insert(name, conn.last_insert_rowid());
+                paths.insert(name, path.clone());
+                if let Some(bytes) = mapped {
+                    let shard = storage.join(format!("f{}", &baseline[..2]));
+                    std::fs::create_dir_all(&shard).unwrap();
+                    conn.execute("INSERT OR IGNORE INTO hydrus_folders(client_id,prefix,dir) VALUES('h1',?1,?2)",
+                        params![&baseline[..2], shard.to_string_lossy()]).unwrap();
+                    let dest = shard.join(format!("{baseline}.png"));
+                    if !bytes.is_empty() { std::fs::write(&dest, bytes).unwrap(); }
+                    dests.insert(name, dest);
+                }
+            }
+        }
+        fake.failed_imports.lock().insert(paths["stuck.png"].to_string_lossy().into_owned());
+        let mut session = Session::default();
+        assert!(round(&core, &c, &mut session).await.unwrap());
+        let state = |name: &str| -> (String, Option<String>, i64) {
+            core.db.conn().unwrap().query_row(
+                "SELECT state,error,attempts FROM hydrus_sync WHERE client_id='h1' AND library_id=?1",
+                [ids[name]], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
+            ).unwrap()
+        };
+        let (st, reason, attempts) = state("stuck.png");
+        assert_eq!((st.as_str(), attempts), ("retry", 1));
+        assert!(reason.unwrap().contains("local source SHA-256 matches"));
+        let (st, note, _) = state("good.png");
+        assert_eq!(st, "done");
+        assert_eq!(note.as_deref(), Some(VERIFIED_IMPORT));
+        let (st, note, _) = state("unmapped.png");
+        assert_eq!(st, "done");
+        assert_eq!(note.as_deref(), Some(UNMAPPED_IMPORT));
+        for (name, reason) in [("source-bad.png","local source SHA-256 differs"), ("dest-bad.png","destination SHA-256 differs")] {
+            let (st, note, _) = state(name);
+            assert_eq!(st, "skipped");
+            assert!(note.unwrap().contains(reason));
+            assert!(paths[name].is_file());
+        }
+        assert_eq!(state("dest-later.png").0, "retry");
+        let adds = |name: &str| fake.log.lock().iter().filter(|(p, b)| p == "/add_files/add_file" && b.contains(name)).count();
+        assert_eq!(adds("dest-later.png"), 1);
+        // Repair the destination externally, then allow retries. The API
+        // already knows that hash: verify its mapped bytes, never re-upload it.
+        std::fs::write(&dests["dest-later.png"], "missing destination fixture").unwrap();
+        for _ in 0..2 {
+            core.db.conn().unwrap().execute("UPDATE hydrus_sync SET next_attempt_at=0 WHERE state='retry'", []).unwrap();
+            assert!(round(&core, &c, &mut session).await.unwrap());
+        }
+        let (st, note, _) = state("dest-later.png");
+        assert_eq!(st, "done");
+        assert_eq!(note.as_deref(), Some(VERIFIED_IMPORT));
+        assert_eq!(adds("dest-later.png"), 1);
+        let (st, note, _) = state("stuck.png");
+        assert_eq!(st, "skipped");
+        assert!(note.unwrap().contains("held after 3 attempts"));
+        assert_eq!(adds("stuck.png"), 3);
+        assert!(!round(&core, &c, &mut session).await.unwrap());
+        assert!(paths.values().all(|p| p.is_file()));
     }
 
     #[tokio::test]

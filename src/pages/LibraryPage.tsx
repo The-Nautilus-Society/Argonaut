@@ -2,6 +2,8 @@ import { useDebounced } from "../lib/useDebounced";
 import { useEffect, useState } from "react";
 import { RevealHeader } from "../components/RevealHeader";
 import { useUrlState } from "../lib/urlState";
+import { useNavigate } from "react-router-dom";
+import { filePasteRoute } from "../lib/fileSearch";
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, type BooruCard, type LibraryPost, type LibraryQuery, type SiteId } from "../lib/api";
 import { kindFromName, localSrc } from "../lib/media";
@@ -35,11 +37,13 @@ function loadLibraryPosts(query: LibraryQuery, offset: number, signal: AbortSign
 /** Everything downloaded, followed or not. */
 export function LibraryPage() {
   const qc = useQueryClient();
+  const navigate = useNavigate();
   const sites = useSites();
   const [lastTab] = useState<Tab>(() => (localStorageGet("libraryTab") as Tab) || "creators");
   const [tabParam, setTabParam] = useUrlState("tab");
   const tab: Tab = tabParam === "files" || tabParam === "creators" || tabParam === "posts" || tabParam === "boorus" ? tabParam : lastTab;
   const [fileSite, setFileSite] = useUrlState("fileSite", "all");
+  const [fileQ, setFileQ] = useUrlState("fileQ");
   // Search and filters live in the URL, so coming back here restores them.
   const [siteParam, setSiteParam] = useUrlState("site", "all");
   // The Boorus tab picks among the boorus ("booru:<key>"); the others among sites.
@@ -176,7 +180,7 @@ export function LibraryPage() {
   if (tab === "files") return (
     <div className="page">
       <header className="page-head"><h1>Downloaded</h1>{tabs}</header>
-      <DownloadedFiles site={fileSite} setSite={setFileSite} />
+      <DownloadedFiles site={fileSite} setSite={setFileSite} search={fileQ} setSearch={setFileQ} />
     </div>
   );
 
@@ -198,7 +202,15 @@ export function LibraryPage() {
                   : "Search titles, text, tags, creators…"
             }
             value={q}
-            onChange={(e) => setQ(e.target.value)}
+            onPaste={(e) => {
+              const route = filePasteRoute(e.clipboardData.getData("text"), "/library");
+              if (route) { e.preventDefault(); navigate(route); }
+            }}
+            onChange={(e) => {
+              const value = e.target.value;
+              const route = filePasteRoute(value, "/library");
+              if (route) navigate(route); else setQ(value);
+            }}
           />
           {tab === "boorus" && (
             <datalist id="downloaded-booru-local-tags">

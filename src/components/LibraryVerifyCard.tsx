@@ -118,6 +118,12 @@ export function LibraryVerifyCard() {
           </div>
           {v.error && <p className="error">{v.error}</p>}
           {v.archiveMismatched > 0 && <p className="muted small">{v.archiveMismatched} mismatched extracted files need the original archive; this action does not re-extract them.</p>}
+          {v.unreadableExamples.length > 0 && (
+            <details>
+              <summary>Unreadable or outside-library paths{v.unreadable > v.unreadableExamples.length ? " (first " + v.unreadableExamples.length + ")" : ""}</summary>
+              <ul>{v.unreadableExamples.map((path, index) => <li key={index + ":" + path}><code style={{ overflowWrap: "anywhere" }}>{path}</code></li>)}</ul>
+            </details>
+          )}
           {v.examples.length > 0 && (
             <details>
               <summary>Mismatched paths{v.mismatched > v.examples.length ? " (first " + v.examples.length + ")" : ""}</summary>

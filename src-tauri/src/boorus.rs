@@ -3687,6 +3687,39 @@ mod browse_cache_tests {
     }
 
     #[test]
+    fn exact_booru_browse_hashes_work_offline_and_respect_selected_board() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = crate::db::Db::open(&tmp.path().join("hash-cache.db")).unwrap();
+        let app = tauri::test::mock_app();
+        let http = std::sync::Arc::new(crate::http::Http::new(db.clone()).unwrap());
+        http.network.set_paused(true);
+        let board = Booru::parse("danbooru").unwrap();
+        let other = Booru::parse("gelbooru").unwrap();
+        let mut settings = crate::settings::Settings::default();
+        for b in [board,other] {
+            settings.boorus.sites.insert(b.key().into(), BooruAccount { enabled:true, ..Default::default() });
+        }
+        let core = Core::new(app.handle().clone(),db.clone(),http,settings,crate::storage::Dirs::for_test(tmp.path()));
+        let md5 = "ab".repeat(16);
+        let sha = "cd".repeat(32);
+        let conn = db.conn().unwrap();
+        for (b,id) in [(board,1),(other,2)] {
+            let mut p = fixture(b,id,&[]);
+            p.md5 = Some(md5.clone());
+            save_post(&conn,&p,Some(&sha)).unwrap();
+        }
+        drop(conn);
+        let run = |value:&str, only| tauri::async_runtime::block_on(core.booru_browse(value,only,None)).unwrap();
+        let found = run(&format!("MD5:{}",md5.to_uppercase()),Some(board));
+        assert_eq!(found.items.len(),1);
+        assert_eq!(found.items[0].post.booru,board);
+        let found = run(&sha,Some(other));
+        assert_eq!(found.items.len(),1);
+        assert_eq!(found.items[0].post.booru,other);
+        assert!(run(&"ff".repeat(32),Some(board)).items.is_empty());
+    }
+
+    #[test]
     fn missing_search_uses_board_and_id_before_saving_each_page() {
         let temp = tempfile::tempdir().unwrap();
         let db = crate::db::Db::open(&temp.path().join("cache.db")).unwrap();
@@ -4218,6 +4251,27 @@ impl Core {
     /// boorus' own tag blacklists count here.
     pub async fn booru_browse(&self, search: &str, only: Option<Booru>, cursor: Option<String>) -> Result<BooruPage> {
         let (mode, search) = browse_cache(search);
+        if let Some(hash) = crate::file_search::HashQuery::parse(&search) {
+            // Exact digest searches use the index across the requested scope.
+            // Never send a SHA-256, or a cache lookup, as a remote tag query.
+            if cursor.is_some() { return Ok(BooruPage { items: Vec::new(), next: None }); }
+            let db = self.db.clone();
+            let settings = self.settings().boorus;
+            return tauri::async_runtime::spawn_blocking(move || {
+                let conn = db.conn()?;
+                let (md5, sha) = match &hash {
+                    crate::file_search::HashQuery::Md5(v) => (Some(v.as_str()), None),
+                    crate::file_search::HashQuery::Sha256(v) => (None, Some(v.as_str())),
+                };
+                let scope = only.map_or_else(|| settings.active(), |b| vec![b]);
+                let posts = posts_by_hash(&conn, md5, sha)?.into_iter()
+                    .filter(|p| scope.contains(&p.booru)).collect();
+                let tags = TagBlacklist::new(settings.blocked_tags.iter()).with_boorus(&settings);
+                let items = list_posts(&conn, posts, &tags)?;
+                let items = if only.is_some() { items } else { merge_pages(vec![items]) };
+                Ok::<_, Error>(BooruPage { items, next: None })
+            }).await.map_err(|e| Error::other(e.to_string()))?;
+        }
         if mode == BrowseCache::Normal && search.is_empty() {
             return Ok(BooruPage { items: Vec::new(), next: None });
         }

@@ -871,7 +871,7 @@ impl Api {
     /// the requested result limit. It otherwise uses the ordinary gated API.
     pub(crate) async fn get_bounded(&self, path: &str, query: &[(&str, String)], max_bytes: usize) -> Result<Value> {
         let req = self.http.get(format!("{}{path}", self.base)).query(query).header(KEY_HEADER, &self.key);
-        self.send_limited(req, Some(max_bytes)).await
+        self.send_limited(req, Some(max_bytes), false).await
     }
 
     /// A request for a file's bytes (`/get_files/file`), for streaming it on.
@@ -899,13 +899,17 @@ impl Api {
     }
 
     async fn send(&self, req: reqwest::RequestBuilder) -> Result<Value> {
-        self.send_limited(req, None).await
+        self.send_limited(req, None, false).await
     }
 
-    async fn send_limited(&self, req: reqwest::RequestBuilder, max_bytes: Option<usize>) -> Result<Value> {
+    async fn send_limited(&self, req: reqwest::RequestBuilder, max_bytes: Option<usize>, importing: bool) -> Result<Value> {
         let mut network = self.network.enter()?;
         let mut resp = network.run(req.tracked_send()).await?.map_err(|e| {
-            if e.is_connect() || e.is_timeout() {
+            if importing && e.is_timeout() && !e.is_connect() {
+                // A slow file import must not be mistaken for a client outage:
+                // the sender can defer this one file and continue its queue.
+                Error::other("Hydrus file import timed out before confirmation")
+            } else if e.is_connect() || e.is_timeout() {
                 Error::Unreachable(format!("{} can't be reached at {}", self.name, self.base))
             } else {
                 Error::from(e)
@@ -1164,7 +1168,12 @@ impl Api {
         if !domains.is_empty() {
             body["file_service_keys"] = serde_json::json!(domains);
         }
-        let v = self.post_json("/add_files/add_file", &body).await?;
+        let req = self.http.post(format!("{}/add_files/add_file", self.base))
+            .header(KEY_HEADER, &self.key).json(&body)
+            // Reading and decoding a large local file can take much longer
+            // than the ordinary 15-second API/metadata timeout.
+            .timeout(Duration::from_secs(300));
+        let v = self.send_limited(req, None, true).await?;
         Ok(Imported::from(&v))
     }
 
@@ -1191,7 +1200,7 @@ impl Api {
             .header("Content-Type", "application/octet-stream")
             .timeout(Duration::from_secs(3600))
             .body(body);
-        let v = self.send(req).await?;
+        let v = self.send_limited(req, None, true).await?;
         Ok(Imported::from(&v))
     }
 
@@ -1938,6 +1947,18 @@ mod tests {
             access_key: key.into(),
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn import_timeout_is_per_file_not_offline() {
+        let c = client(fake_hydrus(1000, "[0,1]").await, "good");
+        let api = Api::new(&c).unwrap();
+        let request = || api.http.get(format!("{}/get_services", api.base))
+            .header(KEY_HEADER, &api.key).timeout(Duration::from_millis(200));
+        let error = api.send_limited(request(), None, true).await.unwrap_err();
+        assert!(matches!(error, Error::Other(message) if message.contains("import timed out")));
+        let error = api.send_limited(request(), None, false).await.unwrap_err();
+        assert!(matches!(error, Error::Unreachable(_)));
     }
 
     #[tokio::test]

@@ -252,6 +252,20 @@ pub fn file_in_client(core: &Core, client_id: &str, sha256: &str) -> Option<Path
     file_in_client_on(&conn, client_id, sha256)
 }
 
+/// Existing trusted local shard mapping for this hash. Never asks the API to
+/// reveal an arbitrary path, and does not enumerate a storage directory.
+pub(crate) fn mapped_shard(core: &Core, client_id: &str, sha256: &str) -> Result<Option<PathBuf>> {
+    if !valid_hash(sha256) { return Ok(None); }
+    let hash = sha256.to_ascii_lowercase();
+    let conn = core.db.conn()?;
+    let dir: Option<String> = conn.query_row(
+        "SELECT dir FROM hydrus_folders WHERE client_id=?1 AND prefix IN (?2,?3)
+         ORDER BY prefix DESC LIMIT 1",
+        params![client_id, &hash[..3], &hash[..2]], |r| r.get(0),
+    ).optional()?;
+    Ok(dir.map(PathBuf::from))
+}
+
 fn file_in_client_on(
     conn: &r2d2_sqlite::rusqlite::Connection,
     client_id: &str,
