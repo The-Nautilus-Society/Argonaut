@@ -1,4 +1,5 @@
-// Rename only published installer files, not the Tauri product/installer identity.
+// Published installer files already use the Argonaut product name.
+// Keep renaming any leftover StashDDL bundle names from older local builds.
 // Signatures remain byte-identical and follow the matching binary filename.
 import fs from "node:fs";
 import path from "node:path";

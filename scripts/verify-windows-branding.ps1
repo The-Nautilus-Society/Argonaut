@@ -6,11 +6,11 @@ $portable = Join-Path $release "bundle/portable/Argonaut_${Version}_x64-portable
 $zip = Join-Path $release "bundle/portable/Argonaut_${Version}_x64-portable.zip"
 $config = Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json
 $windows = Get-Content src-tauri/tauri.windows.conf.json -Raw | ConvertFrom-Json
-# Preserve the existing installed-product identity and registered link schemes.
-if ($config.productName -cne 'StashDDL' -or $config.identifier -cne 'com.cuddlebear92.stashddl' -or
+# Current product identity, plus the legacy link scheme existing shortcuts still use.
+if ($config.productName -cne 'Argonaut' -or $config.identifier -cne 'com.cuddlebear92.argonaut' -or
     $windows.mainBinaryName -cne 'TheArgonaut' -or 'stashddl' -cnotin $config.plugins.'deep-link'.desktop.schemes -or
     'argonaut' -cnotin $config.plugins.'deep-link'.desktop.schemes) {
-    throw 'An existing installer/portable identity or link scheme changed.'
+    throw 'The installer identity or registered link schemes changed unexpectedly.'
 }
 function Assert-Brand([string]$Path) {
     $info = (Get-Item -LiteralPath $Path).VersionInfo

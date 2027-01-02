@@ -82,7 +82,6 @@ mod settings;
 mod sites;
 mod sources;
 mod storage;
-#[cfg(any(windows, test))]
 mod storage_migration;
 mod sync;
 mod throttle;

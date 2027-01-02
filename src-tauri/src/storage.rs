@@ -20,13 +20,7 @@ use crate::core::Rt;
 use crate::error::{Error, Result};
 
 pub const MARKER: &str = "portable";
-#[cfg(windows)]
 pub(crate) use crate::storage_migration::DB_FILE;
-// Non-Windows data migration is not verified yet: preserve existing locations.
-#[cfg(not(windows))]
-pub const DATA_DIR: &str = "StashDDL-data";
-#[cfg(not(windows))]
-pub const DB_FILE: &str = "stashddl.db";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -69,7 +63,7 @@ pub fn app_dir() -> Option<PathBuf> {
     }
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?.to_path_buf();
-    // macOS: .../StashDDL.app/Contents/MacOS/stashddl -> folder holding the .app
+    // macOS: .../Argonaut.app/Contents/MacOS/argonaut -> folder holding the .app
     if cfg!(target_os = "macos") {
         if let Some(app) = dir
             .ancestors()
@@ -90,12 +84,17 @@ pub fn resolve(app: &tauri::App<Rt>) -> Result<Dirs> {
         .path()
         .app_cache_dir()
         .map_err(|e| Error::other(e.to_string()))?;
+    crate::storage_migration::migrate_identifier_dir(&system_data)?;
+    crate::storage_migration::migrate_identifier_dir(&system_cache)?;
+    if let Ok(config) = app.path().app_config_dir() {
+        crate::storage_migration::migrate_identifier_dir(&config)?;
+    }
+    if let Ok(local) = app.path().app_local_data_dir() {
+        crate::storage_migration::migrate_identifier_dir(&local)?;
+    }
     let app_dir = app_dir().unwrap_or_else(|| system_data.clone());
     let portable = app_dir.join(MARKER).is_file();
-    #[cfg(windows)]
     let data = crate::storage_migration::prepare(&app_dir, &system_data, portable)?;
-    #[cfg(not(windows))]
-    let data = if portable { app_dir.join(DATA_DIR) } else { system_data.clone() };
     let cache = if portable { data.join("cache") } else { system_cache.clone() };
     std::fs::create_dir_all(&data)?;
     let thumbs = cache.join("thumbs");
@@ -161,29 +160,17 @@ pub fn switch_mode(d: &Dirs, db: &crate::db::Db, to_portable: bool) -> Result<Pa
     if to_portable == d.portable {
         return Err(Error::other("already in that mode"));
     }
-    #[cfg(windows)]
     let target_dir = crate::storage_migration::prepare(&d.app_dir, &d.system_data, to_portable)?;
-    #[cfg(not(windows))]
-    let target_dir = if to_portable {
-        d.app_dir.join(DATA_DIR)
-    } else {
-        d.system_data.clone()
-    };
     std::fs::create_dir_all(&target_dir)
         .map_err(|e| Error::other(format!("can't write to {}: {e}", target_dir.display())))?;
     let target = target_dir.join(DB_FILE);
     if target.try_exists()? {
-        #[cfg(windows)]
         crate::storage_migration::settle_switch_target(&target_dir)?;
         let backup = target_dir.join(format!(
             "argonaut.backup-{}.db",
             chrono::Utc::now().format("%Y%m%d-%H%M%S")
         ));
         std::fs::rename(&target, &backup)?;
-        #[cfg(not(windows))]
-        for ext in ["-wal", "-shm"] {
-            let _ = std::fs::remove_file(target_dir.join(format!("{DB_FILE}{ext}")));
-        }
     }
     // VACUUM INTO writes a consistent single-file copy while the DB is in use.
     db.conn()?

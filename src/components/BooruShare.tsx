@@ -248,8 +248,8 @@ function ContributionRows({ queue, local, coverage, label, onRetry, retryDisable
 
 /**
  * Settings → Shared Cache: the shared booru cache. Someone who filled their cache
- * exports it (one set of files for both per-booru and all-booru downloads) to
- * the repository's booru-cache folder; everyone else downloads the packs
+ * exports it (one set of files for both per-booru and all-booru downloads) for
+ * publication in Argonaut-Cache; everyone else downloads the packs
  * here instead of paging through the boorus themselves.
  */
 export function BooruShare({ label, contributorAccess, backgroundFill, creatorProfiles }: {

@@ -231,9 +231,8 @@ fn link_body(ext: &str, url: &str, title: &str) -> Option<String> {
                 url.replace('&', "&amp;")
             ),
         "desktop" => {
-        // The installed non-Windows package icon name remains unchanged.
         let name = title.replace(['\n', '\r'], " ");
-            format!("[Desktop Entry]\nType=Link\nName={name}\nURL={url}\nIcon=stashddl\n")
+            format!("[Desktop Entry]\nType=Link\nName={name}\nURL={url}\nIcon=argonaut\n")
         },
         _ => return None,
     })

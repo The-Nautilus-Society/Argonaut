@@ -14,8 +14,12 @@ use crate::core::Rt;
 /// update's install and restart take well under this).
 const QUIET_FOR_SECS: u64 = 10 * 60;
 
-// Shared by old/new binaries during a quiet update/downgrade; retain its name.
 fn marker() -> std::path::PathBuf {
+    std::env::temp_dir().join("argonaut-start-in-tray")
+}
+
+// Quiet-restart marker written by earlier builds.
+fn legacy_marker() -> std::path::PathBuf {
     std::env::temp_dir().join("stashddl-start-in-tray")
 }
 
@@ -36,10 +40,11 @@ pub fn start_next_in_tray() {
 /// Whether this start follows an update that asked for a quiet restart
 /// (the note is used up).
 fn take_quiet_start() -> bool {
-    let Ok(text) = std::fs::read_to_string(marker()) else {
+    let Ok(text) = std::fs::read_to_string(marker()).or_else(|_| std::fs::read_to_string(legacy_marker())) else {
         return false;
     };
     let _ = std::fs::remove_file(marker());
+    let _ = std::fs::remove_file(legacy_marker());
     text.trim()
         .parse::<u64>()
         .is_ok_and(|t| unix_now().saturating_sub(t) < QUIET_FOR_SECS)

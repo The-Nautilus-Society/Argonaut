@@ -3,13 +3,14 @@ import { invoke } from "@tauri-apps/api/core";
 import { useQuery } from "@tanstack/react-query";
 import { formatBytes } from "../lib/media";
 import type { ActivityJob } from "../lib/api";
-import { StashMascot } from "./StashMascot";
+import { ArgonautMascot } from "./ArgonautMascot";
 
 type Layout = { bytes: number; optimized: boolean };
 export type OptimizationProgress = { job: ActivityJob | null; error: string | null; mode?: "optimize" | "backup"; sanitize?: boolean; canChoose?: boolean; backupElapsedSeconds?: number | null; backupAverageSeconds?: number | null; backupSampleCount?: number | null };
 
-// Keep the existing local-storage key so an upgrade does not reset reminders.
-const notice = "stashddl.databaseOptimizationNotice.v1";
+const notice = "argonaut.databaseOptimizationNotice.v1";
+// Previous reminder key; read once so an upgrade does not reset the notice.
+const legacyNotice = "stashddl.databaseOptimizationNotice.v1";
 const day = 24 * 60 * 60 * 1000;
 const threshold = 1024 ** 3;
 const layout = () => invoke<Layout>("database_optimization_status");
@@ -86,7 +87,7 @@ export function DatabaseOptimizationOffer() {
   const { data } = useQuery({ queryKey: ["database-optimization"], queryFn: layout, retry: false });
   const [hidden, setHidden] = useState(() => {
     try {
-      const last = Number(localStorage.getItem(notice)) || 0;
+      const last = Number(localStorage.getItem(notice) || localStorage.getItem(legacyNotice)) || 0;
       return Date.now() - last < day;
     } catch {
       return false;
@@ -162,7 +163,7 @@ export function DatabaseOptimizationScreen({ initial }: { initial: OptimizationP
   return <main className="optimization-screen">
     <section className="card" aria-labelledby="optimization-title">
       <div className="row" style={{ justifyContent: "center" }}>
-        <StashMascot mood={status.error ? "disappointed" : step === 5 ? "finishing" : "waiting"} />
+        <ArgonautMascot mood={status.error ? "disappointed" : step === 5 ? "finishing" : "waiting"} />
       </div>
       <h1 id="optimization-title">{backup ? status.error ? "Update didn’t finish" : "Preparing database backup" : status.error ? "Optimization didn’t finish" : "Optimizing database"}</h1>
       {status.error ? <>

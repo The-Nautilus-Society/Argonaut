@@ -687,10 +687,12 @@ src-tauri/src/
   paths.rs               folder/file templates with cross-platform sanitising
 ```
 
-On Windows, data lives in the OS app-data directory (`argonaut.db`) and thumbnails in the app
-cache directory, or both in `Argonaut-data/` next to the app in portable mode. Older Windows
-data is migrated by the existing migration checks; macOS and Linux retain their original
-database/portable paths (`stashddl.db` and `StashDDL-data/`) until their migration is verified.
+Data lives in the OS app-data directory (`argonaut.db`) and thumbnails in the app
+cache directory, or both in `Argonaut-data/` next to the app in portable mode.
+On first start, an existing `stashddl.db`, `StashDDL-data/` folder, or
+`com.cuddlebear92.stashddl` app-data folder is moved to the Argonaut names.
+If both the old and new names already exist, the app stops and leaves both
+untouched.
 A log is kept in `logs/` beside the database, one file a day (`argonaut-YYYY-MM-DD.log`);
 earlier days are zipped. Settings → **Log** shows today's, with errors and warnings marked,
 and copies the whole file for a bug report.

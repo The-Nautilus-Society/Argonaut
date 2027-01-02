@@ -1,34 +1,38 @@
 # Argonaut branding and legacy compatibility
 
-The visible application is The Argonaut. Windows binaries now link the
-current display name into both VERSIONINFO ProductName and FileDescription
-before installer packaging and signing. The packaging workflow verifies
-those fields on the compiled executable and on both portable artifacts.
+The visible application is The Argonaut. Windows binaries link that display
+name into both VERSIONINFO ProductName and FileDescription before installer
+packaging and signing. The packaging workflow verifies those fields on the
+compiled executable and on both portable artifacts.
 
-Some old strings are deliberate interoperability identifiers, not UI names:
+The Cargo package, Tauri product name, bundle identifier, database filename
+and portable data folder now use Argonaut names. First start moves an
+existing library from the previous names. A collision between old and new
+paths stops startup and leaves both copies untouched.
 
-- The bundle product name, application identifier, non-Windows package/bin
-  names, older package icon names and installer registrations retain the old
-  identity until their installed upgrade/uninstall migrations are verified.
-  Windows' current executable is named TheArgonaut.exe. A pre-existing
-  taskbar pin may have a cached old label and may need repinning; existing
-  shortcuts and registry identities must not be rewritten indiscriminately.
-- Existing portable/database names remain part of Windows migration and
-  remain active on macOS/Linux until those migrations are tested. Existing
-  download roots are never renamed by branding changes.
-- Old deep-link schemes, portable updater asset aliases, the quiet-restart
-  marker, backup member names and historical filenames remain readable.
-  They support upgrades and downgrades without making fresh profiles.
-- Shared-cache/account export format identifiers and the existing Hydrus
-  hash-mismatch namespace are data contracts. Existing Hydrus page names
-  and access keys are retained; newly configured defaults and access requests
-  use the current brand. The historic cache feed is also checked before
-  removing locally exported archives.
-- Former branding in the About dialog, README, historical release notes,
-  original artwork and legacy integration tests is intentional.
-- Old environment-variable names and the optimization reminder key remain
-  accepted so existing development workflows and saved preferences continue
-  to work.
+Some old strings remain as interoperability identifiers, not UI names:
 
-Do not perform a blanket global rename. Changes to these identifiers require
-specific upgrade, downgrade, restore or interoperability tests.
+- The `stashddl://` deep-link scheme stays registered so existing download
+  shortcuts and Hydrus links still open. New links use `argonaut://`.
+- Portable updater asset aliases named `StashDDL_*_x64-portable.exe` remain
+  on Stable releases so older portable clients can still find an update.
+  A running `stashddl.exe` is renamed to `TheArgonaut.exe` during that update
+  when the branded name is free.
+- Backup archives written by older builds keep the member name `stashddl.db`
+  and the `stashddl-v…` filename prefix. New backups use `argonaut.db` and
+  `argonaut-v…`. Restore accepts both.
+- Shared-cache and linked-account export format identifiers
+  (`stashddl-booru-cache`, `stashddl-linked-accounts`) and the Hydrus
+  hash-mismatch namespace `stashddl` are data contracts. Existing Hydrus
+  page names and access keys are retained; newly configured defaults use
+  the current brand.
+- Old environment-variable names remain accepted so existing development
+  workflows continue to work.
+- The About dialog and README still mention the former name so people
+  searching for StashDDL can find the renamed app.
+- Historical release notes keep the names that were current when they were
+  written.
+
+Do not perform a blanket global rename of the remaining compatibility
+strings. Changes to these identifiers require upgrade, downgrade, restore
+or interoperability tests.

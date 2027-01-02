@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 import time
 
-PREFIX = "stashddl-client-qa-"
+PREFIX = "argonaut-client-qa-"
 MEDIA = {
     "initial": [("qa-blue.png", "blue", "kemono", "patreon", "1001")],
     "late": [
@@ -38,7 +38,7 @@ def setup(package, layout):
     db_path = root / ("Argonaut-data/argonaut.db" if layout == "argonaut" else "StashDDL-data/stashddl.db")
     for folder in (db_path.parent, "source", "home", "cache", "config", "data", "tmp"):
         (root / folder).mkdir()
-    app = root / "StashDDL.AppImage"
+    app = root / "Argonaut.AppImage"
     shutil.copyfile(package, app)
     app.chmod(0o700)
     (root / "portable").touch()
@@ -81,7 +81,7 @@ def launch(root):
                XDG_CONFIG_HOME=str(root / "config"), XDG_DATA_HOME=str(root / "data"),
                TMPDIR=str(root / "tmp"), NO_PROXY="localhost,127.0.0.1,::1",
                no_proxy="localhost,127.0.0.1,::1", APPIMAGE_EXTRACT_AND_RUN="1")
-    app = root / "StashDDL.AppImage"
+    app = root / "Argonaut.AppImage"
     os.execve(app, [str(app)], env)
 
 
@@ -115,8 +115,8 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
     setup_parser = sub.add_parser("setup")
     setup_parser.add_argument("appimage")
-    setup_parser.add_argument("--layout", choices=("legacy", "argonaut"), default="legacy",
-                              help="Use argonaut only for packages known to support the new data layout.")
+    setup_parser.add_argument("--layout", choices=("legacy", "argonaut"), default="argonaut",
+                              help="Use legacy to seed an old StashDDL-data profile for migration checks.")
     sub.add_parser("launch").add_argument("root")
     queue = sub.add_parser("enqueue")
     queue.add_argument("root")

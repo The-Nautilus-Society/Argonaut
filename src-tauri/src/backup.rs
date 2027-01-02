@@ -25,9 +25,26 @@ const DIR: &str = "backups";
 const PREFIX: &str = "argonaut-v";
 const LEGACY_PREFIX: &str = "stashddl-v";
 const EXT: &str = ".7z";
-// Stable archive member name: older backups and clients use this same entry.
-const ENTRY: &str = "stashddl.db";
+const ENTRY: &str = "argonaut.db";
+// Older backups stored the database under this archive member name.
+const LEGACY_ENTRY: &str = "stashddl.db";
 const PENDING: &str = "restore-pending";
+
+fn is_backup_entry(name: &str) -> bool {
+    name == ENTRY || name == LEGACY_ENTRY
+}
+
+fn backup_database_path(dir: &Path) -> Result<PathBuf> {
+    let current = dir.join(ENTRY);
+    if current.is_file() {
+        return Ok(current);
+    }
+    let legacy = dir.join(LEGACY_ENTRY);
+    if legacy.is_file() {
+        return Ok(legacy);
+    }
+    Err(Error::other("the backup holds no database"))
+}
 
 pub fn dir(data: &Path) -> PathBuf {
     data.join(DIR)
@@ -444,7 +461,7 @@ fn verify_archive(
     let mut archive = ArchiveReader::new(std::fs::File::open(path)?, Password::empty())
         .map_err(|e| Error::other(e.to_string()))?;
     let files = &archive.archive().files;
-    if files.len() != 1 || files[0].name() != ENTRY || files[0].is_directory()
+    if files.len() != 1 || !is_backup_entry(files[0].name()) || files[0].is_directory()
         || files[0].size() != expected_size {
         return Err(Error::other("backup archive has an unexpected entry"));
     }
@@ -554,10 +571,7 @@ fn restore(data: &Path, name: &str) -> Result<()> {
     let archive = dir(data).join(name);
     let tmp = tempfile::Builder::new().prefix(".restore-").tempdir_in(data)?;
     sevenz_rust2::decompress_file(&archive, tmp.path()).map_err(|e| Error::other(e.to_string()))?;
-    let restored = tmp.path().join(ENTRY);
-    if !restored.is_file() {
-        return Err(Error::other("the backup holds no database"));
-    }
+    let restored = backup_database_path(tmp.path())?;
     {
         let conn = rusqlite::Connection::open_with_flags(
             &restored, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,

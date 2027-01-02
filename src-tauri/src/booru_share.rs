@@ -1636,18 +1636,21 @@ impl Core {
         static CHECK: AtomicU64 = AtomicU64::new(0);
         let check = CHECK.fetch_add(1, Ordering::Relaxed);
         // This is a distinct check before deleting files from a user-selected
-        // export folder, not a sync fallback. Older clients can still reference
-        // files on the legacy feed that do not exist in the new repository.
+        // export folder, not a sync fallback. If the former client-repo feed is
+        // still reachable, keep any archive it still references. A missing
+        // legacy feed is ignored so cleanup can proceed from Argonaut-Cache.
         const LEGACY_CLEANUP_FEED: &str =
             "https://raw.githubusercontent.com/CuddleBear92/StashDDL/main/booru-cache/";
         let suffix = format!("?cleanup={}-{}-{check}", now(), std::process::id());
         let mut published = Vec::new();
-        for (base, name) in [(CACHE_FEED, "Argonaut-Cache"), (LEGACY_CLEANUP_FEED, "legacy Argonaut")] {
-            let manifest = read_manifest(&self.http, format!("{base}{MANIFEST_V2}{suffix}"), PACK_V2)
-                .await
-                .map_err(|e| Error::other(format!("Could not verify the {name} manifest: {e}. No archives removed.")))?
-                .ok_or_else(|| Error::other(format!("The {name} manifest isn't publicly available. No archives removed.")))?;
-            published.push(manifest);
+        let current = read_manifest(&self.http, format!("{CACHE_FEED}{MANIFEST_V2}{suffix}"), PACK_V2)
+            .await
+            .map_err(|e| Error::other(format!("Could not verify the Argonaut-Cache manifest: {e}. No archives removed.")))?
+            .ok_or_else(|| Error::other("The Argonaut-Cache manifest isn't publicly available. No archives removed."))?;
+        published.push(current);
+        match read_manifest(&self.http, format!("{LEGACY_CLEANUP_FEED}{MANIFEST_V2}{suffix}"), PACK_V2).await {
+            Ok(Some(legacy)) => published.push(legacy),
+            Ok(None) | Err(_) => {}
         }
         let core = self.clone();
         tauri::async_runtime::spawn_blocking(move || {

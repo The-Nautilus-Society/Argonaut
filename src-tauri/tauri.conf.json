@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "StashDDL",
+  "productName": "Argonaut",
   "version": "0.2.0",
-  "identifier": "com.cuddlebear92.stashddl",
+  "identifier": "com.cuddlebear92.argonaut",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
