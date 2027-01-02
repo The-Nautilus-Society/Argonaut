@@ -633,6 +633,11 @@ CREATE TABLE IF NOT EXISTS hydrus_creator_priorities (
     PRIMARY KEY (site, service, creator_id)
 ) WITHOUT ROWID;
 
+-- Explicit Booru-site import priorities.
+CREATE TABLE IF NOT EXISTS hydrus_booru_priorities (
+    booru TEXT PRIMARY KEY
+) WITHOUT ROWID;
+
 CREATE TABLE IF NOT EXISTS hydrus_targets (
     site       TEXT NOT NULL,
     service    TEXT NOT NULL,

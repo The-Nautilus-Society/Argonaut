@@ -845,6 +845,7 @@ pub struct PriorityCreator {
 pub struct SyncControls {
     pub paused: bool,
     pub priorities: Vec<PriorityCreator>,
+    pub booru_priorities: Vec<String>,
 }
 
 pub(crate) fn imports_paused(core: &Core) -> Result<bool> {
@@ -866,7 +867,9 @@ pub fn sync_controls(core: &Core) -> Result<SyncControls> {
     let priorities = stmt.query_map([], |r| Ok(PriorityCreator {
         site: r.get(0)?, service: r.get(1)?, creator_id: r.get(2)?,
     }))?.collect::<std::result::Result<Vec<_>, _>>()?;
-    Ok(SyncControls { paused, priorities })
+    let mut boards = conn.prepare_cached("SELECT booru FROM hydrus_booru_priorities ORDER BY booru")?;
+    let booru_priorities = boards.query_map([], |r| r.get(0))?.collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(SyncControls { paused, priorities, booru_priorities })
 }
 
 /// Priority follows the creator's linked site identities, just like routing.
@@ -882,6 +885,17 @@ pub fn set_creator_priority(core: &Core, site: SiteId, service: &str, creator_id
         }, params![site.as_str(), service, id])?;
     }
     tx.commit()?;
+    core.hydrus.push_wake.notify_one();
+    Ok(())
+}
+
+/// Site priority applies only to already known local library records.
+pub fn set_booru_priority(core: &Core, booru: crate::boorus::Booru, priority: bool) -> Result<()> {
+    core.db.conn()?.execute(if priority {
+        "INSERT OR IGNORE INTO hydrus_booru_priorities(booru) VALUES(?1)"
+    } else {
+        "DELETE FROM hydrus_booru_priorities WHERE booru=?1"
+    }, [booru.key()])?;
     core.hydrus.push_wake.notify_one();
     Ok(())
 }
@@ -1108,6 +1122,21 @@ const SEND_CANDIDATES: &str = "FROM library_files l
            OR (s.state = 'retry' AND s.next_attempt_at <= ?2)
            OR (s.state = 'done' AND s.meta_version < ?3))";
 
+// Same match rules as the coverage view. Separate hash probes use the
+// Booru SHA/MD5 indexes; no scan of the remote-only catalog.
+const PRIORITY_BOORU_MATCH: &str = "
+      AND (EXISTS (SELECT 1 FROM hydrus_booru_priorities p
+                   WHERE substr(l.post_id,1,length(p.booru)+7)='booru-'||p.booru||'-'
+                     AND instr(substr(l.post_id,length(p.booru)+8),'-')=0)
+        OR (length(l.sha256)=64 AND EXISTS (
+              SELECT 1 FROM booru_posts b JOIN hydrus_booru_priorities p ON p.booru=b.booru
+              WHERE b.sha256=lower(l.sha256)))
+        OR (length(l.sha256)=64 AND length(l.md5)=32 AND EXISTS (
+              SELECT 1 FROM booru_posts b JOIN hydrus_booru_priorities p ON p.booru=b.booru
+              WHERE b.md5=lower(l.md5)
+                AND (b.sha256 IS NULL OR b.sha256=lower(l.sha256))
+                AND (b.md5_ok IS NULL OR b.md5_ok IN (1,'1')))))";
+
 fn send_plan(core: &Core, targets: &Targets, client_id: &str) -> Result<u64> {
     let conn = core.db.conn()?;
     let candidates = SEND_CANDIDATES.replace("(s.state = 'retry' AND s.next_attempt_at <= ?2)", "s.state = 'retry'");
@@ -1163,7 +1192,12 @@ fn pending(core: &Core, targets: &Targets, client_id: &str, limit: usize) -> Res
             let priority_candidates = SEND_CANDIDATES.replace("FROM library_files l",
                 "FROM hydrus_creator_priorities p CROSS JOIN library_files l ON
                   l.site=p.site AND l.service=p.service AND l.creator_id=p.creator_id");
-            let priority = query(&priority_candidates)?;
+            let mut priority = query(&priority_candidates)?;
+            if priority.is_empty() && conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM hydrus_booru_priorities)", [], |r| r.get::<_, bool>(0)
+            )? {
+                priority = query(&format!("{SEND_CANDIDATES}{PRIORITY_BOORU_MATCH}"))?;
+            }
             if priority.is_empty() {
                 (query(SEND_CANDIDATES)?, false)
             } else {
@@ -4386,6 +4420,68 @@ mod tests {
         assert_eq!(pending(&core, &targets, &client.id, 1).unwrap()[0].creator_id, "ordinary");
         set_creator_priority(&core, SiteId::parse("kemono").unwrap(), "patreon", "priority", false).unwrap();
         assert!(sync_controls(&core).unwrap().priorities.is_empty());
+    }
+
+    #[tokio::test]
+    async fn booru_import_priority_matches_known_files_and_preserves_backoff() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tauri::test::mock_app();
+        let db = crate::db::Db::open(&tmp.path().join("booru-priority.db")).unwrap();
+        let client = HydrusClient { id: "h1".into(), ..Default::default() };
+        let mut settings = crate::settings::Settings::default();
+        settings.hydrus.clients = vec![client.clone()];
+        settings.hydrus.default_client = client.id.clone();
+        settings.hydrus.always_push = true;
+        let core = Arc::new(Core::new(
+            app.handle().clone(), db.clone(), Arc::new(crate::http::Http::new(db.clone()).unwrap()),
+            settings, crate::storage::Dirs::for_test(tmp.path()),
+        ));
+        let sha = "a".repeat(64);
+        let md5 = "b".repeat(32);
+        let conflict = "c".repeat(64);
+        let other_md5 = "d".repeat(32);
+        let conn = core.db.conn().unwrap();
+        for i in 0..510 {
+            conn.execute(
+                "INSERT INTO library_files(site,service,creator_id,post_id,url,dest,name,completed_at)
+                 VALUES('kemono','patreon','ordinary','1',?1,?1,?1,0)", [format!("ordinary-{i}")],
+            ).unwrap();
+        }
+        for (name, post, hash, md) in [
+            ("direct", "booru-danbooru-1", None, None),
+            ("matched", "2", Some(sha.as_str()), None),
+            ("conflicting-md5", "3", Some(conflict.as_str()), Some(md5.as_str())),
+            ("md5-match", "4", Some(conflict.as_str()), Some(other_md5.as_str())),
+            ("different", "booru-gelbooru-1", None, None),
+        ] {
+            conn.execute(
+                "INSERT INTO library_files(site,service,creator_id,post_id,url,dest,name,sha256,md5,completed_at)
+                 VALUES('kemono','patreon','fixture',?1,?2,?2,?2,?3,?4,0)", params![post,name,hash,md],
+            ).unwrap();
+        }
+        conn.execute(
+            "INSERT INTO booru_posts(booru,post_id,url,sha256,md5,md5_ok,fetched_at)
+             VALUES('danbooru','7','https://example.invalid/7',?1,?2,1,0)", params![sha,md5],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO booru_posts(booru,post_id,url,md5,fetched_at)
+             VALUES('danbooru','8','https://example.invalid/8',?1,0)", [&other_md5],
+        ).unwrap();
+        drop(conn);
+        let targets = Targets::load(&core);
+        let board = crate::boorus::Booru::parse("danbooru").unwrap();
+        set_booru_priority(&core, board, true).unwrap();
+        assert_eq!(sync_controls(&core).unwrap().booru_priorities, vec!["danbooru"]);
+        let rows = pending(&core, &targets, &client.id, 25).unwrap();
+        assert_eq!(rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), vec!["direct", "matched", "md5-match"]);
+        core.db.conn().unwrap().execute(
+            "INSERT INTO hydrus_sync(client_id,library_id,state,meta_version,attempts,next_attempt_at,updated_at)
+             VALUES(?1,?2,'retry',0,1,?3,0)", params![client.id,rows[0].id,now()+3600],
+        ).unwrap();
+        assert_eq!(pending(&core, &targets, &client.id, 25).unwrap()[0].name, "matched");
+        set_booru_priority(&core, board, false).unwrap();
+        assert!(sync_controls(&core).unwrap().booru_priorities.is_empty());
+        assert_eq!(pending(&core, &targets, &client.id, 1).unwrap()[0].creator_id, "ordinary");
     }
 
     #[tokio::test]

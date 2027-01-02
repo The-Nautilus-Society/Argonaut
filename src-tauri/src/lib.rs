@@ -452,6 +452,7 @@ pub fn run() {
             commands::hydrus_sync_controls,
             commands::hydrus_set_import_paused,
             commands::hydrus_set_creator_priority,
+            commands::hydrus_set_booru_priority,
             commands::take_pending_route,
             commands::extract_archive,
             commands::library_archive_summary,

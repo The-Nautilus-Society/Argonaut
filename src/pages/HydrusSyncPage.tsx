@@ -2,7 +2,7 @@ import { useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { Link } from "react-router-dom";
-import { api, type ClientCounts, type CreatorHydrus, type ManagedCreator, type SiteId } from "../lib/api";
+import { api, type BooruKey, type ClientCounts, type CreatorHydrus, type ManagedCreator, type SiteId } from "../lib/api";
 import { hydrusStatusQuery } from "../lib/status";
 import { appCreatorPath } from "../lib/nav";
 import { isSiteId } from "../lib/site";
@@ -86,9 +86,10 @@ function Progress({ counts, label = "synced" }: { counts: ClientCounts; label?: 
 
 export function HydrusSyncPage() {
   const qc = useQueryClient();
+  const [tab, setTab] = useState<"creators" | "boorus">("creators");
   const settings = useQuery({ queryKey: ["settings"], queryFn: api.settings });
   const overview = useQuery({ queryKey: ["hydrusOverview"], queryFn: api.hydrusCreatorOverview, refetchInterval: 30_000 });
-  const booruOverview = useQuery({ queryKey: ["hydrusBooruOverview"], queryFn: api.hydrusBooruOverview, refetchInterval: 60_000 });
+  const booruOverview = useQuery({ queryKey: ["hydrusBooruOverview"], queryFn: api.hydrusBooruOverview, enabled: tab === "boorus", refetchInterval: 60_000 });
   const managed = useQuery({ queryKey: ["managedCreators"], queryFn: api.managedCreators, staleTime: 60_000 });
   const controls = useQuery({ queryKey: ["hydrusSyncControls"], queryFn: api.hydrusSyncControls });
   const statuses = useQuery(hydrusStatusQuery);
@@ -102,6 +103,15 @@ export function HydrusSyncPage() {
   useTauriEvent("subscriptions-changed", () => void qc.invalidateQueries({ queryKey: ["managedCreators"] }));
   useTauriEvent("creator-links-changed", () => void qc.invalidateQueries({ queryKey: ["hydrusSyncControls"] }));
   const priority = useMemo(() => new Set(controls.data?.priorities.map(keyOf)), [controls.data]);
+  const booruPriority = useMemo(() => new Set(controls.data?.booruPriorities), [controls.data]);
+  const sortedBoorus = useMemo(() => [...(booruOverview.data ?? [])].sort((a, b) =>
+    Number(booruPriority.has(b.booru)) - Number(booruPriority.has(a.booru)) || a.label.localeCompare(b.label)
+  ), [booruOverview.data, booruPriority]);
+  const prioritizeBooru = useMutation({
+    mutationFn: ({ booru, high }: { booru: BooruKey; high: boolean }) => api.hydrusSetBooruPriority(booru, high),
+    onSettled: () => qc.invalidateQueries({ queryKey: ["hydrusSyncControls"] }),
+    onError: (e) => notify(String(e), "err"),
+  });
   const pause = useMutation({
     mutationFn: api.hydrusSetImportPaused,
     onSuccess: () => qc.invalidateQueries({ queryKey: ["hydrusSyncControls"] }),
@@ -120,9 +130,9 @@ export function HydrusSyncPage() {
   const all = useMemo(() => creatorRows(managed.data ?? [], overview.data ?? []), [managed.data, overview.data]);
   const totals = useMemo(() => {
     const out = new Map<string, ClientCounts>();
-    for (const r of all) for (const x of r.counts.values()) out.set(x.clientId, add(out.get(x.clientId) ?? empty(x.clientId), x));
+    for (const r of overview.data ?? []) for (const x of r.counts) out.set(x.clientId, add(out.get(x.clientId) ?? empty(x.clientId), x));
     return out;
-  }, [all]);
+  }, [overview.data]);
   const rows = useMemo(() => {
     const q = query.trim().toLowerCase();
     return all.map((r) => {
@@ -143,11 +153,11 @@ export function HydrusSyncPage() {
       return order || a.name.localeCompare(b.name);
     });
   }, [all, query, clientFilter, followedOnly, unfinishedOnly, priority, sort]);
-  const virtual = useVirtualizer({ count: rows.length, getScrollElement: () => scroll.current,
+  const virtual = useVirtualizer({ count: tab === "creators" ? rows.length : 0, getScrollElement: () => scroll.current,
     estimateSize: () => 96, overscan: 8, getItemKey: (i) => keyOf(rows[i].identity) });
   const refresh = () => {
     void overview.refetch();
-    void booruOverview.refetch();
+    if (tab === "boorus") void booruOverview.refetch();
     void managed.refetch();
     void controls.refetch();
     void statuses.refetch();
@@ -161,7 +171,7 @@ export function HydrusSyncPage() {
         {controls.data?.paused ? "Resume imports" : "Pause imports"}
       </button>
     </div>
-    <p className="muted small">{controls.data?.paused ? "Imports and automatic cleanup paused. The current file may finish; no new imports will start until resumed." : "Imports run in the background. High priority creators go first when eligible."} Browsing, downloads and other Hydrus operations remain independent.</p>
+    <p className="muted small">{controls.data?.paused ? "Imports and automatic cleanup paused. The current file may finish; no new imports will start until resumed." : "Imports run in the background. High priority creators, then prioritized Booru sites, go first when eligible."} Browsing, downloads and other Hydrus operations remain independent.</p>
     {controls.isError && <p className="err">{String(controls.error)}</p>}
     {!clients.length && settings.isSuccess && <div className="empty">No Hydrus clients configured.</div>}
     <div className="hydrus-sync-clients">
@@ -171,21 +181,43 @@ export function HydrusSyncPage() {
           <div className="row gap"><b className="grow">{c.name}</b>{status && <><HydrusDot state={status.state} />{STATE_LABEL[status.state]}</>}</div>
           {status?.activity && <div className="small">{status.activity}</div>}
           {!!status?.foldersUnreachable && <div className="warn-text small">{status.foldersUnreachable} storage folders unavailable</div>}
-          {overview.isSuccess && <Progress counts={totals.get(c.id) ?? empty(c.id)} />}
+          {overview.isSuccess && clients.length > 1 && <Progress counts={totals.get(c.id) ?? empty(c.id)} />}
           <HydrusImportFailures clientId={c.id} />
         </section>;
       })}
     </div>
-    <section className="card stack">
+    {overview.isSuccess && clients.length > 0 && <section className="card stack">
+      <h2>Overall sync progress</h2>
+      <Progress counts={[...totals.values()].reduce(add, empty(""))} label="library deliveries synced" />
+      <span className="muted small">Across all destinations. Overlapping Booru site counts are not added again.</span>
+    </section>}
+    <div className="row gap wrap">
+      <div className="tabs grow">
+        <button className={tab === "creators" ? "active" : ""} aria-pressed={tab === "creators"} onClick={() => setTab("creators")}>Creators</button>
+        <button className={tab === "boorus" ? "active" : ""} aria-pressed={tab === "boorus"} onClick={() => setTab("boorus")}>Boorus</button>
+      </div>
+      <select aria-label="Client filter" value={clientFilter} onChange={(e) => setClientFilter(e.target.value)}>
+        <option value="">All destinations</option>
+        {clients.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+      </select>
+    </div>
+    {tab === "boorus" && <section className="card stack">
       <h2>Booru sync progress</h2>
       <p className="muted small">Known library files and known Hydrus copies only. Each hash counts once per site and destination; sites overlap and are not added to the overall totals.</p>
       {booruOverview.isPending && <p className="muted small"><span className="spinner" /> Counting matched hashes…</p>}
       {booruOverview.isError && <p className="err">{String(booruOverview.error)}</p>}
-      {booruOverview.data?.map((r) => {
+      {sortedBoorus.map((r) => {
         const counts = r.counts.filter((c) => !clientFilter || c.clientId === clientFilter);
         if (clientFilter && !counts.length) return null;
         return <div className="hydrus-sync-row" key={r.booru}>
-          <strong>{r.label}</strong>
+          <div className="stack">
+            <strong>{r.label}</strong>
+            <button className={`btn small ${booruPriority.has(r.booru) ? "primary" : ""}`}
+              disabled={!controls.data || prioritizeBooru.isPending} aria-pressed={booruPriority.has(r.booru)}
+              onClick={() => prioritizeBooru.mutate({ booru: r.booru, high: !booruPriority.has(r.booru) })}>
+              {booruPriority.has(r.booru) ? "★ High priority" : "☆ Prioritize"}
+            </button>
+          </div>
           <div className="stack">
             {!counts.length && <span className="muted small">No known files</span>}
             {counts.map((c) => <div key={c.clientId}>
@@ -196,14 +228,11 @@ export function HydrusSyncPage() {
         </div>;
       })}
       {booruOverview.isSuccess && !booruOverview.data?.length && <span className="muted small">No Booru sites or matching files.</span>}
-    </section>
+    </section>}
+    {tab === "creators" && <>
     <div className="row gap wrap">
       <h2 className="grow">Creator sync progress</h2>
       <input placeholder="Find creator…" aria-label="Find creator" value={query} onChange={(e) => { setQuery(e.target.value); scroll.current?.scrollTo(0, 0); }} />
-      <select aria-label="Client filter" value={clientFilter} onChange={(e) => setClientFilter(e.target.value)}>
-        <option value="">All destinations</option>
-        {clients.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
-      </select>
       <select aria-label="Sort creators" value={sort} onChange={(e) => setSort(e.target.value)}>
         <option value="priority">Priority first</option><option value="name">Alphabetical</option>
         <option value="waiting">Most waiting</option><option value="held">Most held</option><option value="progress">Most synced</option>
@@ -242,5 +271,6 @@ export function HydrusSyncPage() {
       </div>
       {!rows.length && overview.isSuccess && managed.isSuccess && <div className="empty">No creators match.</div>}
     </div>
+    </>}
   </div>;
 }

@@ -1195,6 +1195,11 @@ pub fn hydrus_set_creator_priority(
     crate::hydrus_push::set_creator_priority(&core, site(&site_id)?, &service, &creator_id, priority)
 }
 
+#[tauri::command]
+pub fn hydrus_set_booru_priority(core: S<'_>, booru: crate::boorus::Booru, priority: bool) -> Result<()> {
+    crate::hydrus_push::set_booru_priority(&core, booru, priority)
+}
+
 /// Where each creator's files go, and how far each client is.
 #[tauri::command]
 pub async fn hydrus_creator_overview(
