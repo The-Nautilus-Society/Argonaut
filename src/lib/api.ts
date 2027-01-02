@@ -2569,6 +2569,7 @@ export const api = {
   /** null: back to the creator's. */
   hydrusSetPostClients: (r: Ref, postId: string, clients: string[] | null) =>
     invoke<void>("hydrus_set_post_clients", { ...r, postId, clients }),
+  hydrusOverallOverview: () => invoke<{ overall: ClientCounts; clients: ClientCounts[]; unhashed: number }>("hydrus_overall_overview"),
   hydrusCreatorOverview: () => invoke<CreatorHydrus[]>("hydrus_creator_overview"),
   hydrusBooruOverview: () => invoke<BooruHydrus[]>("hydrus_booru_overview"),
   hydrusCleanupPreview: () => invoke<CleanupPlan>("hydrus_cleanup_preview"),

@@ -754,6 +754,112 @@ fn coverage_state(sync: Option<&str>, membership: Option<&str>) -> CoverageState
     }
 }
 
+/// Overall import coverage counts each known SHA-256 once, even when
+/// several creators or Boorus reference it. A hash is complete only when
+/// every destination required by its aliases is complete.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverallHydrus {
+    pub overall: ClientCounts,
+    pub clients: Vec<ClientCounts>,
+    pub unhashed: i64,
+}
+
+const OVERALL_HASH_ROWS: &str = "
+    SELECT l.id, l.site, l.service, l.creator_id, l.post_id, lower(l.sha256),
+           c.value, s.state, h.state
+    FROM library_files l
+    CROSS JOIN json_each(?1) c
+    LEFT JOIN hydrus_sync s ON s.client_id=c.value AND s.library_id=l.id
+    LEFT JOIN hydrus_files h ON h.client_id=c.value AND h.sha256=lower(l.sha256)
+    WHERE l.quality IS NULL
+    ORDER BY lower(l.sha256), l.id";
+
+fn count_coverage(counts: &mut ClientCounts, state: CoverageState) {
+    match state {
+        CoverageState::Sent => counts.sent += 1,
+        CoverageState::Deleted => { counts.deleted += 1; counts.not_sent += 1; }
+        CoverageState::Held => { counts.held += 1; counts.not_sent += 1; }
+        CoverageState::Waiting => counts.waiting += 1,
+        CoverageState::Retry => { counts.waiting += 1; counts.retrying += 1; }
+    }
+}
+
+fn flush_hash(result: &mut OverallHydrus, states: &mut HashMap<String, CoverageState>) {
+    if states.is_empty() { return; }
+    // Any outstanding eligible delivery keeps this hash outstanding.
+    // A retry takes precedence over waiting, then held/deleted.
+    let mut overall = CoverageState::Sent;
+    for client in &mut result.clients {
+        if let Some(state) = states.remove(&client.client_id) {
+            count_coverage(client, state);
+            fn rank(s: CoverageState) -> u8 {
+                match s {
+                    CoverageState::Sent => 0, CoverageState::Deleted => 1,
+                    CoverageState::Held => 2, CoverageState::Waiting => 3, CoverageState::Retry => 4,
+                }
+            }
+            if rank(state) > rank(overall) { overall = state; }
+        }
+    }
+    count_coverage(&mut result.overall, overall);
+}
+
+fn overall_counts_on(
+    conn: &r2d2_sqlite::rusqlite::Connection,
+    targets: &Targets,
+) -> Result<OverallHydrus> {
+    let mut result = OverallHydrus {
+        overall: ClientCounts::default(),
+        clients: targets.clients.iter().map(|c| ClientCounts {
+            client_id: c.id.clone(), ..Default::default()
+        }).collect(),
+        unhashed: 0,
+    };
+    if result.clients.is_empty() { return Ok(result); }
+    let ids = serde_json::to_string(&targets.clients.iter().map(|c| &c.id).collect::<Vec<_>>())?;
+    let mut stmt = conn.prepare_cached(OVERALL_HASH_ROWS)?;
+    let mut rows = stmt.query([ids])?;
+    // Rows for one normalized hash are contiguous: bounded aggregation
+    // memory, independent of library size or number of Booru links.
+    let mut hash = None::<String>;
+    let mut states = HashMap::new();
+    let mut last_unhashed = None;
+    while let Some(r) = rows.next()? {
+        let id: i64 = r.get(0)?;
+        let site: String = r.get(1)?;
+        let service: String = r.get(2)?;
+        let creator: String = r.get(3)?;
+        let post: String = r.get(4)?;
+        let sha: Option<String> = r.get(5)?;
+        let client: String = r.get(6)?;
+        if !targets.ids(&site, &service, &creator, &post).contains(&client) { continue; }
+        let Some(sha) = sha.filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())) else {
+            if last_unhashed != Some(id) {
+                result.unhashed += 1;
+                last_unhashed = Some(id);
+            }
+            continue;
+        };
+        if hash.as_ref() != Some(&sha) {
+            flush_hash(&mut result, &mut states);
+            hash = Some(sha);
+        }
+        let sync: Option<String> = r.get(7)?;
+        let membership: Option<String> = r.get(8)?;
+        let state = coverage_state(sync.as_deref(), membership.as_deref());
+        states.entry(client).and_modify(|s: &mut CoverageState| *s = (*s).max(state)).or_insert(state);
+    }
+    flush_hash(&mut result, &mut states);
+    Ok(result)
+}
+
+pub fn overall_overview(core: &Core) -> Result<OverallHydrus> {
+    let targets = Targets::load(core);
+    let conn = core.db.conn()?;
+    overall_counts_on(&conn, &targets)
+}
+
 fn booru_counts_on(
     conn: &r2d2_sqlite::rusqlite::Connection,
     targets: &Targets,
@@ -799,13 +905,7 @@ fn booru_counts_on(
             let counts = boards.entry(board).or_insert_with(|| ClientCounts {
                 client_id: c.id.clone(), ..Default::default()
             });
-            match state {
-                CoverageState::Sent => counts.sent += 1,
-                CoverageState::Deleted => { counts.deleted += 1; counts.not_sent += 1; }
-                CoverageState::Held => { counts.held += 1; counts.not_sent += 1; }
-                CoverageState::Waiting => counts.waiting += 1,
-                CoverageState::Retry => { counts.waiting += 1; counts.retrying += 1; }
-            }
+            count_coverage(counts, state);
         }
         for (board, counts) in boards {
             out.entry(board).or_default().push(counts);
@@ -4293,6 +4393,50 @@ pub fn spawn(core: Arc<Core>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overall_coverage_counts_unique_hashes_and_requires_all_routed_destinations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = crate::db::Db::open(&tmp.path().join("overall-hash.db")).unwrap();
+        let conn = db.conn().unwrap();
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        let c = "c".repeat(64);
+        let a_upper = a.to_uppercase();
+        for (id, creator, post, sha) in [
+            (1,"one","1",Some(a.as_str())),
+            (2,"two","booru-danbooru-4",Some(a_upper.as_str())),
+            (3,"three","booru-gelbooru-8",Some(a.as_str())),
+            (4,"one","2",Some(b.as_str())),
+            (5,"one","3",Some(c.as_str())),
+            (6,"one","4",None),
+            (7,"unrouted","5",Some("malformed")),
+        ] {
+            conn.execute("INSERT INTO library_files(id,site,service,creator_id,post_id,url,dest,name,sha256,completed_at)
+                VALUES(?1,'kemono','patreon',?2,?3,?4,?4,?4,?5,0)",
+                params![id,creator,post,format!("file-{id}"),sha]).unwrap();
+        }
+        conn.execute("INSERT INTO hydrus_files(client_id,sha256,state,checked_at)
+            VALUES('h1',?1,'present',0),('h1',?2,'present',0),('h1',?3,'trashed',0)",
+            params![a,b,c]).unwrap();
+        conn.execute("INSERT INTO hydrus_sync(client_id,library_id,state,updated_at)
+            VALUES('h1',5,'done',0),('h2',2,'retry',0)", []).unwrap();
+        let mut targets = Targets {
+            clients: vec![HydrusClient { id:"h1".into(), ..Default::default() },
+                HydrusClient { id:"h2".into(), ..Default::default() }],
+            global: vec!["h1".into()], ..Default::default()
+        };
+        targets.posts.insert(("patreon".into(),"booru-danbooru-4".into()),vec!["h2".into()]);
+        targets.creators.insert(("kemono".into(),"patreon".into(),"unrouted".into()),vec![]);
+        let r = overall_counts_on(&conn, &targets).unwrap();
+        assert_eq!((r.overall.sent,r.overall.waiting,r.overall.retrying,r.overall.deleted,r.unhashed),(1,1,1,1,1));
+        assert_eq!((r.clients[0].sent,r.clients[0].deleted),(2,1));
+        assert_eq!((r.clients[1].sent,r.clients[1].retrying),(0,1));
+        conn.execute("INSERT INTO hydrus_files(client_id,sha256,state,checked_at) VALUES('h2',?1,'present',0)",[a]).unwrap();
+        let r = overall_counts_on(&conn, &targets).unwrap();
+        assert_eq!((r.overall.sent,r.overall.waiting,r.overall.deleted,r.overall.not_sent),(2,0,1,1));
+        assert_eq!((r.clients[1].sent,r.clients[1].waiting),(1,0));
+    }
 
     #[test]
     fn booru_coverage_deduplicates_per_site_and_respects_routing_and_hashes() {

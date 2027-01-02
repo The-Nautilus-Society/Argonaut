@@ -88,9 +88,10 @@ export function HydrusSyncPage() {
   const qc = useQueryClient();
   const [tab, setTab] = useState<"creators" | "boorus">("creators");
   const settings = useQuery({ queryKey: ["settings"], queryFn: api.settings });
-  const overview = useQuery({ queryKey: ["hydrusOverview"], queryFn: api.hydrusCreatorOverview, refetchInterval: 30_000 });
+  const overall = useQuery({ queryKey: ["hydrusOverallOverview"], queryFn: api.hydrusOverallOverview, refetchInterval: 30_000 });
+  const overview = useQuery({ queryKey: ["hydrusOverview"], queryFn: api.hydrusCreatorOverview, enabled: tab === "creators", refetchInterval: 30_000 });
   const booruOverview = useQuery({ queryKey: ["hydrusBooruOverview"], queryFn: api.hydrusBooruOverview, enabled: tab === "boorus", refetchInterval: 60_000 });
-  const managed = useQuery({ queryKey: ["managedCreators"], queryFn: api.managedCreators, staleTime: 60_000 });
+  const managed = useQuery({ queryKey: ["managedCreators"], queryFn: api.managedCreators, enabled: tab === "creators", staleTime: 60_000 });
   const controls = useQuery({ queryKey: ["hydrusSyncControls"], queryFn: api.hydrusSyncControls });
   const statuses = useQuery(hydrusStatusQuery);
   const [query, setQuery] = useState("");
@@ -128,11 +129,6 @@ export function HydrusSyncPage() {
     onError: (e) => notify(String(e), "err"),
   });
   const all = useMemo(() => creatorRows(managed.data ?? [], overview.data ?? []), [managed.data, overview.data]);
-  const totals = useMemo(() => {
-    const out = new Map<string, ClientCounts>();
-    for (const r of overview.data ?? []) for (const x of r.counts) out.set(x.clientId, add(out.get(x.clientId) ?? empty(x.clientId), x));
-    return out;
-  }, [overview.data]);
   const rows = useMemo(() => {
     const q = query.trim().toLowerCase();
     return all.map((r) => {
@@ -156,9 +152,9 @@ export function HydrusSyncPage() {
   const virtual = useVirtualizer({ count: tab === "creators" ? rows.length : 0, getScrollElement: () => scroll.current,
     estimateSize: () => 96, overscan: 8, getItemKey: (i) => keyOf(rows[i].identity) });
   const refresh = () => {
-    void overview.refetch();
-    if (tab === "boorus") void booruOverview.refetch();
-    void managed.refetch();
+    void overall.refetch();
+    if (tab === "creators") { void overview.refetch(); void managed.refetch(); }
+    else void booruOverview.refetch();
     void controls.refetch();
     void statuses.refetch();
   };
@@ -181,15 +177,21 @@ export function HydrusSyncPage() {
           <div className="row gap"><b className="grow">{c.name}</b>{status && <><HydrusDot state={status.state} />{STATE_LABEL[status.state]}</>}</div>
           {status?.activity && <div className="small">{status.activity}</div>}
           {!!status?.foldersUnreachable && <div className="warn-text small">{status.foldersUnreachable} storage folders unavailable</div>}
-          {overview.isSuccess && clients.length > 1 && <Progress counts={totals.get(c.id) ?? empty(c.id)} />}
+          {overall.isSuccess && clients.length > 1 && <Progress counts={overall.data.clients.find((x) => x.clientId === c.id) ?? empty(c.id)} label="unique hashes synced" />}
           <HydrusImportFailures clientId={c.id} />
         </section>;
       })}
     </div>
-    {overview.isSuccess && clients.length > 0 && <section className="card stack">
+    {clients.length > 0 && <section className="card stack">
       <h2>Overall sync progress</h2>
-      <Progress counts={[...totals.values()].reduce(add, empty(""))} label="library deliveries synced" />
-      <span className="muted small">Across all destinations. Overlapping Booru site counts are not added again.</span>
+      {overall.isPending && <span className="muted small">Counting unique hashes…</span>}
+      {overall.isError && <span className="err">{String(overall.error)}</span>}
+      {overall.data && <>
+        <Progress counts={overall.data.overall} label="unique hashes synced" />
+        <span className="muted small">Each known SHA-256 counts once; synced when all required destinations are complete.
+          {!!overall.data.unhashed && ` · ${overall.data.unhashed.toLocaleString()} library records without a valid SHA-256 (not counted)`}
+        </span>
+      </>}
     </section>}
     <div className="row gap wrap">
       <div className="tabs grow">

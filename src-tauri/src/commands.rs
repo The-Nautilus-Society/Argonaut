@@ -1211,6 +1211,15 @@ pub async fn hydrus_creator_overview(
         .map_err(|e| crate::error::Error::Other(e.to_string()))?
 }
 
+/// Unique known library hashes, globally and by required destination.
+#[tauri::command]
+pub async fn hydrus_overall_overview(core: S<'_>) -> Result<crate::hydrus_push::OverallHydrus> {
+    let core = core.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || crate::hydrus_push::overall_overview(&core))
+        .await
+        .map_err(|e| crate::error::Error::Other(e.to_string()))?
+}
+
 /// Known unique booru hashes per destination; overlapping sites are independent.
 #[tauri::command]
 pub async fn hydrus_booru_overview(
