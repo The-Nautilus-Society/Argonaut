@@ -1191,8 +1191,9 @@ impl Drop for ForegroundRequest {
     }
 }
 
-// Existing Hydrus tag/search contract; keep the spelling so previous tags still match.
-pub(crate) const HASH_MISMATCH_TAG: &str = "stashddl:booru md5 mismatch";
+// Use the current brand for new tags; keep the legacy spelling as a search alias.
+pub(crate) const HASH_MISMATCH_TAG: &str = "argonaut:booru md5 mismatch";
+pub(crate) const LEGACY_HASH_MISMATCH_TAG: &str = "stashddl:booru md5 mismatch";
 
 /// Match the stored bytes, not merely a newer copy of the same post.
 pub(crate) fn stored_hash_mismatch(conn: &r2d2_sqlite::rusqlite::Connection, id: i64) -> bool {

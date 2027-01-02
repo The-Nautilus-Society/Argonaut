@@ -532,6 +532,14 @@ a location you choose.
     in another post isn't downloaded again. One with other files too (PSD, PDF, …) is kept, or also
     imported as it is (Settings). Archives that need a password nobody gave, are broken, or hold more
     archives are kept and noted on the post page; extracting one by hand sends it again.
+    The optional **Verified public mirror archive password (PTR only)** tag kind pends
+    passwords only after explicit repository opt-in and a direct anonymous mirror response for the
+    exact SHA-256 of the archive that successfully opened. The hex representation is reversible.
+    Existing or manually entered passwords, cached post metadata, split archives, custom origins,
+    private messages, redirected or opaque responses, and passwords requiring sign-in remain local-only. Argonaut never submits
+    the repository's pending tags. This mapping goes only on the exact original archive hash
+    when the archive itself is imported into Hydrus, never on its extracted media members.
+    Media-only archives are not imported just to pend a password.
   - **Import integrity**: local-path imports have a five-minute response deadline; a slow or failed
     individual file can be deferred without holding up later files. On failure, Argonaut checks the
     source SHA-256; after successful imports it verifies the mapped Hydrus destination bytes when local

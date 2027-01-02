@@ -521,6 +521,26 @@ impl Http {
         self.api_with_cookie(site, method, url, body, None).await
     }
 
+    /// Read fresh public metadata, without credentials, cached responses or
+    /// redirects. A failed anonymous proof never grants public provenance.
+    pub(crate) async fn public_site_bytes(&self, site: SiteId, url: &str) -> Result<Vec<u8>> {
+        let mut lease = self.network.enter()?;
+        lease.run(self.gate(site)).await?;
+        let mut headers = self.api_headers(site);
+        headers.remove(COOKIE);
+        let client = self.builder()?
+            .user_agent(USER_AGENT)
+            .connect_timeout(Duration::from_secs(20))
+            .read_timeout(Duration::from_secs(60))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        let response = lease.run(client.get(url).headers(headers).tracked_send()).await??;
+        if !response.status().is_success() {
+            return Err(Error::other("Public metadata could not be verified"));
+        }
+        ApiResponse { lease, response }.bounded_bytes(16 * 1024 * 1024).await
+    }
+
     /// Check a candidate login without replacing the cookie used by other requests.
     pub(crate) async fn api_with_cookie(
         &self,
@@ -757,6 +777,42 @@ mod network_tests {
         drop(http);
         drop(db);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn public_proof_uses_no_session_and_never_follows_redirects() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let tmp = tempfile::tempdir().unwrap();
+        let http = Http::new(Db::open(&tmp.path().join("test.db")).unwrap()).unwrap();
+        let site = SiteId::Kemono;
+        http.min_interval_ms[&site].store(0, Ordering::Relaxed);
+        http.set_cookies(site, Some("session=fixture-private".into()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/proof", listener.local_addr().unwrap());
+        let server = async {
+            for response in ["HTTP/1.1 302 Found\r\nLocation: /not-public\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nfixture"] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                assert!(line.starts_with("GET /proof "));
+                loop {
+                    line.clear();
+                    assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" { break; }
+                    assert!(!line.to_ascii_lowercase().starts_with("cookie:"));
+                    assert!(!line.to_ascii_lowercase().starts_with("authorization:"));
+                }
+                drop(reader);
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        };
+        let client = async {
+            assert!(http.public_site_bytes(site, &url).await.is_err());
+            assert_eq!(http.public_site_bytes(site, &url).await.unwrap(), b"fixture");
+        };
+        tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(server, client); }).await.unwrap();
     }
 
     #[tokio::test]

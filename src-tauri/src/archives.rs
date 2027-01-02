@@ -1069,6 +1069,13 @@ async fn extract_queued(
     result
 }
 
+async fn archive_has_hash(path: PathBuf, sha: String) -> bool {
+    tokio::task::spawn_blocking(move || {
+        std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) &&
+            crate::download::sha256_of(&path).is_ok_and(|actual| actual.eq_ignore_ascii_case(&sha))
+    }).await.unwrap_or(false)
+}
+
 async fn extract_inner(
     core: &std::sync::Arc<Core>,
     id: i64, password: Option<String>, delete: Option<bool>,
@@ -1112,6 +1119,8 @@ async fn extract_inner(
     } else { None };
     let input = rar.as_ref().map_or_else(|| PathBuf::from(&dest), |r| r.path.clone());
     let output = rar.as_ref().map_or_else(|| PathBuf::from(&dest), |r| r.output.clone());
+    let manually_entered = password.as_ref().is_some_and(|p| !p.trim().is_empty());
+    let mut public_candidate: Option<(String, String)> = None;
     let mut passwords: Vec<String> = password
         .into_iter()
         .map(|p| p.trim().to_string())
@@ -1127,6 +1136,13 @@ async fn extract_inner(
     if ask_site_first {
         if let Some(p) = core.site_archive_password(id).await {
             if !passwords.contains(&p) {
+                if !manually_entered && rar.is_none() {
+                    if let Some(sha) = core.public_archive_password_sha(id, &p).await {
+                        if archive_has_hash(input.clone(), sha.clone()).await {
+                            public_candidate = Some((p.clone(), sha));
+                        }
+                    }
+                }
                 passwords.push(p);
             }
         }
@@ -1150,6 +1166,13 @@ async fn extract_inner(
             job.archive_phase(name, "Preparing");
             match core.site_archive_password(id).await {
                 Some(p) if !passwords.contains(&p) => {
+                    if !manually_entered && rar.is_none() {
+                        if let Some(sha) = core.public_archive_password_sha(id, &p).await {
+                            if archive_has_hash(input.clone(), sha.clone()).await {
+                                public_candidate = Some((p.clone(), sha));
+                            }
+                        }
+                    }
                     let path = input.clone();
                     let target = output.clone();
                     let core2 = core.clone();
@@ -1170,6 +1193,12 @@ async fn extract_inner(
             }
         }
         r => r,
+    };
+    // Check the winning password and bytes again before any deletion.
+    let public_mirror_sha = match (&result, public_candidate) {
+        (Ok(crate::extract::Outcome::Done { password: Some(used), .. }), Some((candidate, sha)))
+            if used == &candidate && archive_has_hash(input.clone(), sha.clone()).await => Some(sha),
+        _ => None,
     };
     // Where it went, and (Settings) delete the archive now that it's out.
     let result = match result {
@@ -1215,7 +1244,7 @@ async fn extract_inner(
         password: Some(p), ..
     }) = &result
     {
-        if let Err(e) = core.remember_archive_password(id, p) {
+        if let Err(e) = core.remember_archive_password_source(id, p, public_mirror_sha.as_deref()) {
             log::warn!("saving the password of archive {id}: {e}");
         }
     }
@@ -1562,6 +1591,16 @@ mod tests {
             serde_json::from_slice(&std::fs::read(tmp.join("post/post.json")).unwrap()).unwrap();
         assert_eq!(v["passwords"], serde_json::json!(["fromtext", "fromsite"]));
         assert_eq!(v["archivePasswords"]["Bonus.zip"], "fromsite");
+        let conn = db.conn().unwrap();
+        assert!(conn.query_row("SELECT public_mirror_sha FROM archive_passwords WHERE archive_id=7", [], |r| r.get::<_, Option<String>>(0)).unwrap().is_none());
+        drop(conn);
+        let sha = "a".repeat(64);
+        core.remember_archive_password_source(7, "fixture", Some(&sha)).unwrap();
+        let conn = db.conn().unwrap();
+        assert_eq!(conn.query_row("SELECT public_mirror_sha FROM archive_passwords WHERE archive_id=7", [], |r| r.get::<_, String>(0)).unwrap(), sha);
+        drop(conn);
+        core.remember_archive_password(7, "fromsite").unwrap();
+        assert!(db.conn().unwrap().query_row("SELECT public_mirror_sha FROM archive_passwords WHERE archive_id=7", [], |r| r.get::<_, Option<String>>(0)).unwrap().is_none());
         // Other archives of the post try it too.
         assert!(core
             .post_passwords_for_file(7)

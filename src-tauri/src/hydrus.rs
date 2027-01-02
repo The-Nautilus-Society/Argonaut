@@ -246,8 +246,8 @@ pub const TAG_KINDS: &[TagKind] = &[
     TagKind {
         id: "booru mismatch",
         label: "Booru file MD5 mismatch",
-        // Published/local tag namespace; do not fork the existing Hydrus tag.
-        namespace: "stashddl",
+        // Current local tag namespace; user-configured overrides still apply.
+        namespace: "argonaut",
         public: false,
         requires_public_opt_in: false,
         example: crate::boorus::HASH_MISMATCH_TAG,
@@ -283,6 +283,14 @@ pub const TAG_KINDS: &[TagKind] = &[
         public: false,
         requires_public_opt_in: false,
         example: "password hex:68756e74657232",
+    },
+    TagKind {
+        id: "public mirror password",
+        label: "Verified public mirror archive password (PTR only)",
+        namespace: "",
+        public: true,
+        requires_public_opt_in: true,
+        example: "password hex:6578616d706c65",
     },
     TagKind {
         id: "version",

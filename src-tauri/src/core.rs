@@ -2281,6 +2281,51 @@ impl Core {
             .flatten()
     }
 
+    /// Check the exact mirror's archive-specific response without session
+    /// credentials or a cached response. A password that requires login,
+    /// comes from a custom origin, or is not tied to the download hash is
+    /// not eligible for public repository routing.
+    pub(crate) async fn public_archive_password_sha(&self, library_id: i64, password: &str) -> Option<String> {
+        // No extra proof request or hashing unless a client opted in.
+        let opted_in = |rules: &std::collections::BTreeMap<String, crate::hydrus::TagRule>| {
+            rules.get("public mirror password").is_some_and(|r| r.services.as_ref().is_some_and(|services| {
+                r.public_services.iter().any(|key| services.contains(key))
+            }))
+        };
+        if !self.settings().hydrus.clients.iter().any(|c| c.enabled &&
+            (opted_in(&c.tag_rules) || c.presets.iter().any(|p| opted_in(&p.tag_rules)))) {
+            return None;
+        }
+        let (site, service, creator, post, url, stored): (String, String, String, String, String, Option<String>) = self.db.conn().ok()?.query_row(
+            "SELECT site, service, creator_id, post_id, url, sha256 FROM library_files WHERE id=?1",
+            [library_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+        ).ok()?;
+        let site = SiteId::parse(&site).ok()?;
+        if post.starts_with(DM_PREFIX) || service == "discord" ||
+            !matches!(site, SiteId::Kemono | SiteId::Coomer | SiteId::Pawchive) ||
+            self.http.base(site) != site.default_base() {
+            return None;
+        }
+        let hash = kemono::sha_from_path(&url)?;
+        if !stored.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(&hash)) {
+            return None;
+        }
+        let endpoint = if site == SiteId::Pawchive {
+            format!("{}/{}/user/{}/post/{}", site.default_base(), urlencoding::encode(&service), urlencoding::encode(&creator), urlencoding::encode(&post))
+        } else {
+            format!("{}/api/v1/file/{}", site.default_base(), hash)
+        };
+        // No session credentials, redirects or cached responses.
+        let response = self.http.public_site_bytes(site, &endpoint).await.ok()?;
+        let found = if site == SiteId::Pawchive {
+            kemono::parse_archive_passwords(std::str::from_utf8(&response).ok()?).remove(&hash)
+        } else {
+            let json: serde_json::Value = serde_json::from_slice(&response).ok()?;
+            json.get("password").and_then(serde_json::Value::as_str).map(|p| p.trim().to_string())
+        };
+        found.as_deref().filter(|p| *p == password).map(|_| hash)
+    }
+
     /// An archive was extracted into `folder`: remember where, and with
     /// `delete`, delete the archive (every volume of a split one). The
     /// library then points at the folder, so the post still counts as
@@ -2374,10 +2419,14 @@ impl Core {
     /// Keep the password that opened an archive: in the database, and in
     /// the post.json next to it (when there is one).
     pub fn remember_archive_password(&self, library_id: i64, password: &str) -> Result<()> {
+        self.remember_archive_password_source(library_id, password, None)
+    }
+
+    pub(crate) fn remember_archive_password_source(&self, library_id: i64, password: &str, public_mirror_sha: Option<&str>) -> Result<()> {
         let conn = self.db.conn()?;
         conn.execute(
-            "INSERT OR REPLACE INTO archive_passwords (archive_id, password, found_at) VALUES (?1, ?2, ?3)",
-            params![library_id, password, now()],
+            "INSERT OR REPLACE INTO archive_passwords (archive_id, password, found_at, public_mirror_sha) VALUES (?1, ?2, ?3, ?4)",
+            params![library_id, password, now(), public_mirror_sha],
         )?;
         let row: Option<(String, String, String)> = conn
             .query_row(
@@ -5811,6 +5860,7 @@ impl Core {
         };
         let search = q.q.trim();
         let mismatch_search = search.eq_ignore_ascii_case(crate::boorus::HASH_MISMATCH_TAG)
+            || search.eq_ignore_ascii_case(crate::boorus::LEGACY_HASH_MISMATCH_TAG)
             || search.eq_ignore_ascii_case("booru_md5_mismatch")
             || search.eq_ignore_ascii_case("booru md5 mismatch");
         let words: Vec<String> = if mismatch_search {
@@ -8492,12 +8542,13 @@ mod favorites_tests {
             // Leave one of the 32 database connections available. Even the
             // per-file Hydrus note lookup must reuse the listing connection.
             let held = (0..31).map(|_| db.conn().unwrap()).collect::<Vec<_>>();
-            for term in ["booru_md5_mismatch", crate::boorus::HASH_MISMATCH_TAG] {
+            for term in ["booru_md5_mismatch", "booru md5 mismatch", "argonaut:booru md5 mismatch", "stashddl:booru md5 mismatch"] {
                 let q = super::LibraryQuery { q: term.into(), boorus: "only".into(), ..Default::default() };
                 let p = core.library_search(&q, 0, 60).unwrap();
                 assert_eq!(p.total, Some(1));
                 assert_eq!(p.items[0].post.id, "booru-xbooru-1");
-                assert!(p.items[0].post.tags.iter().any(|t| t == crate::boorus::HASH_MISMATCH_TAG));
+                assert!(p.items[0].post.tags.iter().any(|t| t == "argonaut:booru md5 mismatch"));
+                assert!(!p.items[0].post.tags.iter().any(|t| t == "stashddl:booru md5 mismatch"));
             }
             drop(held);
         }
