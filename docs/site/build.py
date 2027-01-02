@@ -39,7 +39,7 @@ def release_tag(release, prerelease):
 
 
 def release_card(release, prerelease):
-    channel = "Testing" if prerelease else "Stable"
+    channel = "Nightly" if prerelease else "Stable"
     tag = release_tag(release, prerelease)
     summary = ("Newer features before they reach stable." if prerelease else "Recommended for everyday use.")
     if not tag:
@@ -75,9 +75,9 @@ def build(root, output, stable, releases):
     shutil.copyfile(source / "argonaut-logo.webp", assets / "argonaut-logo.webp")
     shutil.copyfile(source / "site.css", output / "site.css")
     (output / ".nojekyll").touch()
-    testing = next((release for release in releases if release_tag(release, True)), None)
+    nightly = next((release for release in releases if release_tag(release, True)), None)
     markup = (source / "index.html").read_text().replace(
-        "<!-- RELEASE_CARDS -->", release_card(stable, False) + release_card(testing, True))
+        "<!-- RELEASE_CARDS -->", release_card(stable, False) + release_card(nightly, True))
     # Home is part of the refreshed, public-safe demo set. Do not show older
     # README screenshots on branches that have not added that set.
     screenshot_source = root / "docs/screenshots"

@@ -642,7 +642,7 @@ Settings → Updates) and shows **Install & restart** in the sidebar when there'
 - Installed Windows builds, macOS and the AppImage update through Tauri's signed updater.
 - The portable Windows build downloads the new signed `…-portable.exe`, checks its signature, swaps
   itself in place and restarts. Your `Argonaut-data` folder is untouched. Testing 0.2.554 is the
-  transition release for the new Argonaut asset names. Older portable Testing clients that skip
+  transition release for the new Argonaut asset names. Older portable Testing (now Nightly) clients that skip
   it must close the app and replace only `TheArgonaut.exe` from the new portable ZIP once.
   Stable retains its compatibility alias until its own transition release.
 - `.deb` and `.rpm` installs link to the release page instead.

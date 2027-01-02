@@ -50,7 +50,7 @@ export function ChangelogOverlay({
   const install = useInstallUpdate();
   const pending = usePendingUpdates().length > 0;
   const manual = settings.data?.autoInstallUpdates === false &&
-    channel.isSuccess && (!channel.data || channel.data === "testing");
+    channel.isSuccess && (!channel.data || ["nightly", "testing"].includes(channel.data));
   const [onlyNew, setOnlyNew] = useState(onlyNewAtStart);
   useEffect(() => {
     const key = (e: KeyboardEvent) => e.key === "Escape" && onClose();
@@ -58,9 +58,9 @@ export function ChangelogOverlay({
     return () => window.removeEventListener("keydown", key);
   }, [onClose]);
 
-  const testing = settings.data?.updateChannel === "testing";
-  // Testing builds are listed on the testing channel (and the one running).
-  const all: Release[] = (q.data?.pages.flat() ?? []).filter((r) => testing || !r.prerelease || r.version === current);
+  const nightly = ["nightly", "testing"].includes(settings.data?.updateChannel ?? "");
+  // Nightly builds are listed on the Nightly channel (and the one running).
+  const all: Release[] = (q.data?.pages.flat() ?? []).filter((r) => nightly || !r.prerelease || r.version === current);
   const newer = current ? all.filter((r) => cmp(r.version, current) > 0).length : 0;
   const shown = onlyNew && current ? all.filter((r) => cmp(r.version, current) >= 0) : all;
 
@@ -110,7 +110,7 @@ export function ChangelogOverlay({
                 <div className="row gap wrap">
                   <b>v{r.version}</b>
                   {r.prerelease ? (
-                    <span className="badge channel-testing" title="A testing build (from feature/testing)">testing</span>
+                    <span className="badge channel-nightly" title="A Nightly prerelease">Nightly</span>
                   ) : (
                     <span className="badge channel-stable" title="A release (from main): on both channels">stable</span>
                   )}

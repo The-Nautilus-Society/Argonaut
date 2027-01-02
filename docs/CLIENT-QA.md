@@ -1,6 +1,6 @@
 # Native Linux client QA without personal data
 
-For #163 and #183 use a released Testing AppImage, Python 3, FFmpeg,
+For #163 and #183 use a released Nightly AppImage, Python 3, FFmpeg,
 and a private X display (Xvfb works). Verify the AppImage against the GitHub
 release's SHA-256 digest before running it. From the repository root:
 

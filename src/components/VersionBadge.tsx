@@ -58,10 +58,10 @@ export function VersionBadge() {
       {channel.data && (
         <span
           className="version-channel"
-          title={channel.data === "testing" ? "A testing build: it updates on the channel set in Settings → Updates" : "A test build: it never updates itself"}
+          title={["nightly", "testing"].includes(channel.data) ? "A Nightly build: it updates on the channel set in Settings → Updates" : "A test build: it never updates itself"}
         >
           {" "}
-          {channel.data === "testing" ? "testing" : `${channel.data} test`}
+          {["nightly", "testing"].includes(channel.data) ? "Nightly" : `${channel.data} test`}
         </span>
       )}
     </button>

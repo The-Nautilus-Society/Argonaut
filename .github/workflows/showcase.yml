@@ -17,7 +17,7 @@ on:
   workflow_run:
     workflows: [Build]
     types: [completed]
-    branches: [main, feature/testing]
+    branches: [main, nightly, feature/testing]
 
 permissions:
   contents: read

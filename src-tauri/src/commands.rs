@@ -1815,7 +1815,7 @@ pub async fn build_status(
     core: S<'_>,
 ) -> Result<crate::ci::BuildStatus> {
     let current = app.package_info().version.to_string();
-    let testing = core.settings().update_channel == "testing";
+    let testing = crate::settings::is_nightly_channel(&core.settings().update_channel);
     Ok(crate::ci::status(&core.http, &current, testing).await)
 }
 
@@ -1869,7 +1869,7 @@ pub async fn check_update(
     app: tauri::AppHandle<crate::core::Rt>,
     core: S<'_>,
 ) -> Result<crate::updates::UpdateInfo> {
-    let testing = core.settings().update_channel == "testing";
+    let testing = crate::settings::is_nightly_channel(&core.settings().update_channel);
     crate::updates::check(&app, &core.http, core.dirs.portable, testing, &core.dirs.data).await
 }
 

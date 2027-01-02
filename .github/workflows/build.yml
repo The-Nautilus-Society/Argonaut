@@ -10,14 +10,13 @@ name: Build
 # Without it, releases are still published, just without update data.
 on:
   push:
-    # feature/testing is the testing channel: each push is a pre-release
-    # (same version numbering as main), and the fixed pre-release `testing`
-    # holds the latest.json that apps on the testing channel read. Releases
-    # from main update that feed too, so testers get them as well.
+    # Nightly (formerly feature/testing) publishes numbered pre-releases.
+    # The fixed nightly and legacy testing releases receive identical signed
+    # updater manifests, including releases from main.
     # Other feature/* branches make test builds: workflow artifacts only
     # (kept 30 days), no release, and the app never updates itself
     # (ARGONAUT_CHANNEL).
-    branches: [main, "feature/**"]
+    branches: [main, nightly, "feature/**"]
     # Documentation-only pushes don't make a release, nor does a new
     # linked-accounts mapping on its own: it ships with the next release
     # (or run this workflow by hand). Neither do the gallery-dl sync's
@@ -64,19 +63,27 @@ jobs:
         shell: bash
         run: |
           base=$(jq -r .version src-tauri/tauri.conf.json)
+          source scripts/release-channel.sh
+          duplicate=false
+          if is_nightly_ref "$GITHUB_REF" && [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
+            if already_published_sha "$GITHUB_SHA"; then
+              duplicate=true
+            else
+              status=$?
+              if [[ "$status" != "1" ]]; then exit "$status"; fi
+            fi
+          fi
           if [[ "$GITHUB_REF" == "refs/heads/main" && "$GITHUB_EVENT_NAME" != "pull_request" ]]; then
             echo "version=${base%.*}.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
             echo "release=true" >> "$GITHUB_OUTPUT"
             echo "prerelease=false" >> "$GITHUB_OUTPUT"
-          elif [[ "$GITHUB_REF" == "refs/heads/feature/testing" && "$GITHUB_EVENT_NAME" == "push" ]] \
-            && [[ "$(git ls-remote origin refs/heads/main | cut -f1)" == "$GITHUB_SHA" ]]; then
-            # feature/testing brought level with main (a sync after a
-            # release): main's release already updated the testing feed, so
-            # no second build. (Run the workflow by hand to build it anyway.)
+          elif [[ "$duplicate" == "true" ]]; then
+            # Main sync or branch rename: the commit already has its release.
+            # A manual workflow dispatch can still build it explicitly.
             echo "version=$base" >> "$GITHUB_OUTPUT"
             echo "release=false" >> "$GITHUB_OUTPUT"
             echo "skip=true" >> "$GITHUB_OUTPUT"
-          elif [[ "$GITHUB_REF" == "refs/heads/feature/testing" && "$GITHUB_EVENT_NAME" != "pull_request" ]]; then
+          elif is_nightly_ref "$GITHUB_REF" && [[ "$GITHUB_EVENT_NAME" != "pull_request" ]]; then
             # (Also when run by hand, e.g. after a push the paths filter skipped.)
             # The run number is shared with main, so versions never collide.
             echo "version=${base%.*}.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
@@ -183,7 +190,7 @@ jobs:
           mkdir dist
           find artifacts -type f -exec mv {} dist/ \;
           # Compare with an older published version, not a newer build that
-          # may already exist when this job is re-run. Stable never uses testing as its base.
+          # may already exist when this job is re-run. Stable never uses Nightly as its base.
           channel_args=()
           if [ "$PRERELEASE" != "true" ]; then channel_args+=(--exclude-pre-releases); fi
           PREV=$(gh release list -R "$GITHUB_REPOSITORY" "${channel_args[@]}" --limit 100 --json tagName |
@@ -235,7 +242,7 @@ jobs:
           else
             git push origin "HEAD:refs/tags/v${VERSION}"
             if [ "$PRERELEASE" = "true" ]; then
-              KIND="--prerelease --latest=false"; TITLE="The Argonaut v${VERSION} (testing)"
+              KIND="--prerelease --latest=false"; TITLE="The Argonaut v${VERSION} (Nightly)"
             else
               KIND="--latest"; TITLE="The Argonaut v${VERSION}"
             fi
@@ -256,33 +263,19 @@ jobs:
             fi
           fi
 
-      # The testing channel's feed: the pre-release `testing` holds one
-      # latest.json, the newest of testing builds and releases.
-      - name: Update the testing channel's feed
+      # Both aliases must have the same signed update data, including old clients.
+      - name: Update the Nightly and legacy Testing feeds
         if: ${{ hashFiles('dist/latest.json') != '' }}
         shell: bash
-        run: |
-          set -euo pipefail
-          if ! gh release view testing -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-            gh release create testing -R "$GITHUB_REPOSITORY" --prerelease --latest=false \
-              --target "$GITHUB_SHA" --title "Testing channel" \
-              --notes "Update data for apps on the testing channel (Settings → Updates). Not a release: the builds are the pre-releases below."
-          fi
-          FEED=$(gh release download testing -R "$GITHUB_REPOSITORY" -p latest.json -O - 2>/dev/null | jq -r '.version // ""' || true)
-          # Only move forward (a release can finish after a newer testing build).
-          if [ -n "$FEED" ] && [ "${FEED##*.}" -ge "${VERSION##*.}" ]; then
-            echo "The testing feed has v$FEED already"
-          else
-            gh release upload testing -R "$GITHUB_REPOSITORY" --clobber dist/latest.json
-          fi
+        run: bash scripts/publish-nightly-feeds.sh dist/latest.json
 
-      # Keep the 10 newest testing builds.
-      - name: Remove old testing builds
+      # Keep the 10 newest numbered Nightly builds.
+      - name: Remove old Nightly builds
         if: ${{ env.PRERELEASE == 'true' }}
         shell: bash
         run: |
           gh release list -R "$GITHUB_REPOSITORY" --limit 200 --json tagName,isPrerelease,createdAt \
-            --jq '[.[] | select(.isPrerelease and .tagName != "testing")] | sort_by(.createdAt) | reverse | .[10:] | .[].tagName' |
+            --jq '[.[] | select(.isPrerelease and (.tagName | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$")))] | sort_by(.tagName | ltrimstr("v") | split(".") | map(tonumber)) | reverse | .[10:] | .[].tagName' |
           while read -r tag; do
             gh release delete "$tag" -R "$GITHUB_REPOSITORY" -y --cleanup-tag || true
           done
@@ -291,7 +284,7 @@ jobs:
     name: Add macOS to release
     needs: [version, release, macos-release]
     # Retries can supply a rebuilt artifact or repair an existing version's
-    # testing manifest, so only suppress the duplicate upload on the first run.
+    # Nightly manifests, so only suppress the duplicate upload on the first run.
     if: ${{ needs.version.outputs.release == 'true' && (github.run_attempt != '1' || needs.release.outputs.macos_published != 'true') }}
     runs-on: ubuntu-latest
     concurrency:
@@ -334,12 +327,9 @@ jobs:
               cp mac/latest.json latest.json
             fi
             gh release upload "$tag" -R "$GITHUB_REPOSITORY" --clobber latest.json
-            # Only replace the shared feed if it still points at this exact
-            # version. Never advertise the older Mac package as a newer version.
-            FEED=$(gh release download testing -R "$GITHUB_REPOSITORY" -p latest.json -O - 2>/dev/null | jq -r '.version // ""' || true)
-            if [ "$FEED" = "$VERSION" ]; then
-              gh release upload testing -R "$GITHUB_REPOSITORY" --clobber latest.json
-            fi
+            # The same guarded dual-feed publisher keeps newer versions and
+            # propagates the attached Mac entries to both compatibility URLs.
+            bash scripts/publish-nightly-feeds.sh latest.json
           else
             status=$?
             [ "$status" -eq 2 ] || exit "$status"

@@ -871,6 +871,7 @@ mod github_metadata_tests {
             "https://api.github.com.example.com/repos/other/project",
             "http://api.github.com/repos/The-Nautilus-Society/Argonaut/releases",
             "https://github.com/The-Nautilus-Society/Argonaut/releases/download/testing/latest.json",
+            "https://github.com/The-Nautilus-Society/Argonaut/releases/download/nightly/latest.json",
             "https://api.github.com/user",
         ] {
             assert!(http.github_metadata(url).build().unwrap().headers().get(AUTHORIZATION).is_none());

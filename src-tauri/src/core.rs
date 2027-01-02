@@ -785,9 +785,8 @@ impl Core {
             crate::proxy::apply(reqwest::Client::builder(), &s.proxy)?.build()?;
         }
         s.hydrus.normalize();
-        if s.update_channel != "stable" && s.update_channel != "testing" {
-            s.update_channel = self.settings().update_channel;
-        }
+        s.update_channel = crate::settings::normalized_update_channel(&s.update_channel)
+            .map(str::to_owned).unwrap_or_else(|| self.settings().update_channel);
         s.update_backups_keep = s.update_backups_keep.clamp(1, 50);
         s.boorus.booru_org = {
             let mut names: Vec<String> = Vec::new();

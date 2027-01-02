@@ -138,8 +138,8 @@ pub struct Settings {
     /// Install a new release by itself as soon as it's published (after
     /// running downloads finish), e.g. while away from the computer.
     pub auto_install_updates: bool,
-    /// "stable" (releases) or "testing" (test builds of feature/testing, and
-    /// releases). Testing is opt-in, even on a testing build.
+    /// "stable" (releases) or "nightly" (Nightly builds and releases).
+    /// Nightly is opt-in, even on a Nightly build. Legacy "testing" migrates.
     pub update_channel: String,
     /// Back up the database before installing an update.
     pub update_backups: bool,
@@ -396,6 +396,19 @@ impl Default for Settings {
     }
 }
 
+/// Accept the former saved channel value from older clients and fixtures.
+pub(crate) fn normalized_update_channel(channel: &str) -> Option<&'static str> {
+    match channel {
+        "stable" => Some("stable"),
+        "nightly" | "testing" => Some("nightly"),
+        _ => None,
+    }
+}
+
+pub(crate) fn is_nightly_channel(channel: &str) -> bool {
+    normalized_update_channel(channel) == Some("nightly")
+}
+
 impl Settings {
     /// All sites in the user's chosen order.
     pub fn ordered_sites(&self) -> Vec<crate::sites::SiteId> {
@@ -496,9 +509,19 @@ impl Settings {
         s.hydrus.normalize();
         s.hydrus.load_access_keys(db);
         s.update_backups_keep = s.update_backups_keep.clamp(1, 50);
-        if s.update_channel != "stable" && s.update_channel != "testing" {
-            s.update_channel = "stable".into();
+        if s.update_channel == "testing" {
+            // Change only this field in the saved JSON, not unrelated
+            // preferences, unknown fields or legacy credential records.
+            if let Some(raw) = db.get_setting(KEY)? {
+                if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    if value["updateChannel"] == "testing" {
+                        value["updateChannel"] = "nightly".into();
+                        db.set_setting(KEY, &serde_json::to_string(&value)?)?;
+                    }
+                }
+            }
         }
+        s.update_channel = normalized_update_channel(&s.update_channel).unwrap_or("stable").into();
         s.load_booru_keys(db);
         s.proxy.restore_password(db);
         // Upgrade the previously shared default once. Explicit custom/site
@@ -721,6 +744,25 @@ mod tests {
         let detached = db.get_setting(&format!("credential_vault.booru_legacy.{identity}")).unwrap().unwrap();
         assert_eq!(serde_json::from_str::<(String, String, String)>(&detached).unwrap(),
             ("danbooru".into(), "old-user".into(), LEGACY.into()));
+    }
+
+    #[test]
+    fn legacy_testing_channel_migrates_to_nightly_without_touching_other_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("settings.db")).unwrap();
+        db.set_setting(KEY, r#"{"downloadRoot":"/fixture","updateChannel":"testing","futureField":{"kept":true}}"#).unwrap();
+        let s = Settings::load(&db, "/fallback").unwrap();
+        assert_eq!(s.update_channel, "nightly");
+        let saved: serde_json::Value = serde_json::from_str(&db.get_setting(KEY).unwrap().unwrap()).unwrap();
+        assert_eq!(saved["updateChannel"], "nightly");
+        assert_eq!(saved["futureField"]["kept"], true);
+        assert_eq!(saved["downloadRoot"], "/fixture");
+        assert_eq!(Settings::load(&db, "/fallback").unwrap().update_channel, "nightly");
+        assert!(is_nightly_channel("testing") && is_nightly_channel("nightly"));
+        assert!(!is_nightly_channel("stable"));
+        assert_eq!(normalized_update_channel("future"), None);
+        db.set_setting(KEY, r#"{"updateChannel":"stable"}"#).unwrap();
+        assert_eq!(Settings::load(&db, "/fallback").unwrap().update_channel, "stable");
     }
 
     #[test]

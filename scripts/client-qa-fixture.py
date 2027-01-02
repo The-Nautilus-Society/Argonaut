@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Disposable Linux Testing client data for #163/#183 (no accounts needed)."""
+"""Disposable Linux Nightly client data for #163/#183 (no accounts needed)."""
 import argparse
 import hashlib
 import json
@@ -56,7 +56,7 @@ def setup(package, layout):
         db.execute("INSERT INTO settings VALUES ('app', ?)", (json.dumps({
             "downloadRoot": "Downloads", "writeMetadata": False,
             "autoCheckUpdates": False, "mapLinkedAccounts": False,
-            "scanCreatorLinks": False, "shareDownloadLoad": False, "updateChannel": "testing",
+            "scanCreatorLinks": False, "shareDownloadLoad": False, "updateChannel": "nightly",
         }),))
     (root / ".client-qa-fixture").write_text(str(root))
     print(root)

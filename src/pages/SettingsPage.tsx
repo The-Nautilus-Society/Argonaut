@@ -1013,14 +1013,14 @@ export function SettingsPage() {
               </p>
               <label>
                 Update channel
-                <select value={s.updateChannel} onChange={(e) => set("updateChannel", e.target.value)}>
+                <select value={s.updateChannel === "testing" ? "nightly" : s.updateChannel} onChange={(e) => set("updateChannel", e.target.value)}>
                   <option value="stable">Stable: releases</option>
-                  <option value="testing">Testing: test builds, and releases</option>
+                  <option value="nightly">Nightly: prereleases and stable releases</option>
                 </select>
               </label>
               <p className="muted small">
-                Testing gets new things to try before they're released, and may have problems. Going back to Stable offers
-                the newest release, also when it's older than the test build you have. Your database is backed up before
+                Nightly gets new features before Stable and may have problems. Going back to Stable offers
+                the newest release, also when it's older than the Nightly build you have. Your database is backed up before
                 each update, so you can go back to how it was.
               </p>
             </section>

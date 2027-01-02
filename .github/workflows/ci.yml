@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, feature/testing]
+    branches: [main, nightly, feature/testing]
   pull_request:
 
 concurrency:
@@ -41,7 +41,13 @@ jobs:
           workspaces: src-tauri -> target
       - run: npm ci
       - run: npm run build
-      - run: node --test scripts/release-names.test.mjs
+      - run: node --test scripts/release-names.test.mjs scripts/nightly-migration.test.mjs
+      - name: Verify legacy channel migration
+        working-directory: src-tauri
+        run: |
+          cargo test --locked legacy_testing_channel_migrates_to_nightly
+          cargo test --locked nightly_build_and_feed_compatibility
+          cargo test --locked nightly_build_tracker_includes_legacy_branch
       - run: node --experimental-strip-types --test scripts/linked-overlap.test.mjs scripts/file-search.test.mjs
       - name: Install pinned 7-Zip CLI for RAR fixtures
         run: |

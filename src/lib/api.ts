@@ -660,7 +660,7 @@ export interface Release {
   /** Unix seconds. */
   published: number;
   notes: string;
-  /** A testing build (listed on the testing channel only). */
+  /** A Nightly build (listed on the Nightly channel only). */
   prerelease: boolean;
   installable: boolean;
 }
@@ -1034,7 +1034,7 @@ export interface Settings {
   baseUrls: Record<string, string>;
   autoCheckUpdates: boolean;
   autoInstallUpdates: boolean;
-  /** "stable" or "testing". */
+  /** "stable" or "nightly" (legacy "testing" accepted). */
   updateChannel: string;
   /** Back up the database before installing an update. */
   updateBackups: boolean;
@@ -1766,9 +1766,9 @@ export interface BuildStatus {
 
 export interface UpdateInfo {
   currentVersion: string;
-  /** Set on test builds (from a feature branch other than feature/testing), which never update. */
+  /** Set on test builds (from a feature branch other than nightly / legacy feature/testing), which never update. */
   channel: string | null;
-  /** The offered version is older (back from a testing build to stable). */
+  /** The offered version is older (back from a Nightly build to stable). */
   downgrade: boolean;
   available: boolean;
   version: string | null;

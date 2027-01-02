@@ -79,9 +79,9 @@ pub enum UpdateKind {
 pub struct UpdateInfo {
     pub current_version: String,
     /// Set on test builds (from a feature branch other than
-    /// feature/testing), which never update.
+    /// nightly or its former branch feature/testing), which never update.
     pub channel: Option<String>,
-    /// The offered version is older: going back from a testing build to the
+    /// The offered version is older: going back from a Nightly build to the
     /// stable channel.
     pub downgrade: bool,
     pub available: bool,
@@ -117,46 +117,57 @@ pub const CHANNEL: Option<&str> = match option_env!("ARGONAUT_CHANNEL") {
     None => option_env!("STASHDDL_CHANNEL"), // compatibility with old build tooling
 };
 
-pub fn channel() -> Option<&'static str> {
-    CHANNEL.map(|c| c.strip_prefix("feature/").unwrap_or(c)).filter(|c| !c.is_empty())
+fn normalize_build_channel(channel: Option<&str>) -> Option<&str> {
+    channel.map(|c| match c.strip_prefix("feature/").unwrap_or(c) {
+        "testing" | "nightly" => "nightly",
+        other => other,
+    }).filter(|c| !c.is_empty())
 }
 
-/// A build from feature/testing: it updates on the testing channel.
+pub fn channel() -> Option<&'static str> {
+    normalize_build_channel(CHANNEL)
+}
+
+/// Nightly builds (including legacy feature/testing) can update normally.
 pub fn is_testing_build() -> bool {
-    channel() == Some("testing")
+    channel() == Some("nightly")
 }
 
 /// A test build of another feature branch, which never updates.
 fn blocked_channel() -> Option<&'static str> {
-    channel().filter(|c| *c != "testing")
+    channel().filter(|c| *c != "nightly")
 }
 
-/// Where each channel's latest.json is: stable reads the newest release,
-/// testing the fixed pre-release `testing` (testing builds and releases).
-fn feed(testing: bool) -> String {
-    if testing {
-        format!("https://github.com/{REPO}/releases/download/testing/latest.json")
+/// Nightly has its own fixed pre-release feed; the former Testing URL is
+/// kept as a compatibility alias. Stable still reads only the newest release.
+fn feeds(nightly: bool) -> Vec<String> {
+    if nightly {
+        vec![
+            format!("https://github.com/{REPO}/releases/download/nightly/latest.json"),
+            format!("https://github.com/{REPO}/releases/download/testing/latest.json"),
+        ]
     } else {
-        format!("https://github.com/{REPO}/releases/latest/download/latest.json")
+        vec![format!("https://github.com/{REPO}/releases/latest/download/latest.json")]
     }
 }
 
 /// Is `remote` an update from `current`? Newer, or on the stable channel
-/// while running a testing build, any other version (the way back).
+/// while running a Nightly build, any other version (the way back).
 fn offered(current: &semver::Version, remote: &semver::Version, testing: bool, testing_build: bool) -> bool {
     remote > current || (!testing && testing_build && remote != current)
 }
 
 fn updater(app: &AppHandle<Rt>, testing: bool, selected: Option<semver::Version>) -> Result<tauri_plugin_updater::UpdaterBuilder> {
-    let endpoint = match &selected {
-        Some(v) => format!("https://github.com/{REPO}/releases/download/v{v}/latest.json"),
-        None => feed(testing),
+    let endpoints = match &selected {
+        Some(v) => vec![format!("https://github.com/{REPO}/releases/download/v{v}/latest.json")],
+        None => feeds(testing),
     };
-    let url = tauri::Url::parse(&endpoint).map_err(|e| Error::other(e.to_string()))?;
+    let urls = endpoints.iter().map(|url| tauri::Url::parse(url))
+        .collect::<std::result::Result<Vec<_>, _>>().map_err(|e| Error::other(e.to_string()))?;
     let testing_build = is_testing_build();
     app.updater_builder()
         .with_proxy_of(app)?
-        .endpoints(vec![url])
+        .endpoints(urls)
         // A fresh copy of the feed, not one a proxy or CDN kept.
         .and_then(|b| b.header("Cache-Control", "no-cache"))
         .and_then(|b| b.header("Pragma", "no-cache"))
@@ -203,12 +214,12 @@ pub async fn check(app: &AppHandle<Rt>, http: &crate::http::Http, portable: bool
         .build()
         .map_err(|e| Error::other(e.to_string()))?;
     let update = network.run(updater.check()).await?.map_err(|e| {
-        log::warn!("update check ({}): {e}", if testing { "testing" } else { "stable" });
+        log::warn!("update check ({}): {e}", if testing { "nightly" } else { "stable" });
         check_error(e)
     })?;
     log::info!(
         "update check ({}): v{current} running, {}",
-        if testing { "testing" } else { "stable" },
+        if testing { "nightly" } else { "stable" },
         update.as_ref().map(|u| format!("v{} offered", u.version)).unwrap_or_else(|| "nothing newer".into())
     );
     let kind = kind(portable);
@@ -285,7 +296,7 @@ async fn install_inner(app: &AppHandle<Rt>, core: &Arc<Core>, selected: Option<s
     // installer window, and the app comes back hidden in the tray.
     let quiet = !crate::tray::in_use(app);
     let settings = core.settings();
-    let testing = settings.update_channel == "testing";
+    let testing = crate::settings::is_nightly_channel(&settings.update_channel);
     let mut network = core.http.network.enter()?;
     if let Some(v) = &selected {
         if settings.auto_install_updates {
@@ -944,7 +955,7 @@ pub struct Release {
     /// Unix seconds.
     pub published: i64,
     pub notes: String,
-    /// A testing build (shown on the testing channel only).
+    /// A Nightly build (shown on the Nightly channel only).
     pub prerelease: bool,
     pub installable: bool,
 }
@@ -1019,7 +1030,7 @@ pub async fn changelog(http: &crate::http::Http, page: u32, portable: bool) -> R
         .flatten()
         .filter(|r| r["draft"] != true)
         .filter_map(|r| {
-            let tag = r["tag_name"].as_str().filter(|t| *t != "testing")?;
+            let tag = r["tag_name"].as_str().filter(|t| !matches!(*t, "testing" | "nightly"))?;
             let published = r["published_at"]
                 .as_str()
                 .and_then(|d| chrono::DateTime::parse_from_rfc3339(d).ok())
@@ -1042,6 +1053,21 @@ pub async fn changelog(http: &crate::http::Http, page: u32, portable: bool) -> R
 
 #[cfg(test)]
 mod channel_tests {
+    #[test]
+    fn nightly_build_and_feed_compatibility() {
+        for channel in ["testing", "feature/testing", "nightly"] {
+            assert_eq!(super::normalize_build_channel(Some(channel)), Some("nightly"));
+        }
+        assert_eq!(super::normalize_build_channel(Some("feature/other")), Some("other"));
+        assert_eq!(super::normalize_build_channel(None), None);
+        assert_eq!(super::normalize_build_channel(Some("")), None);
+        assert_eq!(super::feeds(true), vec![
+            format!("https://github.com/{}/releases/download/nightly/latest.json", super::REPO),
+            format!("https://github.com/{}/releases/download/testing/latest.json", super::REPO),
+        ]);
+        assert_eq!(super::feeds(false), vec![format!("https://github.com/{}/releases/latest/download/latest.json", super::REPO)]);
+    }
+
     #[test]
     fn manual_selection_only_accepts_newer_numeric_releases() {
         let current = semver::Version::parse("0.2.356").unwrap();

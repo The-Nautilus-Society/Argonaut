@@ -24,7 +24,7 @@ jobs:
     runs-on: ${{ inputs.runner }}
     env:
       VERSION: ${{ inputs.version }}
-      ARGONAUT_CHANNEL: ${{ startsWith(github.ref, 'refs/heads/feature/') && github.ref_name || '' }}
+      ARGONAUT_CHANNEL: ${{ (github.ref == 'refs/heads/nightly' || github.ref == 'refs/heads/feature/testing') && 'nightly' || (startsWith(github.ref, 'refs/heads/feature/') && github.ref_name || '') }}
       TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
       TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
     steps:

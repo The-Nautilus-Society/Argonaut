@@ -82,7 +82,7 @@ struct Cache {
     jobs: BTreeMap<(u64, u64), JobDetails>,
     /// Don't ask again before this (unix seconds), e.g. after a rate limit.
     not_before: i64,
-    /// The list is for the testing channel (main and feature/testing).
+    /// The list is for Nightly (main, nightly and legacy feature/testing).
     testing: bool,
 }
 
@@ -106,11 +106,12 @@ fn parse_runs(v: &Value, major_minor: &str, testing: bool) -> Vec<BuildRun> {
         .as_array()
         .map(|a| {
             a.iter()
-                // Release builds only: pushes to main (and on the testing
-                // channel, to feature/testing).
+                // Release builds only: pushes to main and on the Nightly
+                // channel, pushes to either branch name during migration.
                 .filter(|r| {
                     r["event"] == "push"
-                        && (r["head_branch"] == "main" || (testing && r["head_branch"] == "feature/testing"))
+                        && (r["head_branch"] == "main" || (testing &&
+                            matches!(r["head_branch"].as_str(), Some("nightly" | "feature/testing"))))
                 })
                 .filter_map(|r| {
                     let number = r["run_number"].as_u64()?;
@@ -440,6 +441,19 @@ mod tests {
             id: number,
             attempt: 1,
         }
+    }
+
+    #[test]
+    fn nightly_build_tracker_includes_legacy_branch_but_stable_does_not() {
+        let body = serde_json::json!({"workflow_runs": [
+            {"event":"push","head_branch":"main","run_number":1},
+            {"event":"push","head_branch":"feature/testing","run_number":2},
+            {"event":"push","head_branch":"nightly","run_number":3},
+            {"event":"push","head_branch":"feature/other","run_number":4},
+            {"event":"pull_request","head_branch":"nightly","run_number":5}
+        ]});
+        assert_eq!(parse_runs(&body, "0.2", true).iter().map(|r| r.number).collect::<Vec<_>>(), [1,2,3]);
+        assert_eq!(parse_runs(&body, "0.2", false).iter().map(|r| r.number).collect::<Vec<_>>(), [1]);
     }
 
     #[test]

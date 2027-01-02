@@ -98,7 +98,7 @@ pub(crate) fn stage(
         signature: signature.to_owned(),
         bytes: bytes.len() as u64,
         kind,
-        testing: settings.update_channel == "testing",
+        testing: crate::settings::is_nightly_channel(&settings.update_channel),
         quiet,
         force: core.update_gate.force.load(SeqCst),
         sanitize: settings.update_backups_sanitize,
