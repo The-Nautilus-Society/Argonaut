@@ -21,35 +21,63 @@ use serde::Serialize;
 
 use crate::core::Core;
 use crate::error::Result;
-use crate::hydrus::{Api, HydrusClient};
+use crate::hydrus::{Api, FileState, HydrusClient};
 
 /// Files a folder may still hold and count as empty: link files The Argonaut
 /// writes, and the post's metadata.
 const LEFTOVER_EXTS: &[&str] = &["url", "webloc", "desktop"];
 /// Files per lookup.
 const CHUNK: usize = 100;
+const BUSY_FILES: usize = 50;
+const BUSY_ROWS: usize = 5000;
 
 #[derive(Debug, Clone)]
 struct Candidate {
     dest: String,
     sha: String,
     size: i64,
-    post_id: String,
-    service: String,
     clients: Vec<String>,
 }
 
-/// id, site, service, creator id, post id, dest, sha256, size
-type LibRow = (
-    i64,
-    String,
-    String,
-    String,
-    String,
-    String,
-    String,
-    Option<i64>,
-);
+type Posts = BTreeSet<(String, String)>;
+
+// All active library references to one physical pathname must be safe to
+// remove, not just whichever deduplicated alias finished sending first.
+fn alias_targets(
+    conn: &r2d2_sqlite::rusqlite::Connection,
+    resolver: &crate::hydrus_push::Targets,
+    dest: &str,
+    sha: &str,
+) -> Result<Option<(Vec<String>, Posts)>> {
+    let mut rows = conn.prepare_cached(&format!(
+        "SELECT id, site, service, creator_id, post_id, sha256, quality IS NULL
+         FROM library_files WHERE dest=?1 COLLATE {} AND missing_at IS NULL",
+        crate::download::PATH_COLLATION,
+    ))?;
+    let mut synced = conn.prepare_cached(
+        "SELECT 1 FROM hydrus_sync s JOIN hydrus_files f ON f.client_id=s.client_id
+         WHERE s.library_id=?1 AND s.client_id=?2 AND s.state='done'
+           AND f.sha256=?3 AND f.state='present'",
+    )?;
+    let mut aliases = rows.query([dest])?;
+    let mut clients = BTreeSet::new();
+    let mut posts = BTreeSet::new();
+    while let Some(row) = aliases.next()? {
+        let (id, site, service, creator, post, expected, original): (i64, String, String, String, String, Option<String>, bool) =
+            (row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?);
+        if !original || !expected.as_deref().is_some_and(|h| h.eq_ignore_ascii_case(sha)) {
+            return Ok(None);
+        }
+        let targets = resolver.clients(&site, &service, &creator, &post);
+        if targets.is_empty() { return Ok(None); }
+        for client in targets {
+            if !synced.exists(params![id, client.id, sha])? { return Ok(None); }
+            clients.insert(client.id);
+        }
+        posts.insert((service, post));
+    }
+    Ok((!clients.is_empty()).then(|| (clients.into_iter().collect(), posts)))
+}
 
 /// What a clean-up would remove (the dry run).
 #[derive(Debug, Default, Clone, Serialize)]
@@ -74,6 +102,10 @@ pub struct CleanupResult {
     /// Not deleted: Hydrus didn't confirm it, or the file changed.
     pub kept: i64,
     pub failed: i64,
+    /// Distinct destination client/hash pairs checked during this run.
+    pub destination_verified: i64,
+    /// API membership confirmed, no local mapping available for a byte check.
+    pub destination_api_only: i64,
 }
 
 fn ext_of(name: &str) -> String {
@@ -86,81 +118,80 @@ fn ext_of(name: &str) -> String {
 
 /// Files that are sent and known to be in every target client, by what
 /// The Argonaut recorded (no Hydrus calls).
-fn candidates(core: &Core) -> Result<Vec<Candidate>> {
+fn candidates(core: &Core, cursor: Option<i64>) -> Result<(Vec<Candidate>, i64)> {
     let root = core.download_root();
-    let clients = core.settings().hydrus.clients;
-    // Never touch Hydrus's storage, wherever the download folder is.
-    let mut hydrus_dirs: Vec<PathBuf> = Vec::new();
-    for c in &clients {
-        if let Ok(map) = crate::hydrus_store::folder_map(core, &c.id) {
-            hydrus_dirs.extend(map.into_values().map(PathBuf::from));
-        }
-        hydrus_dirs.extend(c.storage_roots.iter().map(PathBuf::from));
-    }
+    let hydrus_dirs = hydrus_dirs(core);
     let resolver = crate::hydrus_push::Targets::load(core);
     let conn = core.db.conn()?;
-    let rows: Vec<LibRow> = {
-        let mut st = conn.prepare(
-            "SELECT id, site, service, creator_id, post_id, dest, sha256, size FROM library_files
-             WHERE quality IS NULL AND sha256 IS NOT NULL AND length(sha256) = 64",
-        )?;
-        let rows = st
-            .query_map([], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                    r.get(7)?,
-                ))
-            })?
-            .collect::<std::result::Result<_, _>>()?;
-        rows
-    };
-    let mut synced = conn.prepare_cached(
-        "SELECT 1 FROM hydrus_sync s JOIN hydrus_files f ON f.client_id = s.client_id
-         WHERE s.client_id = ?1 AND s.library_id = ?2 AND s.state = 'done'
-           AND f.sha256 = ?3 AND f.state = 'present'",
+    let mut st = conn.prepare(
+        "SELECT id, dest, sha256 FROM library_files
+         WHERE id>?1 AND missing_at IS NULL AND quality IS NULL AND sha256 IS NOT NULL AND length(sha256)=64
+         ORDER BY id",
     )?;
+    let mut rows = st.query([cursor.unwrap_or(0)])?;
+    let mut seen = HashSet::new();
     let mut out = Vec::new();
-    for (id, site, service, creator_id, post_id, dest, sha, size) in rows {
-        let sha = sha.to_ascii_lowercase();
-        if crate::hydrus_push::is_archive(&dest) {
-            continue;
+    let mut scanned = 0;
+    let mut last = 0;
+    loop {
+        if cursor.is_some() && (out.len() >= BUSY_FILES || scanned >= BUSY_ROWS) {
+            return Ok((out, last));
         }
+        let Some(row) = rows.next()? else { break; };
+        last = row.get(0)?;
+        scanned += 1;
+        let dest: String = row.get(1)?;
+        let sha: String = row.get::<_, String>(2)?.to_ascii_lowercase();
+        if !sha.bytes().all(|b| b.is_ascii_hexdigit()) || crate::hydrus_push::is_archive(&dest) { continue; }
+        let key = if crate::download::PATH_COLLATION == "NOCASE" { dest.to_ascii_lowercase() } else { dest.clone() };
+        if !seen.insert(key) { continue; }
         let path = Path::new(&dest);
-        if !path.starts_with(&root) || hydrus_dirs.iter().any(|d| path.starts_with(d)) {
-            continue;
-        }
-        let targets = resolver.clients(&site, &service, &creator_id, &post_id);
-        if targets.is_empty() {
-            continue;
-        }
-        let all = targets
-            .iter()
-            .all(|c| synced.exists(params![c.id, id, sha]).unwrap_or(false));
-        if !all {
-            continue;
-        }
-        let Ok(meta) = std::fs::metadata(path) else {
-            continue;
-        };
-        if !meta.is_file() {
-            continue;
-        }
-        out.push(Candidate {
-            dest,
-            sha,
-            size: size.unwrap_or(meta.len() as i64),
-            post_id,
-            service,
-            clients: targets.into_iter().map(|c| c.id).collect(),
-        });
+        if !path.starts_with(&root) || hydrus_dirs.iter().any(|d| path.starts_with(d)) { continue; }
+        let Some((clients, _)) = alias_targets(&conn, &resolver, &dest, &sha)? else { continue; };
+        if cursor.is_some() && clients.iter().any(|id| !core.hydrus.is_online(id)) { continue; }
+        let Ok(meta) = std::fs::symlink_metadata(path) else { continue; };
+        if !meta.is_file() { continue; }
+        out.push(Candidate { dest, sha, size: meta.len() as i64, clients });
     }
-    Ok(out)
+    Ok((out, 0))
+}
+
+fn hydrus_dirs(core: &Core) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for c in core.settings().hydrus.clients {
+        if let Ok(map) = crate::hydrus_store::folder_map(core, &c.id) {
+            dirs.extend(map.into_values().map(PathBuf::from));
+        }
+        dirs.extend(c.storage_roots.iter().map(PathBuf::from));
+    }
+    dirs
+}
+
+/// Canonicalize mapped storage parents once, even when Hydrus has 4096
+/// nested shards. Retain exact shard suffixes, not the entire parent drive.
+fn canonical_hydrus_dirs(core: &Core) -> Vec<PathBuf> {
+    let mut bases: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
+    let mut out = HashSet::new();
+    for c in core.settings().hydrus.clients {
+        for root in c.storage_roots.iter().map(PathBuf::from) {
+            if let Some(real) = bases.entry(root.clone()).or_insert_with(|| root.canonicalize().ok()) {
+                out.insert(real.clone());
+            }
+        }
+        if let Ok(map) = crate::hydrus_store::folder_map(core, &c.id) {
+            for dir in map.into_values().map(PathBuf::from) {
+                let Some(parent) = dir.parent() else { continue; };
+                let base = if dir.file_name().is_some_and(|name| name.len() == 1) {
+                    parent.parent().unwrap_or(parent)
+                } else { parent };
+                let Ok(suffix) = dir.strip_prefix(base) else { continue; };
+                if let Some(real) = bases.entry(base.to_owned()).or_insert_with(|| base.canonicalize().ok()) {
+                    out.insert(real.join(suffix));
+                }
+            }
+        }
+    }
+    out.into_iter().collect()
 }
 
 fn clients_by_id(core: &Core) -> HashMap<String, HydrusClient> {
@@ -174,7 +205,7 @@ fn clients_by_id(core: &Core) -> HashMap<String, HydrusClient> {
 
 /// The dry run: what a clean-up would remove now.
 pub fn preview(core: &Core) -> Result<CleanupPlan> {
-    let cands = candidates(core)?;
+    let (cands, _) = candidates(core, None)?;
     let by_id = clients_by_id(core);
     let mut plan = CleanupPlan::default();
     let mut posts = HashSet::new();
@@ -205,10 +236,22 @@ pub fn preview(core: &Core) -> Result<CleanupPlan> {
 /// every target client and re-hashing it. Files of clients that are
 /// offline wait for the next run.
 pub async fn run(core: &Arc<Core>) -> Result<CleanupResult> {
+    run_inner(core, false, None).await
+}
+
+pub(crate) async fn run_automatic(core: &Arc<Core>, busy_cursor: Option<&mut i64>) -> Result<CleanupResult> {
+    run_inner(core, true, busy_cursor).await
+}
+
+async fn run_inner(core: &Arc<Core>, automatic: bool, busy_cursor: Option<&mut i64>) -> Result<CleanupResult> {
+    let paused = || automatic && crate::hydrus_push::imports_paused(core).unwrap_or(true);
+    if paused() { return Ok(CleanupResult::default()); }
     let c2 = core.clone();
-    let cands = tokio::task::spawn_blocking(move || candidates(&c2))
+    let cursor = busy_cursor.as_deref().copied();
+    let (cands, next) = tokio::task::spawn_blocking(move || candidates(&c2, cursor))
         .await
         .map_err(|e| crate::error::Error::Other(e.to_string()))??;
+    if let Some(cursor) = busy_cursor { *cursor = next; }
     let mut out = CleanupResult::default();
     if cands.is_empty() {
         return Ok(out);
@@ -216,16 +259,17 @@ pub async fn run(core: &Arc<Core>) -> Result<CleanupResult> {
     let by_id = clients_by_id(core);
 
     // Ask each client about its files right now.
-    let mut per_client: HashMap<String, Vec<String>> = HashMap::new();
+    let mut per_client: HashMap<String, HashSet<String>> = HashMap::new();
     for c in &cands {
         for id in &c.clients {
             per_client
                 .entry(id.clone())
                 .or_default()
-                .push(c.sha.clone());
+                .insert(c.sha.clone());
         }
     }
-    let mut confirmed: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut confirmed: HashMap<String, HashMap<String, FileState>> = HashMap::new();
+    let mut apis = HashMap::new();
     for (id, hashes) in per_client {
         let Some(client) = by_id.get(&id) else {
             continue;
@@ -235,7 +279,9 @@ pub async fn run(core: &Arc<Core>) -> Result<CleanupResult> {
         }
         let Ok(api) = Api::for_core(core, client) else { continue };
         let set = confirmed.entry(id.clone()).or_default();
+        let hashes: Vec<_> = hashes.into_iter().collect();
         for chunk in hashes.chunks(CHUNK) {
+            if paused() { return Ok(out); }
             match api.file_states(chunk).await {
                 Ok(states) => {
                     let _ = crate::hydrus_push::record_states(core, &id, &states);
@@ -243,7 +289,7 @@ pub async fn run(core: &Arc<Core>) -> Result<CleanupResult> {
                         states
                             .into_iter()
                             .filter(|s| s.state == "present")
-                            .map(|s| s.hash),
+                            .map(|s| (s.hash.to_ascii_lowercase(), s)),
                     );
                 }
                 Err(e) => {
@@ -252,51 +298,139 @@ pub async fn run(core: &Arc<Core>) -> Result<CleanupResult> {
                 }
             }
         }
+        apis.insert(id, api);
     }
 
     let root = core.download_root();
-    let mut dirs: HashMap<PathBuf, BTreeSet<(String, String)>> = HashMap::new();
+    let excluded = hydrus_dirs(core);
+    let excluded_real = canonical_hydrus_dirs(core);
+    // Local clients with incomplete shard maps must not degrade to
+    // remote API-only deletion just because one shard was not learned.
+    let local_clients: HashSet<_> = by_id.values().filter(|client|
+        !client.storage_roots.is_empty() ||
+        crate::hydrus_store::folder_map(core, &client.id).map_or(true, |map| !map.is_empty())
+    ).map(|client| client.id.clone()).collect();
+    let mut dirs: HashMap<PathBuf, Posts> = HashMap::new();
+    // (passed, mapped byte verification) per client and SHA.
+    let mut verified: HashMap<(String, String), (bool, bool)> = HashMap::new();
     for c in cands {
-        let ok = c
-            .clients
-            .iter()
-            .all(|id| confirmed.get(id).is_some_and(|s| s.contains(&c.sha)));
-        if !ok {
-            out.kept += 1;
-            continue;
+        if paused() { break; }
+        // Verify each destination's actual mapped bytes just once per hash
+        // and client during this cleanup, including legacy "done" rows.
+        // Remote clients without any mapping retain the explicit API-only
+        // cleanup setting; a mapped but unavailable file does not qualify.
+        let mut ok = true;
+        for id in &c.clients {
+            if paused() { ok = false; break; }
+            let Some(state) = confirmed.get(id).and_then(|s| s.get(&c.sha)) else { ok = false; break; };
+            let key = (id.clone(), c.sha.clone());
+            let passed = if let Some((passed, _)) = verified.get(&key) {
+                *passed
+            } else {
+                let Some(api) = apis.get(id) else { ok = false; break; };
+                let Some(client) = by_id.get(id) else { ok = false; break; };
+                let proof = match crate::hydrus_push::verify_import_destination(core, api, client, &c.sha, Some(state)).await {
+                    Ok(note) if note == crate::hydrus_push::VERIFIED_IMPORT => {
+                        out.destination_verified += 1;
+                        (true, true)
+                    }
+                    Ok(_) if !local_clients.contains(id) => {
+                        out.destination_api_only += 1;
+                        (true, false)
+                    }
+                    Ok(_) => {
+                        log::warn!("clean-up: {} kept (Hydrus {} has local storage but this shard is unmapped)", c.dest, client.name);
+                        (false, false)
+                    }
+                    Err(e) => {
+                        log::warn!("clean-up: {} kept (Hydrus {}: {e})", c.dest, client.name);
+                        (false, false)
+                    }
+                };
+                verified.insert(key, proof);
+                proof.0
+            };
+            if !passed { ok = false; break; }
         }
-        // The file on disk must still be the one Hydrus has.
-        let dest = c.dest.clone();
-        let same = tokio::task::spawn_blocking(move || crate::download::sha256_of(Path::new(&dest)))
-            .await
-            .ok()
-            .and_then(|r| r.ok())
-            .is_some_and(|h| h == c.sha);
-        if !same {
-            log::warn!("clean-up: {} changed since it was sent, kept", c.dest);
-            out.kept += 1;
-            continue;
-        }
-        let removed = std::fs::remove_file(&c.dest);
-        if removed
-            .as_ref()
-            .map_or_else(|e| e.kind() == std::io::ErrorKind::NotFound, |_| true)
-        {
-            // Not in the download folder any more: the library counts it
-            // from Hydrus.
-            if let Ok(conn) = core.db.conn() {
-                let _ = conn.execute(
-                    "UPDATE library_files SET missing_at = ?2, checked_at = ?2 WHERE dest = ?1",
-                    r2d2_sqlite::rusqlite::params![c.dest, crate::db::now()],
-                );
+        if !ok { out.kept += 1; continue; }
+
+        // One actual shard per target hash, not every folder in the map:
+        // a mapped shard can itself be a junction. Its true location must
+        // never be treated as an Argonaut source.
+        let mut target_shards = Vec::new();
+        let mut shard_unavailable = false;
+        for id in &c.clients {
+            if let Some(shard) = crate::hydrus_store::mapped_shard(core, id, &c.sha)? {
+                match shard.canonicalize() {
+                    Ok(dir) => target_shards.push(dir),
+                    Err(_) => { shard_unavailable = true; break; }
+                }
             }
+        }
+        if shard_unavailable { out.kept += 1; continue; }
+
+        // Serialize the source hash and unlink of one pathname with
+        // finishing downloads; prioritize correctness on failing storage.
+        let _save = core.content_commit.lock().await;
+        let path = Path::new(&c.dest);
+        let current_root = core.download_root();
+        let canonical = path.canonicalize().ok();
+        if paused() || current_root != root || !crate::download::managed_file(&current_root, path)
+            || excluded.iter().any(|dir| path.starts_with(dir))
+            || canonical.as_ref().is_none_or(|real| excluded_real.iter().chain(&target_shards).any(|dir| real.starts_with(dir))) {
+            out.kept += 1;
+            continue;
+        }
+        let dest = c.dest.clone();
+        let sha = c.sha.clone();
+        let same = tokio::task::spawn_blocking(move || crate::library_verify::verify_path(Path::new(&dest), &current_root, &sha))
+            .await.ok() == Some(crate::library_verify::Outcome::Matched);
+        if paused() { break; }
+        if !same {
+            log::warn!("clean-up: {} changed or unreadable since it was sent, kept", c.dest);
+            out.kept += 1;
+            continue;
+        }
+
+        // Re-read all aliases and routes after the long API and hash work.
+        // A new target or pending alias is never covered by stale proof.
+        let resolver = crate::hydrus_push::Targets::load(core);
+        let mut conn = core.db.conn()?;
+        let tx = conn.write_transaction()?;
+        let Some((clients, posts)) = alias_targets(&tx, &resolver, &c.dest, &c.sha)? else {
+            out.kept += 1;
+            continue;
+        };
+        // A remote-only proof cannot cover a client whose local mapping
+        // or roots were added while the source was hashed. No FS calls
+        // are made inside this database write transaction.
+        let current_clients = clients_by_id(core);
+        let mut valid = true;
+        for id in &clients {
+            match verified.get(&(id.clone(), c.sha.clone())) {
+                Some((true, true)) => {},
+                Some((true, false)) => {
+                    let configured = current_clients.get(id).is_some_and(|c| !c.storage_roots.is_empty());
+                    let mapped: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM hydrus_folders WHERE client_id=?1)",
+                        [id], |r| r.get(0))?;
+                    if configured || mapped { valid = false; break; }
+                }
+                _ => { valid = false; break; }
+            }
+        }
+        if !valid { out.kept += 1; continue; }
+        let removed = std::fs::remove_file(&c.dest);
+        if removed.as_ref().map_or_else(|e| e.kind() == std::io::ErrorKind::NotFound, |_| true) {
+            tx.execute(&format!("UPDATE library_files SET missing_at=?2, checked_at=?2 WHERE dest=?1 COLLATE {}",
+                crate::download::PATH_COLLATION), params![c.dest, crate::db::now()])?;
+            tx.commit()?;
         }
         match removed {
             Ok(()) => {
                 out.files += 1;
                 out.bytes += c.size;
                 if let Some(dir) = Path::new(&c.dest).parent() {
-                    dirs.entry(dir.to_path_buf()).or_default().insert((c.service, c.post_id));
+                    dirs.entry(dir.to_path_buf()).or_default().extend(posts);
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -306,7 +440,7 @@ pub async fn run(core: &Arc<Core>) -> Result<CleanupResult> {
             }
         }
     }
-    if !dirs.is_empty() {
+    if !dirs.is_empty() && !paused() {
         // Read after Hydrus requests and file checks, not from the earlier
         // candidate snapshot. If the queue cannot be read, keep metadata.
         let pending = core.db.conn().and_then(|conn| Pending::load(&conn, &root));
@@ -322,10 +456,12 @@ pub async fn run(core: &Arc<Core>) -> Result<CleanupResult> {
     }
     if out.files > 0 {
         log::info!(
-            "clean-up: deleted {} files ({} bytes) Hydrus has, {} folders",
+            "clean-up: deleted {} files ({} bytes) Hydrus has, {} folders; {} mapped destination checks, {} API-only confirmations",
             out.files,
             out.bytes,
-            out.folders
+            out.folders,
+            out.destination_verified,
+            out.destination_api_only
         );
     }
     Ok(out)

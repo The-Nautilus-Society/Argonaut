@@ -1049,7 +1049,7 @@ export function BooruLibraryCard({
   const creator = showCreator && post.service !== "booru" ? post.creatorName : null;
   const openFile = () => b.libraryId != null && (onView ? onView() : setViewing(true));
   return (
-    <ShareCard className="post-card booru-card downloaded" items={[{ id: b.libraryId, size: lp.bytes, page: b.url }]}
+    <ShareCard className="post-card booru-card downloaded" items={[{ id: b.hydrusOnly ? null : b.libraryId, size: lp.bytes, page: b.url }]}
       onClick={openFile}
       onContextMenu={(e) => {
         e.preventDefault();
@@ -1063,7 +1063,7 @@ export function BooruLibraryCard({
         title={post.tags.slice(0, 30).join(", ")}
         aria-label={b.name ? `Open ${b.name}` : "Open saved file"}
       >
-        {b.libraryId != null && kind === "video" ? (
+        {b.libraryId != null && kind === "video" && !b.hydrusOnly ? (
           <VideoStill className="booru-card-video" src={localSrc(b.libraryId)} libraryId={b.libraryId} />
         ) : b.libraryId != null ? (
           <Thumb url={thumbSrc(b.libraryId)} direct fallback={<span className="thumb-fallback">?</span>} />
@@ -1071,6 +1071,7 @@ export function BooruLibraryCard({
           <span className="thumb-fallback">?</span>
         )}
         <span className="booru-card-badges">
+          {b.hydrusOnly && <span className="badge ok">Hydrus</span>}
           {kind === "video" && <span className="badge">▶ Video</span>}
         </span>
       </button>
@@ -1100,7 +1101,7 @@ export function BooruLibraryCard({
       )}
       {viewing && b.libraryId != null && (
         <MediaViewer
-          items={[{ src: localSrc(b.libraryId), name: b.name ?? `${label(b.booru)} ${b.postId}`, kind, localId: b.libraryId, hashes: { libraryId: b.libraryId }, booru: { label: label(b.booru), postId: b.postId, url: b.url, fileUrl: null, md5: null, width: null, height: null, sources: [] } }]}
+          items={[{ src: localSrc(b.libraryId), name: b.name ?? `${label(b.booru)} ${b.postId}`, kind, localId: b.libraryId, hydrusOnly: b.hydrusOnly, hashes: { libraryId: b.libraryId }, booru: { label: label(b.booru), postId: b.postId, url: b.url, fileUrl: null, md5: null, width: null, height: null, sources: [] } }]}
           index={0}
           onIndex={() => {}}
           onClose={() => setViewing(false)}
@@ -1399,7 +1400,7 @@ function BooruGridThumb({ post, large, video }: { post: BooruListed; large: bool
   const fallback = <span className="thumb-fallback">?</span>;
   if (post.libraryId != null && !localFailed) {
     const onError = () => setLocalFailed(true);
-    return video
+    return video && !post.hydrusOnly
       ? <LocalBooruStill libraryId={post.libraryId} fallback={fallback} onError={onError} />
       : <Thumb url={thumbSrc(post.libraryId)} direct retry={false} fallback={fallback} onError={onError} />;
   }
@@ -1532,8 +1533,8 @@ export function BooruPostGrid({
               ...pg,
               items: pg.items.map((x) => {
                 const st = by.get(`${x.booru}:${x.id}`);
-                if (!st || (st.downloaded === x.downloaded && st.libraryId === x.libraryId && st.queued === x.queued)) return x;
-                return { ...x, downloaded: st.downloaded, libraryId: st.libraryId, queued: st.queued };
+                if (!st || (st.downloaded === x.downloaded && st.libraryId === x.libraryId && !!st.hydrusOnly === !!x.hydrusOnly && st.queued === x.queued)) return x;
+                return { ...x, downloaded: st.downloaded, libraryId: st.libraryId, hydrusOnly: st.hydrusOnly, queued: st.queued };
               }),
             })),
           },
@@ -1623,6 +1624,7 @@ export function BooruPostGrid({
     return {
       src: p.libraryId != null ? localSrc(p.libraryId) : p.fileUrl ? relayed(p.fileUrl) : booruFileSrc(p.booru, p.id),
       localId: p.libraryId ?? undefined,
+      hydrusOnly: p.hydrusOnly,
       neverDownload: p.downloaded || p.blocked || p.tagBlocked ? undefined : async () => {
         await api.setBooruBlocked(p.booru, p.id, true);
         patch(p, { blocked: true, queued: false });
@@ -1686,14 +1688,14 @@ export function BooruPostGrid({
   };
   const viewerPost = (i: number) => viewable[i];
   const afterDelete = (p: BooruListed, blacklisted: boolean) => {
-    patch(p, { downloaded: false, libraryId: null, blocked: blacklisted || p.blocked });
+    patch(p, { downloaded: false, libraryId: null, hydrusOnly: false, blocked: blacklisted || p.blocked });
     refreshStates();
   };
   const deletingCard = useRef(false);
   const deleteCard = async (p: BooruListed) => {
     // Use the current gallery row: the copy may have gone since right-click.
     const row = listed.find((x) => keyOf(x) === keyOf(p));
-    if (row?.libraryId == null || deletingCard.current) return;
+    if (row?.libraryId == null || row.hydrusOnly || deletingCard.current) return;
     deletingCard.current = true;
     try {
       const name = row.fileUrl ? fileName(row.fileUrl) : `${label(row.booru)} #${row.id}`;
@@ -1792,7 +1794,7 @@ export function BooruPostGrid({
           return (
             <ShareCard
               key={keyOf(p)}
-              items={p.blocked || p.tagBlocked ? [] : [{ id: p.libraryId, url: p.fileUrl, page: p.url }]}
+              items={p.blocked || p.tagBlocked ? [] : [{ id: p.hydrusOnly ? null : p.libraryId, url: p.fileUrl, page: p.url }]}
               onClick={(e) => {
                 if (e.ctrlKey || e.metaKey || e.shiftKey) {
                   e.preventDefault();
@@ -1813,9 +1815,9 @@ export function BooruPostGrid({
                 className="post-cover"
                 title={at >= 0 || fetchedApart(p) ? p.tags.slice(0, 30).join(", ") : hiddenWhy(label(p.booru), p.hidden)}
               >
-                <BooruGridThumb key={p.libraryId ?? "remote"} post={p} large={largeThumbs.has(p.booru)} video={video} />
+                <BooruGridThumb key={`${p.libraryId ?? "remote"}:${!!p.hydrusOnly}`} post={p} large={largeThumbs.has(p.booru)} video={video} />
                 <span className="booru-card-badges">
-                  {p.downloaded && <span className="badge ok">✓ Downloaded</span>}
+                  {p.downloaded && <span className="badge ok">{p.hydrusOnly ? "✓ Hydrus" : "✓ Downloaded"}</span>}
                   {!p.downloaded && p.queued && <span className="badge">Queued</span>}
                   {p.blocked && <span className="badge warn">Blacklisted</span>}
                   {!p.blocked && p.tagBlocked && (
@@ -2022,7 +2024,7 @@ function BooruMenu({
       {one && <button onClick={run(() => void navigator.clipboard.writeText(one.url))}>Copy link</button>}
       {one && <button onClick={run(onSelect)}>Select</button>}
       <hr />
-      {one?.libraryId != null && <button className="danger" onClick={run(() => onDelete(one))}>Delete and blacklist</button>}
+      {one?.libraryId != null && !one.hydrusOnly && <button className="danger" onClick={run(() => onDelete(one))}>Delete and blacklist</button>}
       <button className={allBlocked ? undefined : "danger"} onClick={run(() => onBlock(!allBlocked))}>
         {allBlocked ? "Take off the blacklist" : "⛔ Blacklist (never download)"}
       </button>

@@ -427,6 +427,7 @@ export interface BooruCard {
   /** The post's page on the booru. */
   url: string;
   libraryId: number | null;
+  hydrusOnly?: boolean;
   name: string | null;
   sitePost?: SitePostRef;
 }
@@ -450,6 +451,7 @@ export interface BooruListed extends BooruPost {
   downloaded: boolean;
   /** The downloaded file in the library (shown from disk). */
   libraryId: number | null;
+  hydrusOnly?: boolean;
   /** Its file is in the download queue. */
   queued: boolean;
   /** On the blacklist (this file, by MD5, on any booru): never downloaded. */
@@ -1340,6 +1342,19 @@ export interface HydrusService {
   fileDomain: boolean;
 }
 
+export interface HydrusImportFailure {
+  libraryId: number;
+  name: string;
+  sourcePath: string;
+  sha256: string | null;
+  mappedFolder: string | null;
+  state: "retry" | "skipped";
+  attempts: number;
+  nextAttemptAt: number;
+  updatedAt: number;
+  error: string;
+}
+
 export interface HydrusStatus {
   id: string;
   name: string;
@@ -1975,7 +1990,10 @@ export interface ClientCounts {
   clientId: string;
   sent: number;
   waiting: number;
-  /** Deleted in Hydrus, archives, files not on disk. */
+  retrying: number;
+  held: number;
+  deleted: number;
+  /** Held or explicitly deleted in Hydrus. */
   notSent: number;
 }
 
@@ -2006,6 +2024,8 @@ export interface CleanupResult {
   /** Not deleted: Hydrus didn't confirm it, or the file changed. */
   kept: number;
   failed: number;
+  destinationVerified: number;
+  destinationApiOnly: number;
 }
 
 export interface StorageInfo {
@@ -2464,7 +2484,7 @@ export const api = {
     invoke<BooruGapQueueBatch>("queue_booru_gap_checks", args),
   booruTagCreators: () => invoke<TagCreator[]>("booru_tag_creators"),
   booruStates: (asks: { booru: string; id: string; md5: string | null }[]) =>
-    invoke<{ booru: string; id: string; downloaded: boolean; libraryId: number | null; queued: boolean }[]>("booru_states", { asks }),
+    invoke<{ booru: string; id: string; downloaded: boolean; libraryId: number | null; hydrusOnly?: boolean; queued: boolean }[]>("booru_states", { asks }),
   booruLink: (url: string) => invoke<[BooruKey, string] | null>("booru_link", { url }),
   resolveLinks: (siteId: SiteId, creatorId: string, urls: string[]) =>
     invoke<{ url: string; target: { site: SiteId; service: string; creatorId: string; postId: string } | null }[]>(
@@ -2519,6 +2539,11 @@ export const api = {
   hydrusCancelThumbnails: () => invoke<void>("hydrus_cancel_thumbnails"),
   hydrusRebuildFolders: (id: string) => invoke<[number, number]>("hydrus_rebuild_folders", { id }),
   hydrusResend: (id: string) => invoke<void>("hydrus_resend", { id }),
+  hydrusSyncControls: () => invoke<{ paused: boolean; priorities: Array<{ site: string; service: string; creatorId: string }> }>("hydrus_sync_controls"),
+  hydrusSetImportPaused: (paused: boolean) => invoke<void>("hydrus_set_import_paused", { paused }),
+  hydrusSetCreatorPriority: (siteId: string, service: string, creatorId: string, priority: boolean) => invoke<void>("hydrus_set_creator_priority", { siteId, service, creatorId, priority }),
+  hydrusImportFailures: (id: string, offset = 0) => invoke<{ rows: HydrusImportFailure[]; hasMore: boolean }>("hydrus_import_failures", { id, offset }),
+  hydrusRetryImport: (id: string, libraryId: number) => invoke<boolean>("hydrus_retry_import", { id, libraryId }),
   hydrusRepairUrls: (id: string) => invoke<{ checked: number; refreshed: number; failed: number }>("hydrus_repair_urls", { id }),
   hydrusRecheckFiles: (id: string) => invoke<void>("hydrus_recheck_files", { id }),
   hydrusFindFiles: (id: string) => invoke<FoundInHydrus>("hydrus_find_files", { id }),

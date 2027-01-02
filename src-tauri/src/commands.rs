@@ -1022,11 +1022,24 @@ pub async fn hydrus_match_mapped_files(core: S<'_>, id: String) -> Result<crate:
 /// URLs and notes), e.g. after fixing something in Hydrus.
 #[tauri::command]
 pub async fn hydrus_resend(core: S<'_>, id: String) -> Result<()> {
-    core.db
-        .conn()?
-        .execute("DELETE FROM hydrus_sync WHERE client_id = ?1", [&id])?;
-    core.hydrus.push_wake.notify_one();
-    Ok(())
+    crate::hydrus_push::resend_other_files(&core, &id)
+}
+
+/// Persisted import failures for one saved Hydrus destination.
+#[tauri::command]
+pub async fn hydrus_import_failures(core: S<'_>, id: String, offset: i64) -> Result<crate::hydrus_push::ImportFailures> {
+    let core = core.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || crate::hydrus_push::import_failures(&core, &id, offset))
+        .await.map_err(|e| crate::error::Error::Other(e.to_string()))?
+}
+
+/// Schedule one failed file again; no direct filesystem changes.
+#[tauri::command]
+pub async fn hydrus_retry_import(core: S<'_>, id: String, library_id: i64) -> Result<bool> {
+    if !core.settings().hydrus.clients.iter().any(|c| c.id == id) {
+        return Err(crate::error::Error::Other("No such Hydrus client (save first)".into()));
+    }
+    crate::hydrus_push::retry_import(&core, &id, library_id)
 }
 
 /// Refresh URL associations on files this client already holds. No upload,
@@ -1112,6 +1125,28 @@ pub async fn hydrus_set_post_clients(
         &post_id,
         clients,
     )
+}
+
+/// Local import controls; other Hydrus operations remain enabled.
+#[tauri::command]
+pub fn hydrus_sync_controls(core: S<'_>) -> Result<crate::hydrus_push::SyncControls> {
+    crate::hydrus_push::sync_controls(&core)
+}
+
+#[tauri::command]
+pub fn hydrus_set_import_paused(core: S<'_>, paused: bool) -> Result<()> {
+    crate::hydrus_push::set_import_paused(&core, paused)
+}
+
+#[tauri::command]
+pub fn hydrus_set_creator_priority(
+    core: S<'_>,
+    site_id: String,
+    service: String,
+    creator_id: String,
+    priority: bool,
+) -> Result<()> {
+    crate::hydrus_push::set_creator_priority(&core, site(&site_id)?, &service, &creator_id, priority)
 }
 
 /// Where each creator's files go, and how far each client is.
@@ -2597,7 +2632,7 @@ pub async fn booru_tag_creators(core: S<'_>) -> Result<Vec<crate::boorus::TagCre
 #[tauri::command]
 pub async fn booru_states(core: S<'_>, asks: Vec<crate::boorus::BooruStateAsk>) -> Result<Vec<crate::boorus::BooruState>> {
     let core = core.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || crate::boorus::booru_states(&core.db.conn()?, &asks))
+    tauri::async_runtime::spawn_blocking(move || crate::boorus::booru_states(&core.db.conn()?, &asks, &core.settings().hydrus.clients))
         .await
         .map_err(|e| crate::error::Error::other(e.to_string()))?
 }

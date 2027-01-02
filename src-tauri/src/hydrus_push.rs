@@ -577,14 +577,19 @@ pub fn set_post_pick(
     Ok(())
 }
 
-/// A client's files of one creator.
+/// A client's files of one creator. Counts are delivery records, not unique
+/// bytes: a file routed to two clients contributes once to each client.
 #[derive(Debug, Clone, Default, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClientCounts {
     pub client_id: String,
     pub sent: i64,
     pub waiting: i64,
-    /// Deleted in Hydrus, archives, files not on disk.
+    /// Retry is a subset of waiting, not an extra file.
+    pub retrying: i64,
+    pub held: i64,
+    pub deleted: i64,
+    /// Held or explicitly deleted in Hydrus.
     pub not_sent: i64,
 }
 
@@ -597,92 +602,144 @@ pub struct CreatorHydrus {
     pub creator_id: String,
     pub clients: Vec<String>,
     pub source: TargetSource,
-    /// Posts of this creator with their own pick.
     pub post_picks: i64,
     pub counts: Vec<ClientCounts>,
 }
 
 /// Every creator in the library or with a pick: its clients and counts.
+/// Resolve post overrides before counting, exactly like the sender.
 pub fn creator_overview(core: &Core) -> Result<Vec<CreatorHydrus>> {
     let targets = Targets::load(core);
-    let clients = core.settings().hydrus.clients;
     type Key = (String, String, String);
-    // creator → client → (sent, not sent, total)
-    let mut per: HashMap<Key, HashMap<String, (i64, i64, i64)>> = HashMap::new();
+    let mut per: HashMap<Key, BTreeMap<String, ClientCounts>> = HashMap::new();
     let conn = core.db.conn()?;
-    for c in &clients {
-        let mut st = conn.prepare_cached(
-            "SELECT l.site, l.service, l.creator_id,
-                    SUM(s.state = 'done'), SUM(s.state IN ('skipped', 'deleted')), COUNT(*)
-             FROM library_files l
-             LEFT JOIN hydrus_sync s ON s.client_id = ?1 AND s.library_id = l.id
-             WHERE l.quality IS NULL
-             GROUP BY l.site, l.service, l.creator_id",
-        )?;
-        let rows = st.query_map([&c.id], |r| {
-            Ok((
-                (
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ),
-                r.get::<_, Option<i64>>(3)?.unwrap_or(0),
-                r.get::<_, Option<i64>>(4)?.unwrap_or(0),
-                r.get::<_, i64>(5)?,
-            ))
-        })?;
-        for row in rows {
-            let (k, sent, not_sent, total) = row?;
-            per.entry(k)
-                .or_default()
-                .insert(c.id.clone(), (sent, not_sent, total));
+    // Most files share their creator's destination. Only explicitly
+    // overridden posts need their own SQL group; no per-file Rust scan.
+    let (prefix, post, join, group) = if targets.posts.is_empty() {
+        ("", "''", "", "")
+    } else {
+        ("WITH overrides AS (SELECT DISTINCT service, post_id FROM hydrus_targets WHERE post_id <> '') ",
+         "COALESCE(o.post_id, '')",
+         "LEFT JOIN overrides o ON o.service=l.service AND o.post_id=l.post_id",
+         ", o.post_id")
+    };
+    let sql = format!(
+        "{prefix}SELECT l.site, l.service, l.creator_id, {post},
+            COALESCE(SUM(s.state='done'),0), COALESCE(SUM(s.state='retry'),0),
+            COALESCE(SUM(s.state='skipped'),0), COALESCE(SUM(s.state='deleted'),0), COUNT(*)
+         FROM library_files l
+         LEFT JOIN hydrus_sync s ON s.client_id=?1 AND s.library_id=l.id
+         {join}
+         WHERE l.quality IS NULL
+         GROUP BY l.site,l.service,l.creator_id{group}"
+    );
+    for c in &targets.clients {
+        let mut stmt = conn.prepare_cached(&sql)?;
+        let mut rows = stmt.query([&c.id])?;
+        while let Some(r) = rows.next()? {
+            let k: Key = (r.get(0)?, r.get(1)?, r.get(2)?);
+            let post: String = r.get(3)?;
+            let ids = if post.is_empty() {
+                targets.for_creator(&k.0, &k.1, &k.2).0
+            } else {
+                targets.ids(&k.0, &k.1, &k.2, &post)
+            };
+            // Preserve the creator key even when no file is routed.
+            let counts = per.entry(k).or_default();
+            if !ids.contains(&c.id) { continue; }
+            let sent: i64 = r.get(4)?;
+            let retrying: i64 = r.get(5)?;
+            let held: i64 = r.get(6)?;
+            let deleted: i64 = r.get(7)?;
+            let total: i64 = r.get(8)?;
+            let x = counts.entry(c.id.clone()).or_insert_with(|| ClientCounts { client_id: c.id.clone(), ..Default::default() });
+            x.sent += sent;
+            x.retrying += retrying;
+            x.held += held;
+            x.deleted += deleted;
+            x.not_sent += held + deleted;
+            x.waiting += (total - sent - held - deleted).max(0);
         }
     }
     drop(conn);
     let mut post_picks: HashMap<Key, i64> = HashMap::new();
-    let mut keys: HashSet<Key> = per.keys().cloned().collect();
     for p in picks(core)? {
         let k = (p.site, p.service, p.creator_id);
         if !p.post_id.is_empty() {
             *post_picks.entry(k.clone()).or_default() += 1;
         }
-        keys.insert(k);
+        per.entry(k).or_default();
     }
-    let mut out: Vec<CreatorHydrus> = keys
-        .into_iter()
-        .map(|k| {
-            let (ids, source) = targets.for_creator(&k.0, &k.1, &k.2);
-            let counts = ids
-                .iter()
-                .map(|id| {
-                    let (sent, not_sent, total) = per
-                        .get(&k)
-                        .and_then(|m| m.get(id))
-                        .copied()
-                        .unwrap_or_default();
-                    ClientCounts {
-                        client_id: id.clone(),
-                        sent,
-                        not_sent,
-                        waiting: (total - sent - not_sent).max(0),
-                    }
-                })
-                .collect();
-            CreatorHydrus {
-                clients: ids.to_vec(),
-                source,
-                post_picks: post_picks.get(&k).copied().unwrap_or(0),
-                counts,
-                site: k.0,
-                service: k.1,
-                creator_id: k.2,
-            }
-        })
-        .collect();
-    out.sort_by(|a, b| {
-        (&a.site, &a.service, &a.creator_id).cmp(&(&b.site, &b.service, &b.creator_id))
-    });
+    let mut out: Vec<CreatorHydrus> = per.into_iter().map(|(k, mut counts)| {
+        let (ids, source) = targets.for_creator(&k.0, &k.1, &k.2);
+        for id in ids {
+            counts.entry(id.clone()).or_insert_with(|| ClientCounts { client_id: id.clone(), ..Default::default() });
+        }
+        CreatorHydrus {
+            clients: ids.to_vec(), source,
+            post_picks: post_picks.get(&k).copied().unwrap_or(0),
+            counts: counts.into_values().collect(),
+            site: k.0, service: k.1, creator_id: k.2,
+        }
+    }).collect();
+    out.sort_by(|a, b| (&a.site, &a.service, &a.creator_id).cmp(&(&b.site, &b.service, &b.creator_id)));
     Ok(out)
+}
+
+const IMPORT_PAUSE_KEY: &str = "hydrus_import_paused";
+
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PriorityCreator {
+    pub site: String,
+    pub service: String,
+    pub creator_id: String,
+}
+
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncControls {
+    pub paused: bool,
+    pub priorities: Vec<PriorityCreator>,
+}
+
+pub(crate) fn imports_paused(core: &Core) -> Result<bool> {
+    Ok(core.db.get_setting(IMPORT_PAUSE_KEY)?.as_deref() == Some("1"))
+}
+
+pub fn set_import_paused(core: &Core, paused: bool) -> Result<()> {
+    core.db.set_setting(IMPORT_PAUSE_KEY, if paused { "1" } else { "0" })?;
+    core.hydrus.push_wake.notify_one();
+    Ok(())
+}
+
+pub fn sync_controls(core: &Core) -> Result<SyncControls> {
+    let paused = imports_paused(core)?;
+    let conn = core.db.conn()?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT site, service, creator_id FROM hydrus_creator_priorities ORDER BY site, service, creator_id",
+    )?;
+    let priorities = stmt.query_map([], |r| Ok(PriorityCreator {
+        site: r.get(0)?, service: r.get(1)?, creator_id: r.get(2)?,
+    }))?.collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(SyncControls { paused, priorities })
+}
+
+/// Priority follows the creator's linked site identities, just like routing.
+pub fn set_creator_priority(core: &Core, site: SiteId, service: &str, creator_id: &str, priority: bool) -> Result<()> {
+    let group = core.creator_group(site, service, creator_id)?;
+    let mut conn = core.db.conn()?;
+    let tx = conn.transaction()?;
+    for (site, id) in group {
+        tx.execute(if priority {
+            "INSERT OR IGNORE INTO hydrus_creator_priorities(site,service,creator_id) VALUES(?1,?2,?3)"
+        } else {
+            "DELETE FROM hydrus_creator_priorities WHERE site=?1 AND service=?2 AND creator_id=?3"
+        }, params![site.as_str(), service, id])?;
+    }
+    tx.commit()?;
+    core.hydrus.push_wake.notify_one();
+    Ok(())
 }
 
 /// A post's metadata changed (title, tags, text, dates, an earlier
@@ -935,14 +992,14 @@ fn pending(core: &Core, targets: &Targets, client_id: &str, limit: usize) -> Res
     const PAGE: i64 = 500;
     let mut out = Vec::new();
     loop {
-        let rows = {
+        let (rows, priority_page) = {
             let conn = core.db.conn()?;
-            let mut st = conn.prepare_cached(&format!(
-                "SELECT l.id, l.site, l.service, l.creator_id, l.post_id, l.url, l.dest, l.name, l.sha256
-                 {SEND_CANDIDATES} ORDER BY l.id LIMIT ?4"
-            ))?;
-            let rows = st
-                .query_map(params![client_id, now(), META_VERSION, PAGE], |r| {
+            let query = |candidates: &str| -> Result<Vec<Row>> {
+                let mut st = conn.prepare_cached(&format!(
+                    "SELECT l.id, l.site, l.service, l.creator_id, l.post_id, l.url, l.dest, l.name, l.sha256
+                     {candidates} ORDER BY l.id LIMIT ?4"
+                ))?;
+                let rows = st.query_map(params![client_id, now(), META_VERSION, PAGE], |r| {
                     Ok(Row {
                         id: r.get(0)?,
                         site: r.get(1)?,
@@ -954,9 +1011,22 @@ fn pending(core: &Core, targets: &Targets, client_id: &str, limit: usize) -> Res
                         name: r.get(7)?,
                         sha256: r.get(8)?,
                     })
-                })?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            rows
+                })?.collect::<std::result::Result<Vec<_>, _>>()?;
+                Ok(rows)
+            };
+            // Drive this query from the small priority table and existing
+            // library creator index; never sort every ordinary library row.
+            let priority_candidates = SEND_CANDIDATES.replace("FROM library_files l",
+                "FROM hydrus_creator_priorities p CROSS JOIN library_files l ON
+                  l.site=p.site AND l.service=p.service AND l.creator_id=p.creator_id");
+            let priority = query(&priority_candidates)?;
+            if priority.is_empty() {
+                (query(SEND_CANDIDATES)?, false)
+            } else {
+                // Separate batches keep ordinary archives from jumping ahead
+                // of high-priority loose files during round's archive pass.
+                (priority, true)
+            }
         };
         let full_page = rows.len() as i64 == PAGE;
         let mut others = Vec::new();
@@ -985,6 +1055,14 @@ fn pending(core: &Core, targets: &Targets, client_id: &str, limit: usize) -> Res
             tx.commit()?;
         }
         // Keep looking while this page was all for other clients.
+        if priority_page {
+            if !out.is_empty() {
+                return Ok(out);
+            }
+            // A priority page routed entirely elsewhere has been marked
+            // 'other'; look again, including the ordinary queue.
+            continue;
+        }
         if out.len() >= limit || others.is_empty() || !full_page {
             return Ok(out);
         }
@@ -1027,7 +1105,7 @@ fn mark(core: &Core, client_id: &str, id: i64, state: &str, error: Option<&str>)
 const IMPORT_RETRY: &str = "Import check failed: ";
 const IMPORT_INTEGRITY: &str = "Import integrity failure: ";
 const IMPORT_ATTEMPTS: i64 = 3;
-const VERIFIED_IMPORT: &str = "Hydrus API confirms the expected SHA-256; mapped destination bytes verified";
+pub(crate) const VERIFIED_IMPORT: &str = "Hydrus API confirms the expected SHA-256; mapped destination bytes verified";
 const UNMAPPED_IMPORT: &str = "Hydrus API confirms the expected SHA-256; destination not verified (no local shard mapping)";
 
 /// Existing per-item cooldown for transient errors. Stop repeatedly sending
@@ -1051,10 +1129,11 @@ fn retry_later(core: &Core, client_id: &str, id: i64, error: &str) -> Result<Opt
         previous.saturating_add(1)
     };
     if import_failure && attempts >= IMPORT_ATTEMPTS {
-        drop(conn);
-        mark(core, client_id, id, "skipped", Some(&format!(
-            "{error}; held after {attempts} attempts. Use Send everything again after fixing the issue."
-        )))?;
+        conn.execute(
+            "UPDATE hydrus_sync SET state='skipped', attempts=?3, next_attempt_at=0, error=?4, updated_at=?5
+             WHERE client_id=?1 AND library_id=?2",
+            params![client_id, id, attempts, format!("{error}; held after {attempts} attempts. Retry this file after fixing the issue."), now()],
+        )?;
         return Ok(Some("skipped"));
     }
     let wait = (60i64.saturating_mul(attempts).saturating_mul(attempts)).min(6 * 3600);
@@ -1066,6 +1145,83 @@ fn retry_later(core: &Core, client_id: &str, id: i64, error: &str) -> Result<Opt
         params![client_id, id, attempts, now() + wait, error, now()],
     )?;
     Ok(None)
+}
+
+const FAILURE_PAGE_SIZE: i64 = 100;
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportFailure {
+    library_id: i64,
+    name: String,
+    source_path: String,
+    sha256: Option<String>,
+    mapped_folder: Option<String>,
+    state: String,
+    attempts: i64,
+    next_attempt_at: i64,
+    updated_at: i64,
+    error: String,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportFailures {
+    rows: Vec<ImportFailure>,
+    has_more: bool,
+}
+
+/// Read only the persisted failure rows. No API calls, file reads or NAS
+/// directory scans: even an offline mapped folder is safe to show.
+pub fn import_failures(core: &Core, client_id: &str, offset: i64) -> Result<ImportFailures> {
+    let conn = core.db.conn()?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT s.library_id, l.name, l.dest, l.sha256,
+            (SELECT f.dir FROM hydrus_folders f WHERE f.client_id=s.client_id
+             AND length(l.sha256)=64 AND f.prefix IN (lower(substr(l.sha256,1,2)),lower(substr(l.sha256,1,3)))
+             ORDER BY f.prefix DESC LIMIT 1),
+            s.state, s.attempts, s.next_attempt_at, s.updated_at, s.error
+         FROM hydrus_sync s JOIN library_files l ON l.id=s.library_id
+         WHERE s.client_id=?1 AND s.state IN ('retry','skipped') AND s.error IS NOT NULL
+         ORDER BY s.updated_at DESC, s.library_id DESC LIMIT ?2 OFFSET ?3"
+    )?;
+    let mut rows = stmt.query_map(params![client_id, FAILURE_PAGE_SIZE + 1, offset.max(0)], |r| {
+        Ok(ImportFailure {
+            library_id: r.get(0)?, name: r.get(1)?, source_path: r.get(2)?, sha256: r.get(3)?,
+            mapped_folder: r.get(4)?, state: r.get(5)?, attempts: r.get(6)?,
+            next_attempt_at: r.get(7)?, updated_at: r.get(8)?, error: r.get(9)?,
+        })
+    })?.collect::<std::result::Result<Vec<_>, _>>()?;
+    let has_more = rows.len() as i64 > FAILURE_PAGE_SIZE;
+    rows.truncate(FAILURE_PAGE_SIZE as usize);
+    Ok(ImportFailures { rows, has_more })
+}
+
+/// Re-send ordinary rows without clearing held failures or their cooldown.
+pub fn resend_other_files(core: &Core, client_id: &str) -> Result<()> {
+    core.db.conn()?.execute(
+        "DELETE FROM hydrus_sync WHERE client_id=?1 AND NOT (state IN ('retry','skipped') AND error IS NOT NULL)",
+        [client_id],
+    )?;
+    core.hydrus.push_wake.notify_one();
+    Ok(())
+}
+
+/// Re-arm exactly one failed row; keep its error until the next attempt
+/// settles and keep it in 'retry' so destination verification still runs
+/// when Hydrus already knows the file. The normal sender respects routing,
+/// enabled clients, network pause, and all integrity/cleanup safeguards.
+pub fn retry_import(core: &Core, client_id: &str, library_id: i64) -> Result<bool> {
+    let changed = core.db.conn()?.execute(
+        "UPDATE hydrus_sync SET state='retry', attempts=0, next_attempt_at=0
+         WHERE client_id=?1 AND library_id=?2 AND state IN ('retry','skipped') AND error IS NOT NULL
+           AND EXISTS (SELECT 1 FROM library_files WHERE id=?2)",
+        params![client_id, library_id],
+    )? > 0;
+    if changed {
+        core.hydrus.push_wake.notify_one();
+    }
+    Ok(changed)
 }
 
 pub(crate) fn record_states(core: &Core, client_id: &str, states: &[FileState]) -> Result<()> {
@@ -1798,7 +1954,7 @@ fn import_check_pending(core: &Core, client: &str, id: i64) -> Result<bool> {
 /// Verify only a destination whose storage shard is already mapped locally,
 /// using the exact known digest and the extension Hydrus reports. No remote
 /// download, folder scan or API-provided arbitrary path.
-async fn verify_import_destination(core: &Core, api: &Api, c: &HydrusClient, sha: &str, known: Option<&FileState>) -> Result<&'static str> {
+pub(crate) async fn verify_import_destination(core: &Core, api: &Api, c: &HydrusClient, sha: &str, known: Option<&FileState>) -> Result<&'static str> {
     use crate::library_verify::Outcome;
     let Some(folder) = crate::hydrus_store::mapped_shard(core, &c.id, sha)? else {
         return Ok(UNMAPPED_IMPORT);
@@ -2422,6 +2578,7 @@ async fn round(core: &Arc<Core>, c: &HydrusClient, session: &mut Session) -> Res
     let api = Api::for_core(core, c)?;
     session.review.sync_config(c);
     session.review.flush(&api, c, true).await;
+    if imports_paused(core)? { return Ok(false); }
     let rows = pending(core, &targets, &c.id, if busy { BATCH_BUSY } else { BATCH })?;
     if rows.is_empty() {
         if counts(core, &c.id).is_ok_and(|(waiting, _)| waiting == 0) && session.review.pending() == 0 {
@@ -2450,6 +2607,7 @@ async fn round(core: &Arc<Core>, c: &HydrusClient, session: &mut Session) -> Res
     let mut ready: Vec<(Row, String)> = Vec::new();
     let mut archives: Vec<Row> = Vec::new();
     for (i, row) in rows.into_iter().enumerate() {
+        if imports_paused(core)? { return Ok(false); }
         session.send_progress.detail(&job, &c.name, &format!("Preparing files {}/{batch}", i + 1));
         let p = Path::new(&row.dest);
         // An archive, or one deleted after extracting (`dest` is its folder).
@@ -2505,9 +2663,11 @@ async fn round(core: &Arc<Core>, c: &HydrusClient, session: &mut Session) -> Res
         ready.push((row, sha));
     }
     for row in &archives {
+        if imports_paused(core)? { return Ok(false); }
         session.send_progress.detail(&job, &c.name, &format!("Sending what's in {}", row.name));
         set_activity(core, &c.id, format!("Sending what's in {}", row.name));
         match send_archive(core, &api, c, &tag_service, session, row, &job).await {
+            Ok(("paused", _)) => return Ok(false),
             Ok((state, note)) => {
                 mark(core, &c.id, row.id, state, note.as_deref())?;
                 session.send_progress.settle(row.id, Some(state), &job);
@@ -2567,6 +2727,7 @@ async fn round(core: &Arc<Core>, c: &HydrusClient, session: &mut Session) -> Res
     let mut imported: Vec<String> = Vec::new();
     let mut left = counts(core, &c.id).map(|x| x.0).unwrap_or(0);
     for (row, sha) in &ready {
+        if imports_paused(core)? { break; }
         session.send_progress.detail(&job, &c.name, &format!("Sending {}", row.name));
         set_activity(core, &c.id, format!("Sending {} ({left} left)", row.name));
         left = (left - 1).max(0);
@@ -2624,7 +2785,7 @@ async fn round(core: &Arc<Core>, c: &HydrusClient, session: &mut Session) -> Res
     refresh_import_states(core, &api, &c.id, &imported).await?;
     learn_folders(core, &api, c, &hashes).await;
     update_counts(core, &c.id);
-    Ok(true)
+    Ok(!imports_paused(core)?)
 }
 
 // ---- archives -----------------------------------------------------------------
@@ -2930,7 +3091,12 @@ async fn send_archive(
     let mut import_retry = false;
     let mut verified = 0;
     let mut unverified = 0;
+    let mut paused = false;
     for (i, m) in contents.media.iter().enumerate() {
+        if imports_paused(core)? {
+            paused = true;
+            break;
+        }
         session.send_progress.detail(job, &c.name, &format!("{} · Member {}/{}", row.name, i+1, contents.media.len()));
         let file = folder
             .as_ref()
@@ -3004,6 +3170,13 @@ async fn send_archive(
         return Err(Error::other(format!("{prefix}{reason}")));
     }
 
+    // A partially sent archive is still pending, not failed or completed.
+    // Earlier member failures were handled above, and confirmed imports
+    // were recorded before leaving.
+    if paused || imports_paused(core)? {
+        return Ok(("paused", None));
+    }
+
     // The archive itself: imported as it is when it holds more than media
     // and the settings say so.
     let settings = core.settings().hydrus;
@@ -3032,6 +3205,7 @@ async fn send_archive(
             let states = api.file_states(std::slice::from_ref(&sha)).await?;
             record_states(core, &c.id, &states)?;
             let extra = Extra::default().with_password(password.as_deref());
+            if imports_paused(core)? { return Ok(("paused", None)); }
             let (state, note) = send_one(
                 core,
                 api,
@@ -3658,6 +3832,7 @@ pub fn spawn(core: Arc<Core>) {
         let mut sessions: HashMap<String, Session> = HashMap::new();
         let mut last_deletions: HashMap<String, std::time::Instant> = HashMap::new();
         let mut sent_since_cleanup = true;
+        let mut cleanup_cursor = 0;
         let mut last_cleanup = std::time::Instant::now();
         // Let the first status check run before anything is sent.
         tokio::time::sleep(Duration::from_secs(5)).await;
@@ -3710,6 +3885,8 @@ pub fn spawn(core: Arc<Core>) {
                     let waiting = counts(&core, &c.id).map(|x| x.0).unwrap_or(0);
                     let mut activity = if !core.hydrus.is_online(&c.id) {
                         format!("{waiting} items waiting for Hydrus")
+                    } else if imports_paused(&core).unwrap_or(true) {
+                        format!("Import paused · {waiting} items waiting")
                     } else if waiting > 0 {
                         format!("{waiting} items waiting to send or retry")
                     } else {
@@ -3743,15 +3920,15 @@ pub fn spawn(core: Arc<Core>) {
                     crate::hydrus::emit_status(&core);
                 }
             }
-            if more {
-                sent_since_cleanup = true;
-            } else if core.settings().hydrus.clean_up && !used.is_empty() {
-                // Clean up after sending, and hourly for files that were
-                // waiting for an offline client.
-                if sent_since_cleanup || last_cleanup.elapsed() > Duration::from_secs(3600) {
+            if more { sent_since_cleanup = true; }
+            if core.settings().hydrus.clean_up && !used.is_empty() && !imports_paused(&core).unwrap_or(true) {
+                // Clean up after sending, and hourly even while a deep
+                // import queue is still busy. Never scan once per file.
+                if (!more && sent_since_cleanup) || last_cleanup.elapsed() > Duration::from_secs(3600) {
                     sent_since_cleanup = false;
                     last_cleanup = std::time::Instant::now();
-                    if let Err(e) = crate::hydrus_cleanup::run(&core).await {
+                    if !more { cleanup_cursor = 0; }
+                    if let Err(e) = crate::hydrus_cleanup::run_automatic(&core, more.then_some(&mut cleanup_cursor)).await {
                         log::warn!("hydrus clean-up: {e}");
                     }
                 }
@@ -3772,6 +3949,157 @@ pub fn spawn(core: Arc<Core>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn import_priority_precedes_page_limit_and_pause_finishes_current_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tauri::test::mock_app();
+        let db = crate::db::Db::open(&tmp.path().join("t.db")).unwrap();
+        let fake = fake_hydrus(tmp.path().join("storage"), vec![], vec![]).await;
+        let client = HydrusClient {
+            id: "h1".into(), url: fake.url.clone(), access_key: "k".into(), ..Default::default()
+        };
+        let mut settings = crate::settings::Settings::default();
+        settings.hydrus.clients = vec![client.clone()];
+        settings.hydrus.default_client = client.id.clone();
+        settings.hydrus.always_push = true;
+        let core = Arc::new(Core::new(
+            app.handle().clone(), db.clone(), Arc::new(crate::http::Http::new(db.clone()).unwrap()),
+            settings, crate::storage::Dirs::for_test(tmp.path()),
+        ));
+        let root = core.dirs.data.join("fixture-imports");
+        std::fs::create_dir_all(&root).unwrap();
+        {
+            let conn = core.db.conn().unwrap();
+            for i in 0..525 {
+                conn.execute(
+                    "INSERT INTO library_files(site,service,creator_id,post_id,url,dest,name,completed_at)
+                     VALUES('kemono','patreon','ordinary','1',?1,?1,?1,0)",
+                    [format!("ordinary-{i}")],
+                ).unwrap();
+            }
+            for name in ["priority-1.png", "priority-2.png"] {
+                let path = root.join(name);
+                std::fs::write(&path, name).unwrap();
+                conn.execute(
+                    "INSERT INTO library_files(site,service,creator_id,post_id,url,dest,name,sha256,completed_at)
+                     VALUES('kemono','patreon','priority','1',?1,?2,?1,?3,0)",
+                    params![name,path.to_string_lossy(),sha256_of(&path).unwrap()],
+                ).unwrap();
+            }
+        }
+        let targets = Targets::load(&core);
+        assert_eq!(pending(&core, &targets, &client.id, 1).unwrap()[0].creator_id, "ordinary");
+        set_creator_priority(&core, SiteId::parse("kemono").unwrap(), "patreon", "priority", true).unwrap();
+        let rows = pending(&core, &targets, &client.id, 25).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|r| r.creator_id == "priority"));
+        assert_eq!(sync_controls(&core).unwrap().priorities.len(), 1);
+        let mut session = Session::default();
+        set_import_paused(&core, true).unwrap();
+        assert_eq!(db.get_setting(IMPORT_PAUSE_KEY).unwrap().as_deref(), Some("1"));
+        assert!(!round(&core, &client, &mut session).await.unwrap());
+        assert!(fake.have.lock().is_empty());
+        set_import_paused(&core, false).unwrap();
+        *fake.pause_after_import.lock() = Some(db.clone());
+        assert!(!round(&core, &client, &mut session).await.unwrap());
+        assert_eq!(fake.have.lock().len(), 1);
+        assert!(sync_controls(&core).unwrap().paused);
+        assert_eq!(pending(&core, &targets, &client.id, 25).unwrap()[0].name, "priority-2.png");
+        set_import_paused(&core, false).unwrap();
+        assert!(round(&core, &client, &mut session).await.unwrap());
+        assert_eq!(fake.have.lock().len(), 2);
+        assert_eq!(pending(&core, &targets, &client.id, 1).unwrap()[0].creator_id, "ordinary");
+        set_creator_priority(&core, SiteId::parse("kemono").unwrap(), "patreon", "priority", false).unwrap();
+        assert!(sync_controls(&core).unwrap().priorities.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cleanup_waits_for_all_shared_aliases_and_verifies_mapped_destinations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tauri::test::mock_app();
+        let db = crate::db::Db::open(&tmp.path().join("t.db")).unwrap();
+        let root = tmp.path().join("downloads");
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("shared.png");
+        std::fs::write(&path, b"shared synthetic contents").unwrap();
+        let sha = sha256_of(&path).unwrap();
+        let fake1 = fake_hydrus(tmp.path().join("one"), vec![sha.clone()], vec![]).await;
+        let fake2 = fake_hydrus(tmp.path().join("two"), vec![sha.clone()], vec![]).await;
+        let c1 = HydrusClient { id: "h1".into(), url: fake1.url.clone(), access_key: "k".into(), ..Default::default() };
+        let c2 = HydrusClient { id: "h2".into(), url: fake2.url.clone(), access_key: "k".into(), ..Default::default() };
+        let mut settings = crate::settings::Settings::default();
+        settings.download_root = root.to_string_lossy().into_owned();
+        settings.hydrus.clients = vec![c1.clone(), c2.clone()];
+        settings.hydrus.default_client = c1.id.clone();
+        settings.hydrus.always_push = true;
+        let core = Arc::new(Core::new(
+            app.handle().clone(), db.clone(), Arc::new(crate::http::Http::new(db.clone()).unwrap()),
+            settings, crate::storage::Dirs::for_test(tmp.path()),
+        ));
+        core.hydrus.set_online_for_test(&c1);
+        core.hydrus.set_online_for_test(&c2);
+        set_creator_pick(&core, SiteId::parse("kemono").unwrap(), "patreon", "second", Some(vec!["h2".into()])).unwrap();
+        let conn = db.conn().unwrap();
+        let mut ids = vec![];
+        for (creator,post) in [("first","mirror"),("second","booru-danbooru-42")] {
+            conn.execute(
+                "INSERT INTO library_files(site,service,creator_id,post_id,url,dest,name,sha256,completed_at)
+                 VALUES('kemono','patreon',?1,?2,?2,?3,'shared.png',?4,0)",
+                params![creator,post,path.to_string_lossy(),sha],
+            ).unwrap();
+            ids.push(conn.last_insert_rowid());
+        }
+        let mut dests = vec![];
+        for id in ["h1","h2"] {
+            let shard = tmp.path().join(id).join(format!("f{}", &sha[..2]));
+            std::fs::create_dir_all(&shard).unwrap();
+            let dest = shard.join(format!("{sha}.png"));
+            std::fs::write(&dest,b"shared synthetic contents").unwrap();
+            conn.execute("INSERT INTO hydrus_folders(client_id,prefix,dir) VALUES(?1,?2,?3)",
+                params![id,&sha[..2],shard.to_string_lossy()]).unwrap();
+            dests.push(dest);
+        }
+        drop(conn);
+        for id in ["h1","h2"] {
+            record_states(&core,id,&[FileState { hash: sha.clone(), state: "present", ext: Some(".png".into()), inbox: None }]).unwrap();
+        }
+        mark(&core,"h1",ids[0],"done",None).unwrap();
+        assert_eq!(crate::hydrus_cleanup::preview(&core).unwrap().files,0);
+        assert_eq!(crate::hydrus_cleanup::run(&core).await.unwrap().files,0);
+        assert!(path.is_file());
+
+        mark(&core,"h2",ids[1],"done",None).unwrap();
+        assert_eq!(crate::hydrus_cleanup::preview(&core).unwrap().files,1);
+        std::fs::write(&dests[1],b"corrupt mapped destination").unwrap();
+        let result = crate::hydrus_cleanup::run(&core).await.unwrap();
+        assert_eq!((result.files,result.kept),(0,1));
+        assert!(path.is_file());
+
+        std::fs::write(&dests[1],b"shared synthetic contents").unwrap();
+        // This client has other local shards but not this hash's shard:
+        // it may not fall back to remote-only membership for deletion.
+        let conn = db.conn().unwrap();
+        conn.execute("UPDATE hydrus_folders SET prefix='00' WHERE client_id='h2'", []).unwrap();
+        drop(conn);
+        let result = crate::hydrus_cleanup::run(&core).await.unwrap();
+        assert_eq!((result.files,result.kept),(0,1));
+        assert!(path.is_file());
+        let conn = db.conn().unwrap();
+        conn.execute("UPDATE hydrus_folders SET prefix=?1 WHERE client_id='h2'", [&sha[..2]]).unwrap();
+        drop(conn);
+        set_import_paused(&core, true).unwrap();
+        assert_eq!(crate::hydrus_cleanup::run_automatic(&core, None).await.unwrap().files,0);
+        assert!(path.is_file());
+        let result = crate::hydrus_cleanup::run(&core).await.unwrap();
+        assert_eq!((result.files,result.destination_verified,result.destination_api_only),(1,2,0));
+        assert!(!path.exists());
+        let conn = db.conn().unwrap();
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM library_files WHERE missing_at IS NOT NULL",[],|r|r.get::<_,i64>(0)).unwrap(),2);
+        for id in ids {
+            assert!(crate::hydrus_store::library_file_in_hydrus(&core,id).is_some());
+        }
+    }
 
     #[test]
     fn send_progress_tracks_archives_and_retries_without_double_counting() {
@@ -4500,6 +4828,7 @@ mod tests {
         inbox: Arc<parking_lot::Mutex<HashSet<String>>>,
         failed_pages: Arc<parking_lot::Mutex<HashMap<String, u16>>>,
         failed_imports: Arc<parking_lot::Mutex<HashSet<String>>>,
+        pause_after_import: Arc<parking_lot::Mutex<Option<crate::db::Db>>>,
     }
 
     async fn fake_hydrus(
@@ -4521,6 +4850,9 @@ mod tests {
         let (pages2, inbox2, failed_pages2) = (pages.clone(), inbox.clone(), failed_pages.clone());
         let failed_imports: Arc<parking_lot::Mutex<HashSet<String>>> = Default::default();
         let failed_imports2 = failed_imports.clone();
+        let payloads: Arc<parking_lot::Mutex<HashMap<String, Vec<u8>>>> = Default::default();
+        let pause_after_import: Arc<parking_lot::Mutex<Option<crate::db::Db>>> = Default::default();
+        let pause_after_import2 = pause_after_import.clone();
         let (log2, deleted, have2, urls2, accept_app2) =
             (log.clone(), Arc::new(deleted), have.clone(), urls.clone(), accept_app.clone());
         tokio::spawn(async move {
@@ -4533,6 +4865,8 @@ mod tests {
                     (log2.clone(), have.clone(), deleted.clone(), storage.clone(), urls2.clone(), accept_app2.clone());
                 let (pages, inbox, failed_pages) = (pages2.clone(), inbox2.clone(), failed_pages2.clone());
                 let failed_imports = failed_imports2.clone();
+                let payloads = payloads.clone();
+                let pause_after_import = pause_after_import2.clone();
                 tokio::spawn(async move {
                     let (rd, mut w) = sock.into_split();
                     let mut rd = BufReader::new(rd);
@@ -4598,9 +4932,14 @@ mod tests {
                                 (400, r#"{"error":"fixture decoder failure"}"#.into()),
                             "/add_files/add_file" => {
                                 let v: Value = serde_json::from_str(&body).unwrap();
-                                let h = sha256_of(Path::new(v["path"].as_str().unwrap())).unwrap();
+                                let path = Path::new(v["path"].as_str().unwrap());
+                                let h = sha256_of(path).unwrap();
+                                payloads.lock().insert(h.clone(), std::fs::read(path).unwrap());
                                 have.lock().insert(h.clone());
                                 inbox.lock().insert(h.clone());
+                                if let Some(db) = pause_after_import.lock().take() {
+                                    db.set_setting(IMPORT_PAUSE_KEY, "1").unwrap();
+                                }
                                 (
                                     200,
                                     serde_json::json!({"status": 1, "hash": h, "note": ""})
@@ -4684,7 +5023,8 @@ mod tests {
                                 let dir = storage.join(format!("f{}", &h[..2]));
                                 std::fs::create_dir_all(&dir).unwrap();
                                 let p = dir.join(format!("{h}.png"));
-                                std::fs::write(&p, b"in hydrus").unwrap();
+                                let bytes = payloads.lock().get(&h).cloned().unwrap_or_else(|| b"in hydrus".to_vec());
+                                std::fs::write(&p, bytes).unwrap();
                                 (
                                     200,
                                     serde_json::json!({"path": p.to_string_lossy()}).to_string(),
@@ -4703,7 +5043,7 @@ mod tests {
                 });
             }
         });
-        Fake { log, url, have, urls, accept_app, pages, inbox, failed_pages, failed_imports }
+        Fake { log, url, have, urls, accept_app, pages, inbox, failed_pages, failed_imports, pause_after_import }
     }
 
     #[tokio::test]
@@ -4805,6 +5145,40 @@ mod tests {
         assert!(note.unwrap().contains("held after 3 attempts"));
         assert_eq!(adds("stuck.png"), 3);
         assert!(!round(&core, &c, &mut session).await.unwrap());
+        assert!(paths.values().all(|p| p.is_file()));
+
+        // Held failures survive in the DB, and a list read uses only the
+        // stored metadata. A successful row and unrelated clients are absent.
+        let failures = import_failures(&core, &c.id, 0).unwrap();
+        assert!(!failures.has_more);
+        assert_eq!(failures.rows.len(), 3);
+        let stuck = failures.rows.iter().find(|r| r.library_id == ids["stuck.png"]).unwrap();
+        assert_eq!(stuck.attempts, 3);
+        assert_eq!(stuck.state, "skipped");
+        assert_eq!(stuck.source_path, paths["stuck.png"].to_string_lossy());
+        let dest = failures.rows.iter().find(|r| r.library_id == ids["dest-bad.png"]).unwrap();
+        assert_eq!(dest.mapped_folder.as_deref(), dests["dest-bad.png"].parent().unwrap().to_str());
+        assert!(import_failures(&core, "other-client", 0).unwrap().rows.is_empty());
+        assert!(!retry_import(&core, "other-client", ids["stuck.png"]).unwrap());
+        assert!(!retry_import(&core, &c.id, ids["good.png"]).unwrap());
+
+        // After the user fixes one failure, retry it alone. The other held
+        // rows and all local originals remain untouched.
+        fake.failed_imports.lock().remove(&paths["stuck.png"].to_string_lossy().into_owned());
+        assert!(retry_import(&core, &c.id, ids["stuck.png"]).unwrap());
+        assert_eq!((state("stuck.png").0.as_str(), state("stuck.png").2), ("retry", 0));
+        assert!(round(&core, &c, &mut session).await.unwrap());
+        assert_eq!(state("stuck.png").0, "done");
+        assert_eq!(state("source-bad.png").0, "skipped");
+        assert_eq!(state("dest-bad.png").0, "skipped");
+        assert_eq!(adds("stuck.png"), 4);
+        assert_eq!(import_failures(&core, &c.id, 0).unwrap().rows.len(), 2);
+        let over = creator_overview(&core).unwrap();
+        let counts = &over.iter().find(|r| r.creator_id == "fixture").unwrap().counts[0];
+        assert_eq!((counts.sent, counts.waiting, counts.retrying, counts.held, counts.deleted), (4,0,0,2,0));
+        resend_other_files(&core, &c.id).unwrap();
+        assert_eq!(import_failures(&core, &c.id, 0).unwrap().rows.len(), 2);
+        assert_eq!(state("dest-bad.png").0, "skipped");
         assert!(paths.values().all(|p| p.is_file()));
     }
 
@@ -5731,6 +6105,14 @@ mod tests {
             .map(|r| r.post_id)
             .collect();
         assert_eq!(got, vec!["p1", "p2", "p4"]);
+        // The overview reflects the actual post override routes, not a
+        // creator-wide multiplication of every file over every target.
+        let over = creator_overview(&core).unwrap();
+        let kemono = over.iter().find(|c| c.site == "kemono").unwrap();
+        assert_eq!(kemono.counts.iter().find(|c| c.client_id=="a").unwrap().waiting, 3);
+        assert_eq!(kemono.counts.iter().find(|c| c.client_id=="b").unwrap().waiting, 1);
+        let pawchive = over.iter().find(|c| c.site == "pawchive").unwrap();
+        assert_eq!(pawchive.counts.iter().find(|c| c.client_id=="b").unwrap().waiting, 1);
         // A new pick: passed-over files are looked at again.
         set_creator_pick(
             &core,
@@ -5753,7 +6135,8 @@ mod tests {
             (kemono.source, kemono.post_picks),
             (TargetSource::Creator, 1)
         );
-        assert_eq!(kemono.counts[0].waiting, 3);
+        assert_eq!(kemono.counts.iter().find(|c| c.client_id=="b").unwrap().waiting, 3);
+        assert_eq!(kemono.counts.iter().find(|c| c.client_id=="a").unwrap().waiting, 1, "the explicit post still goes to a");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

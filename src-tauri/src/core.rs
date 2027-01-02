@@ -5856,7 +5856,7 @@ impl Core {
             None => format!("{q:?}"),
         };
         if split_gifs {
-            cache_key.push_str(" booru-file-identity-v1");
+            cache_key.push_str(" booru-file-identity-v2");
         }
         // Path/hash changes without a new download can change these groups.
         // Retain the existing cached paging, but expire booru groups within
@@ -5933,11 +5933,12 @@ impl Core {
                 items,
             });
         }
+        let hydrus_clients = self.settings().hydrus.clients;
         let file_keys = |cands: &[LibraryCand]| -> Result<Vec<Option<(bool, String)>>> {
             let mut st = conn.prepare_cached(
-                "SELECT dest, sha256 FROM library_files
+                "SELECT dest, sha256, missing_at IS NULL FROM library_files
                  WHERE site = ?1 AND service = ?2 AND creator_id = ?3 AND post_id = ?4
-                   AND missing_at IS NULL AND extracted_to IS NULL ORDER BY id LIMIT 1"
+                   AND extracted_to IS NULL ORDER BY missing_at IS NOT NULL, id"
             )?;
             let mut at_path = conn.prepare_cached(
                 "SELECT DISTINCT sha256 FROM library_files WHERE dest = ?1
@@ -5946,9 +5947,17 @@ impl Core {
             let mut paths = HashMap::<String, HashSet<String>>::new();
             let mut identities = Vec::with_capacity(cands.len());
             for c in cands {
-                let file = st.query_row(params![c.0.as_str(), c.1, c.2, c.3], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
-                }).optional()?;
+                let mut file = None;
+                let mut rows = st.query(params![c.0.as_str(), c.1, c.2, c.3])?;
+                while let Some(r) = rows.next()? {
+                    let sha: Option<String> = r.get(1)?;
+                    if r.get::<_, bool>(2)? || sha.as_deref().is_some_and(|h|
+                        crate::hydrus_store::known_in_hydrus_on(&conn, &hydrus_clients, h))
+                    {
+                        file = Some((r.get::<_, String>(0)?, sha));
+                        break;
+                    }
+                }
                 let Some((path, sha)) = file else { identities.push(None); continue };
                 if let Some(sha) = crate::boorus::library_sha256(sha.as_deref()) {
                     // Two conflicting recorded hashes at one path never
@@ -5989,7 +5998,7 @@ impl Core {
                  LEFT JOIN downloads d ON d.dest = l.dest
                  WHERE (?1 IS NULL OR (l.site = ?1 AND l.post_id NOT LIKE 'booru-%'))
                    AND (?2 IS NULL OR l.post_id LIKE ?2 OR (
-                       l.post_id LIKE 'booru-%' AND l.missing_at IS NULL AND (
+                       l.post_id LIKE 'booru-%' AND (
                            EXISTS (SELECT 1 FROM booru_posts bp
                                    WHERE bp.booru = ?4 AND bp.md5 = lower(l.md5)
                                      AND (bp.sha256 IS NULL OR l.sha256 IS NULL OR bp.sha256 = lower(l.sha256)))
@@ -6172,7 +6181,7 @@ impl Core {
                     .map(|c| c.display_name.unwrap_or(c.name))
                     .or(cname);
             }
-            let booru = crate::boorus::booru_card(&conn, site, &service, &cid, &pid).map(|(card, title, tags)| {
+            let booru = crate::boorus::booru_card(&conn, &pid, &local).map(|(card, title, tags)| {
                 post.title = title;
                 post.tags = tags;
                 card
@@ -6430,7 +6439,10 @@ impl Core {
                     .map(|c| c.display_name.unwrap_or(c.name))
                     .or(cname.clone());
             }
-            let booru = crate::boorus::booru_card(&conn, site, &service, &cid, &pid).map(|(card, title, tags)| {
+            let local = if crate::boorus::is_booru_post(&pid) {
+                self.library_for_post(&conn, site, &service, &cid, &pid)?
+            } else { Vec::new() };
+            let booru = crate::boorus::booru_card(&conn, &pid, &local).map(|(card, title, tags)| {
                 post.title = title;
                 post.tags = tags;
                 card
@@ -8572,7 +8584,7 @@ mod favorites_tests {
         assert_eq!((first.total, first.next_offset, first.has_more), (Some(3), 1, true));
         assert_eq!(first.items[0].post.id, "booru-rule34xyz-710002");
         let stored: String = db.conn().unwrap().query_row(
-            "SELECT list FROM library_lists WHERE query LIKE '%identity-fixture%booru-file-identity-v1'",
+            "SELECT list FROM library_lists WHERE query LIKE '%identity-fixture%booru-file-identity-v2'",
             [], |r| r.get(0),
         ).unwrap();
         assert_eq!(serde_json::from_str::<serde_json::Value>(&stored).unwrap().as_array().unwrap().len(), 3);

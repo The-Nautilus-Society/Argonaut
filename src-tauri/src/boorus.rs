@@ -2508,6 +2508,7 @@ pub struct BooruListed {
     pub downloaded: bool,
     /// That file in the library (shown from disk instead of the booru).
     pub library_id: Option<i64>,
+    pub hydrus_only: bool,
     /// Its file is in the download queue (waiting, running or failed).
     pub queued: bool,
     /// On the blacklist: never downloaded.
@@ -2554,7 +2555,10 @@ fn merge_pages(pages: Vec<Vec<BooruListed>>) -> Vec<BooruListed> {
                     let first = &mut out[i];
                     first.also.push(BooruRef { booru: p.post.booru, id: p.post.id.clone(), url: p.post.url.clone() });
                     first.downloaded |= p.downloaded;
-                    first.library_id = first.library_id.or(p.library_id);
+                    if first.library_id.is_none() || (first.hydrus_only && p.library_id.is_some() && !p.hydrus_only) {
+                        first.library_id = p.library_id;
+                        first.hydrus_only = p.hydrus_only;
+                    }
                     first.queued |= p.queued;
                     first.blocked |= p.blocked;
                     if first.tag_blocked.is_none() {
@@ -3503,11 +3507,84 @@ mod browse_cache_tests {
         index_posts(&mut conn,"fixture","a",b,&[post]).unwrap();
         conn.execute("INSERT INTO library_files(site,service,creator_id,post_id,url,dest,name,completed_at)
             VALUES('pawchive','fixture','a','booru-rule34xyz-10','https://example.invalid/file','file','file',1)",[]).unwrap();
-        let counts = || conn.query_row(CREATOR_BOORU_PROGRESS, params!["fixture","a"],
+        let counts = || conn.query_row(CREATOR_BOORU_PROGRESS, params!["fixture","a","[]"],
             |r| Ok((r.get::<_,i64>(2)?,r.get::<_,i64>(3)?))).unwrap();
         assert_eq!(counts(), (1,1));
         conn.execute("UPDATE library_files SET missing_at=1",[]).unwrap();
         assert_eq!(counts(), (1,0));
+    }
+
+    #[test]
+    fn cleaned_booru_files_remain_available_from_hydrus() {
+        let root = tempfile::tempdir().unwrap();
+        let db = crate::db::Db::open(&root.path().join("hydrus-boorus.db")).unwrap();
+        let app = tauri::test::mock_app();
+        let http = Arc::new(crate::http::Http::new(db.clone()).unwrap());
+        http.network.set_paused(true);
+        let mut settings = crate::settings::Settings::default();
+        let client = crate::hydrus::HydrusClient { id: "fixture".into(), ..Default::default() };
+        settings.hydrus.clients = vec![client.clone()];
+        let core = Core::new(app.handle().clone(), db.clone(), http, settings, crate::storage::Dirs::for_test(root.path()));
+        let mut conn = db.conn().unwrap();
+        let b = Booru::parse("rule34xyz").unwrap();
+        let other = Booru::parse("danbooru").unwrap();
+        let sha = "ab".repeat(32);
+        let deleted = "cd".repeat(32);
+        let mapped = "ef".repeat(32);
+        let md5 = "12".repeat(16);
+        let mut posts: Vec<_> = (1..=4).map(|id| fixture(b,id,&[])).collect();
+        // Board ID, no provider hash.
+        posts[0].md5 = None;
+        posts[1].md5 = Some(md5.clone());
+        posts[2].md5 = None;
+        posts[3].md5 = None;
+        conn.execute("INSERT INTO booru_creators(service,creator_id,booru,search,source,count,checked_at,indexed_at)
+            VALUES('fixture','a',?1,'fixture','user',4,?2,?2)",params![b.key(),now()]).unwrap();
+        index_posts(&mut conn,"fixture","a",b,&posts).unwrap();
+        for (n, qid, hash, md5) in [(1,queue_post_id(&posts[0]),&sha,None),
+            (2,format!("booru-{}-9",other.key()),&sha,Some(&md5)),
+            (3,queue_post_id(&posts[2]),&deleted,None),
+            (4,queue_post_id(&posts[3]),&mapped,None)] {
+            conn.execute("INSERT INTO library_files(id,site,service,creator_id,post_id,url,dest,name,sha256,md5,completed_at,missing_at)
+                VALUES(?1,'pawchive','fixture','a',?2,?3,?3,'file.jpg',?4,?5,1,1)",
+                params![n,qid,format!("gone-{n}"),hash,md5]).unwrap();
+        }
+        conn.execute("INSERT INTO hydrus_files(client_id,sha256,state,ext,checked_at)
+                 VALUES('fixture',?1,'present','.jpg',1),('fixture',?2,'deleted','.jpg',1)",params![sha,deleted]).unwrap();
+        // An unconfigured client must not make a missing file downloaded.
+        conn.execute("INSERT INTO hydrus_files(client_id,sha256,state,ext,checked_at)
+                 VALUES('removed',?1,'present','.jpg',1)",[&deleted]).unwrap();
+        let shard = root.path().join("fef");
+        std::fs::create_dir(&shard).unwrap();
+        let actual = shard.join(format!("{mapped}.jpg"));
+        std::fs::write(&actual,b"fixture").unwrap();
+        conn.execute("INSERT INTO hydrus_folders(client_id,prefix,dir) VALUES('fixture','ef',?1)",[shard.to_string_lossy().as_ref()]).unwrap();
+        conn.execute("INSERT INTO hydrus_disk_matches(client_id,sha256,suffix) VALUES('fixture',?1,'.jpg')",[&mapped]).unwrap();
+        let asks: Vec<_> = posts.iter().map(|p| BooruStateAsk { booru: b.key().into(), id:p.id.clone(), md5:p.md5.clone() }).collect();
+        let ids = |states: Vec<BooruState>| states.into_iter().map(|s| s.library_id).collect::<Vec<_>>();
+        assert_eq!(ids(booru_states(&conn,&asks,&[client.clone()]).unwrap()),vec![Some(1),Some(2),None,None]);
+        assert_eq!(ids(booru_states(&conn,&asks,&[]).unwrap()),vec![None;4]);
+        let listed = list_posts(&conn,posts.clone(),&TagBlacklist::new(std::iter::empty()),&[client.clone()]).unwrap();
+        assert_eq!(listed.iter().map(|p| p.downloaded).collect::<Vec<_>>(),vec![true,true,false,false]);
+        assert_eq!(listed.iter().map(|p| p.hydrus_only).collect::<Vec<_>>(),vec![true,true,false,false]);
+        let progress = core.creator_booru_progress("fixture","a").unwrap();
+        assert_eq!(progress[&b].have,2);
+        let local = core.local_files(crate::sites::SiteId::Pawchive,"fixture","a",&queue_post_id(&posts[0])).unwrap();
+        let card = booru_card(&conn,&queue_post_id(&posts[0]),&local).unwrap().0;
+        assert_eq!(card.library_id,Some(1));
+        assert!(card.hydrus_only);
+        assert_eq!(crate::hydrus_store::library_file_in_hydrus(&core,4).as_deref(),actual.to_str());
+        // Only the exact provider ID is already handled. Cross-provider
+        // aliases still go through the worker for source metadata/routing.
+        // Unknown/deleted/mapped-only rows are not confirmed membership hits.
+        drop(conn);
+        let queued = core.queue_booru_posts(crate::sites::SiteId::Pawchive,"fixture","a","fixture",&posts,0,false).unwrap();
+        assert_eq!(queued.had,1);
+        assert_eq!(queued.queued,3);
+        std::fs::remove_file(&actual).unwrap();
+        let conn = db.conn().unwrap();
+        assert_eq!(ids(booru_states(&conn,&asks,&[client]).unwrap()),vec![Some(1),Some(2),None,None]);
+        assert_eq!(crate::hydrus_store::library_file_in_hydrus(&core,4),None);
     }
 
     #[test]
@@ -3516,11 +3593,11 @@ mod browse_cache_tests {
         let path = root.path().join("my-creators.db");
         let plan = |conn: &r2d2_sqlite::rusqlite::Connection| {
             let mut st = conn.prepare(&format!("EXPLAIN QUERY PLAN {CREATOR_BOORU_PROGRESS}")).unwrap();
-            let rows = st.query_map(params!["patreon", "a"], |r| r.get::<_, String>(3)).unwrap();
+            let rows = st.query_map(params!["patreon", "a", "[]"], |r| r.get::<_, String>(3)).unwrap();
             rows.collect::<r2d2_sqlite::rusqlite::Result<Vec<_>>>().unwrap()
         };
         let counts = |conn: &r2d2_sqlite::rusqlite::Connection| {
-            conn.query_row(CREATOR_BOORU_PROGRESS, params!["patreon", "a"],
+            conn.query_row(CREATOR_BOORU_PROGRESS, params!["patreon", "a", "[]"],
                 |r| Ok((r.get::<_, i64>(2)?, r.get::<_, i64>(3)?))).unwrap()
         };
         // Recreate the already-versioned Testing 588 schema and a library
@@ -3753,7 +3830,21 @@ const CREATOR_BOORU_PROGRESS: &str = "SELECT c.booru, c.indexed_at IS NOT NULL A
                            AND EXISTS (SELECT 1 FROM library_files l WHERE l.sha256 = p.sha256 AND l.missing_at IS NULL AND l.extracted_to IS NULL))
                        OR EXISTS (SELECT 1 FROM library_files l
                                   WHERE l.post_id = 'booru-' || p.booru || '-' || p.post_id
-                                    AND l.missing_at IS NULL AND l.extracted_to IS NULL)))
+                                    AND l.missing_at IS NULL AND l.extracted_to IS NULL)
+                       OR EXISTS (SELECT 1 FROM library_files l
+                                  WHERE l.md5 = p.md5 AND l.missing_at IS NOT NULL AND l.extracted_to IS NULL
+                                    AND (p.sha256 IS NULL OR p.sha256 = l.sha256)
+                                    AND EXISTS (SELECT 1 FROM hydrus_files h WHERE h.sha256 = l.sha256 AND h.state = 'present'
+                                                AND h.client_id IN (SELECT value FROM json_each(?3))))
+                       OR EXISTS (SELECT 1 FROM library_files l
+                                  WHERE l.sha256 = p.sha256 AND l.missing_at IS NOT NULL AND l.extracted_to IS NULL
+                                    AND EXISTS (SELECT 1 FROM hydrus_files h WHERE h.sha256 = l.sha256 AND h.state = 'present'
+                                                AND h.client_id IN (SELECT value FROM json_each(?3))))
+                       OR EXISTS (SELECT 1 FROM library_files l
+                                  WHERE l.post_id = 'booru-' || p.booru || '-' || p.post_id
+                                    AND l.missing_at IS NOT NULL AND l.extracted_to IS NULL
+                                    AND EXISTS (SELECT 1 FROM hydrus_files h WHERE h.sha256 = l.sha256 AND h.state = 'present'
+                                                AND h.client_id IN (SELECT value FROM json_each(?3))))))
              FROM booru_creators c WHERE c.service = ?1 AND c.creator_id = ?2";
 
 impl Core {
@@ -3827,8 +3918,10 @@ impl Core {
         let mut st = conn.prepare_cached(
             CREATOR_BOORU_PROGRESS,
         )?;
+        let clients = self.settings().hydrus.clients;
+        let ids = serde_json::to_string(&clients.iter().map(|c| &c.id).collect::<Vec<_>>())?;
         let rows = st
-            .query_map(params![service, creator_id], |r| {
+            .query_map(params![service, creator_id, ids], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?))
             })?
             .flatten()
@@ -4211,13 +4304,14 @@ impl Core {
         if let Some(offset) = offset {
             let db = self.db.clone();
             let (svc, id, tags) = (service.to_owned(), creator_id.to_owned(), tags.clone());
+            let clients = self.settings().hydrus.clients;
             let cached = tauri::async_runtime::spawn_blocking(move || -> Result<Option<BooruPage>> {
                 let conn = db.conn()?;
                 let (posts, more) = cached_creator_gallery_page(&conn,&svc,&id,b,offset)?;
                 let complete = cached_creator_complete(&conn,&svc,&id,b,true)?;
                 if posts.is_empty() && !complete { return Ok(None); }
                 let next = (more || !complete).then(|| format!("cached:{}",offset+posts.len() as i64));
-                Ok(Some(BooruPage { items:list_posts(&conn,posts,&tags)?,next }))
+                Ok(Some(BooruPage { items:list_posts(&conn,posts,&tags,&clients)?,next }))
             }).await.map_err(|e| Error::other(e.to_string()))??;
             if let Some(page) = cached { return Ok(page); }
         }
@@ -4235,10 +4329,11 @@ impl Core {
         let (svc,id)=(service.to_owned(),creator_id.to_owned());
         let resume_locally = offset.is_some_and(|n| n==0 || native.is_some());
         let saved_next=next.clone();
+        let clients = self.settings().hydrus.clients;
         let items = tauri::async_runtime::spawn_blocking(move || -> Result<Vec<BooruListed>> {
             let mut conn=db.conn()?;
             save_creator_listing_page(&mut conn,&svc,&id,b,&search,native.as_deref(),saved_next.as_deref(),&posts)?;
-            list_posts(&conn,posts,&tags)
+            list_posts(&conn,posts,&tags,&clients)
         }).await.map_err(|e| Error::other(e.to_string()))??;
         let next = next.map(|n| if resume_locally {
             format!("cached:{}",offset.unwrap_or(0)+items.len() as i64)
@@ -4257,6 +4352,7 @@ impl Core {
             if cursor.is_some() { return Ok(BooruPage { items: Vec::new(), next: None }); }
             let db = self.db.clone();
             let settings = self.settings().boorus;
+            let clients = self.settings().hydrus.clients;
             return tauri::async_runtime::spawn_blocking(move || {
                 let conn = db.conn()?;
                 let (md5, sha) = match &hash {
@@ -4267,7 +4363,7 @@ impl Core {
                 let posts = posts_by_hash(&conn, md5, sha)?.into_iter()
                     .filter(|p| scope.contains(&p.booru)).collect();
                 let tags = TagBlacklist::new(settings.blocked_tags.iter()).with_boorus(&settings);
-                let items = list_posts(&conn, posts, &tags)?;
+                let items = list_posts(&conn, posts, &tags, &clients)?;
                 let items = if only.is_some() { items } else { merge_pages(vec![items]) };
                 Ok::<_, Error>(BooruPage { items, next: None })
             }).await.map_err(|e| Error::other(e.to_string()))?;
@@ -4287,6 +4383,7 @@ impl Core {
             async move {
                 let db = self.db.clone();
                 let tags = (*tags).clone();
+                let clients = self.settings().hydrus.clients;
                 let cached = mode == BrowseCache::Cached;
                 let (posts, next) = if cached {
                     (Vec::new(), None)
@@ -4331,7 +4428,7 @@ impl Core {
                             (posts, next)
                         }
                     };
-                    Ok::<_, Error>((list_posts(&conn, posts, &tags)?, next))
+                    Ok::<_, Error>((list_posts(&conn, posts, &tags, &clients)?, next))
                 })
                 .await
                 .map_err(|e| Error::other(e.to_string()))??;
@@ -4703,6 +4800,7 @@ pub struct BooruCard {
     pub url: String,
     /// The downloaded file (its thumbnail and the file itself).
     pub library_id: Option<i64>,
+    pub hydrus_only: bool,
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub site_post: Option<SitePostRef>,
@@ -4713,28 +4811,15 @@ pub struct BooruCard {
 /// title.
 pub fn booru_card(
     conn: &crate::db::Conn,
-    site: crate::sites::SiteId,
-    service: &str,
-    creator_id: &str,
     post_id: &str,
+    local: &[crate::core::LocalFile],
 ) -> Option<(BooruCard, String, Vec<String>)> {
     let (b, id) = parse_queue_post_id(post_id)?;
-    let file: Option<(i64, String, Option<String>, Option<String>)> = conn
-        .query_row(
-            "SELECT id, name, md5, sha256, dest FROM library_files
-             WHERE site = ?1 AND service = ?2 AND creator_id = ?3 AND post_id = ?4 AND missing_at IS NULL
-             ORDER BY id LIMIT 1",
-            params![site.as_str(), service, creator_id, post_id],
-            |r| {
-                let name: String = r.get(1)?;
-                let dest: String = r.get(4)?;
-                let name = resolved_saved_name(post_id, &name, &dest).unwrap_or(name);
-                Ok((r.get(0)?, name, r.get(2)?, r.get(3)?))
-            },
-        )
-        .optional()
-        .ok()
-        .flatten();
+    let file = local.iter().find(|f| f.extracted_to.is_none()).map(|f| {
+        let md5: Option<String> = conn.query_row("SELECT md5 FROM library_files WHERE id = ?1", [f.id], |r| r.get(0))
+            .optional().ok().flatten().flatten();
+        (f.id, f.name.clone(), md5, f.sha256.clone(), f.hydrus_only)
+    });
     let indexed: Option<(Option<String>, Option<String>, Option<String>, Option<String>)> = conn
         .query_row(
             "SELECT url, (SELECT tags FROM booru_post_tags_read t WHERE t.booru = p.booru AND t.post_id = p.post_id),
@@ -4764,6 +4849,7 @@ pub fn booru_card(
             url: indexed.and_then(|i| i.0).unwrap_or_else(|| b.post_url(&id)),
             post_id: id,
             library_id: file.as_ref().map(|f| f.0),
+            hydrus_only: file.as_ref().is_some_and(|f| f.4),
             name: file.map(|f| f.1),
             site_post,
         },
@@ -4776,40 +4862,77 @@ fn md5_of_post(p: &BooruPost) -> Option<String> {
     p.md5.as_ref().map(|m| m.to_ascii_lowercase())
 }
 
+/// The same saved file by provider post ID or exact digest. Hydrus membership
+/// is checked only for configured clients using confirmed cached membership.
+/// No filesystem or API requests (mapped paths may be on an offline NAS).
+fn booru_saved_file(
+    conn: &r2d2_sqlite::rusqlite::Connection,
+    clients: &[crate::hydrus::HydrusClient],
+    booru: &str,
+    id: &str,
+    md5: Option<&str>,
+    exact_only: bool,
+) -> Result<Option<(i64, bool)>> {
+    let qid = format!("booru-{booru}-{id}");
+    let sha: Option<String> = conn.prepare_cached(
+        "SELECT sha256 FROM booru_posts WHERE booru = ?1 AND post_id = ?2")?.query_row(
+        params![booru, id], |r| r.get(0),
+    ).optional()?.flatten();
+    let sha = library_sha256(sha.as_deref());
+    let md5 = md5.map(str::to_ascii_lowercase);
+    // Prefer an active Argonaut copy. Keep the old local deduplication
+    // semantics, and avoid matching a cross-provider conflicting SHA-256.
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, sha256, missing_at IS NULL FROM library_files
+         WHERE post_id = ?1 AND extracted_to IS NULL
+         UNION
+         SELECT id, sha256, missing_at IS NULL FROM library_files
+         WHERE NOT ?4 AND md5 = ?2 AND extracted_to IS NULL
+           AND (?3 IS NULL OR sha256 IS NULL OR sha256 = ?3)
+         UNION
+         SELECT id, sha256, missing_at IS NULL FROM library_files
+         WHERE NOT ?4 AND sha256 = ?3 AND extracted_to IS NULL
+         ORDER BY 3 DESC, 1"
+    )?;
+    let mut rows = stmt.query(params![qid, md5, sha, exact_only])?;
+    while let Some(row) = rows.next()? {
+        let local: bool = row.get(2)?;
+        if local { return Ok(Some((row.get(0)?, false))); }
+        let hash: Option<String> = row.get(1)?;
+        if let Some(hash) = library_sha256(hash.as_deref()) {
+            if crate::hydrus_store::known_in_hydrus_on(conn, clients, &hash) {
+                return Ok(Some((row.get(0)?, true)));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Booru posts as listed: downloaded, queued, blacklisted (by file or tag),
 /// and the site post with the same file.
-fn list_posts(conn: &crate::db::Conn, posts: Vec<BooruPost>, tags: &TagBlacklist) -> Result<Vec<BooruListed>> {
-    let mut have = conn.prepare_cached(
-        "SELECT id FROM library_files WHERE md5 = ?1 AND missing_at IS NULL AND extracted_to IS NULL
-         ORDER BY id LIMIT 1",
-    )?;
-    // Boorus that give no MD5 (rule34.xyz): its own download, by post.
-    let mut by_post = conn.prepare_cached(
-        "SELECT id FROM library_files WHERE post_id = ?1 AND missing_at IS NULL AND extracted_to IS NULL ORDER BY id LIMIT 1",
-    )?;
+fn list_posts(conn: &crate::db::Conn, posts: Vec<BooruPost>, tags: &TagBlacklist,
+              clients: &[crate::hydrus::HydrusClient]) -> Result<Vec<BooruListed>> {
     let mut queued = conn.prepare_cached("SELECT 1 FROM downloads WHERE post_id = ?1 AND status != 'done' LIMIT 1")?;
     let mut blocked = conn.prepare_cached("SELECT 1 FROM booru_blocked WHERE (booru = ?1 AND post_id = ?2) OR (?3 IS NOT NULL AND md5 = ?3)
              UNION ALL SELECT 1 FROM blocked_files WHERE ?3 IS NOT NULL AND md5 = ?3 COLLATE NOCASE LIMIT 1")?;
-    Ok(posts
+    posts
         .into_iter()
         .map(|p| {
-            let library_id: Option<i64> = p
-                .md5
-                .as_ref()
-                .and_then(|m| have.query_row([m.to_ascii_lowercase()], |r| r.get(0)).ok())
-                .or_else(|| by_post.query_row([queue_post_id(&p)], |r| r.get(0)).ok());
-            BooruListed {
+            let file = booru_saved_file(conn, clients, p.booru.key(), &p.id, p.md5.as_deref(), false)?;
+            let library_id = file.map(|(id, _)| id);
+            Ok(BooruListed {
                 downloaded: library_id.is_some(),
                 library_id,
+                hydrus_only: file.is_some_and(|(_, hydrus_only)| hydrus_only),
                 queued: queued.exists([queue_post_id(&p)]).unwrap_or(false),
                 blocked: blocked.exists(params![p.booru.key(), p.id, md5_of_post(&p)]).unwrap_or(false),
                 site_post: site_post_for(conn, p.md5.as_deref(), None),
                 tag_blocked: tags.hit_file(conn, &p),
                 also: Vec::new(),
                 post: p,
-            }
+            })
         })
-        .collect())
+        .collect()
 }
 
 /// One listed post's download state, read again from the database alone
@@ -4828,6 +4951,7 @@ pub struct BooruState {
     pub id: String,
     pub downloaded: bool,
     pub library_id: Option<i64>,
+    pub hydrus_only: bool,
     pub queued: bool,
 }
 
@@ -4882,28 +5006,20 @@ pub fn tag_creators(conn: &crate::db::Conn) -> Result<Vec<TagCreator>> {
     Ok(out)
 }
 
-pub fn booru_states(conn: &crate::db::Conn, asks: &[BooruStateAsk]) -> Result<Vec<BooruState>> {
-    let mut by_md5 = conn.prepare_cached(
-        "SELECT id FROM library_files WHERE md5 = ?1 AND missing_at IS NULL AND extracted_to IS NULL
-         ORDER BY id LIMIT 1",
-    )?;
-    let mut by_post = conn.prepare_cached(
-        "SELECT id FROM library_files WHERE post_id = ?1 AND missing_at IS NULL AND extracted_to IS NULL ORDER BY id LIMIT 1",
-    )?;
+pub fn booru_states(conn: &crate::db::Conn, asks: &[BooruStateAsk],
+                    clients: &[crate::hydrus::HydrusClient]) -> Result<Vec<BooruState>> {
     let mut queued = conn.prepare_cached("SELECT 1 FROM downloads WHERE post_id = ?1 AND status != 'done' LIMIT 1")?;
     let mut out = Vec::with_capacity(asks.len());
     for a in asks {
         let qid = format!("booru-{}-{}", a.booru, a.id);
-        let library_id: Option<i64> = a
-            .md5
-            .as_ref()
-            .and_then(|m| by_md5.query_row([m.to_ascii_lowercase()], |r| r.get(0)).ok())
-            .or_else(|| by_post.query_row([&qid], |r| r.get(0)).ok());
+        let file = booru_saved_file(conn, clients, &a.booru, &a.id, a.md5.as_deref(), false)?;
+        let library_id = file.map(|(id, _)| id);
         out.push(BooruState {
             booru: a.booru.clone(),
             id: a.id.clone(),
             downloaded: library_id.is_some(),
             library_id,
+            hydrus_only: file.is_some_and(|(_, hydrus_only)| hydrus_only),
             queued: queued.exists([&qid]).unwrap_or(false),
         });
     }
@@ -5174,9 +5290,6 @@ impl Core {
             // This booru post's file is downloaded already. (The same file
             // under another post is queued all the same: the download sees
             // it's there and links it without fetching it.)
-            let mut have = tx.prepare_cached(
-                "SELECT 1 FROM library_files WHERE post_id = ?1 AND missing_at IS NULL LIMIT 1",
-            )?;
             let mut blocked = tx.prepare_cached("SELECT 1 FROM booru_blocked WHERE (booru = ?1 AND post_id = ?2) OR (?3 IS NOT NULL AND md5 = ?3)
              UNION ALL SELECT 1 FROM blocked_files WHERE ?3 IS NOT NULL AND md5 = ?3 COLLATE NOCASE LIMIT 1")?;
             let mut insert = tx.prepare_cached(
@@ -5207,6 +5320,11 @@ impl Core {
                     out.tag_blocked += 1;
                     continue;
                 }
+                if booru_saved_file(&tx, &s.hydrus.clients, p.booru.key(), &p.id, p.md5.as_deref(), true)?.is_some()
+                {
+                    out.had += 1;
+                    continue;
+                }
                 // Shared metadata and some listings omit the direct file URL.
                 // Queue the canonical post URL; the worker resolves it on demand.
                 let page = (p.file_url.is_none() && p.hidden.is_none() && p.booru.valid_post_id(&p.id))
@@ -5216,10 +5334,6 @@ impl Core {
                     continue;
                 };
                 let md5 = p.md5.as_ref().map(|m| m.to_ascii_lowercase());
-                if have.exists([&queue_id]).unwrap_or(false) {
-                    out.had += 1;
-                    continue;
-                }
                 let ext = url_ext(url).filter(|_| page.is_none()).unwrap_or_else(|| "bin".into());
                 let name = format!("{}.{ext}", p.id);
                 let dest = dir.join(format!("{}-{name}", p.booru.key()));
@@ -6525,6 +6639,7 @@ mod tests {
             },
             downloaded: false,
             library_id: None,
+            hydrus_only: false,
             queued: false,
             blocked: id == "b2",
             site_post: None,

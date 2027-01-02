@@ -578,6 +578,10 @@ CREATE TABLE IF NOT EXISTS hydrus_sync (
 CREATE INDEX IF NOT EXISTS hydrus_sync_library_notes ON hydrus_sync (library_id, updated_at DESC)
 WHERE error IS NOT NULL;
 
+-- Failed-import recovery list. Successful sync rows never enter this index.
+CREATE INDEX IF NOT EXISTS hydrus_sync_failures ON hydrus_sync (client_id, updated_at DESC, library_id DESC)
+WHERE state IN ('retry','skipped') AND error IS NOT NULL;
+
 -- Hydrus Network: tags of the kinds that can be taken back (tag rules,
 -- post tags) as last sent for a library file, {service key: [tag]}.
 CREATE TABLE IF NOT EXISTS hydrus_sent_tags (
@@ -615,6 +619,14 @@ CREATE TABLE IF NOT EXISTS hydrus_creator_tags (
     -- {client id: config id}: the creator's Hydrus config per client.
     presets      TEXT,
     updated_at   INTEGER NOT NULL,
+    PRIMARY KEY (site, service, creator_id)
+) WITHOUT ROWID;
+
+-- High-priority import creators; only explicit priorities need a row.
+CREATE TABLE IF NOT EXISTS hydrus_creator_priorities (
+    site       TEXT NOT NULL,
+    service    TEXT NOT NULL,
+    creator_id TEXT NOT NULL,
     PRIMARY KEY (site, service, creator_id)
 ) WITHOUT ROWID;
 

@@ -63,8 +63,8 @@ export function HydrusCreatorsView({ all, q, settings }: { all: ManagedCreator[]
         const sum = new Map<string, ClientCounts>();
         for (const e of entries)
           for (const x of e.counts) {
-            const cur = sum.get(x.clientId) ?? { clientId: x.clientId, sent: 0, waiting: 0, notSent: 0 };
-            sum.set(x.clientId, { ...cur, sent: cur.sent + x.sent, waiting: cur.waiting + x.waiting, notSent: cur.notSent + x.notSent });
+            const cur = sum.get(x.clientId) ?? { clientId: x.clientId, sent: 0, waiting: 0, retrying: 0, held: 0, deleted: 0, notSent: 0 };
+            sum.set(x.clientId, { ...cur, sent: cur.sent + x.sent, waiting: cur.waiting + x.waiting, retrying: cur.retrying + x.retrying, held: cur.held + x.held, deleted: cur.deleted + x.deleted, notSent: cur.notSent + x.notSent });
           }
         const now = own ?? inherited;
         return {
@@ -74,7 +74,7 @@ export function HydrusCreatorsView({ all, q, settings }: { all: ManagedCreator[]
           inherited,
           inheritFrom,
           clients: now,
-          counts: now.map((id) => sum.get(id) ?? { clientId: id, sent: 0, waiting: 0, notSent: 0 }),
+          counts: [...new Set([...now, ...sum.keys()])].map((id) => sum.get(id) ?? { clientId: id, sent: 0, waiting: 0, retrying: 0, held: 0, deleted: 0, notSent: 0 }),
           postPicks: entries.reduce((a, e) => a + e.postPicks, 0),
         };
       })
@@ -102,8 +102,8 @@ export function HydrusCreatorsView({ all, q, settings }: { all: ManagedCreator[]
     const t = new Map<string, ClientCounts>();
     for (const r of rows)
       for (const x of r.counts) {
-        const cur = t.get(x.clientId) ?? { clientId: x.clientId, sent: 0, waiting: 0, notSent: 0 };
-        t.set(x.clientId, { ...cur, sent: cur.sent + x.sent, waiting: cur.waiting + x.waiting, notSent: cur.notSent + x.notSent });
+        const cur = t.get(x.clientId) ?? { clientId: x.clientId, sent: 0, waiting: 0, retrying: 0, held: 0, deleted: 0, notSent: 0 };
+        t.set(x.clientId, { ...cur, sent: cur.sent + x.sent, waiting: cur.waiting + x.waiting, retrying: cur.retrying + x.retrying, held: cur.held + x.held, deleted: cur.deleted + x.deleted, notSent: cur.notSent + x.notSent });
       }
     return [...t.values()];
   }, [rows]);

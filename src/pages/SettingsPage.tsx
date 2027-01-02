@@ -9,6 +9,7 @@ import { open, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { api, type BooruAccount, type BooruKey, type CleanupPlan, type DiskUsage, type HydrusClient, type HydrusStatus, type MoveProgress, type Settings } from "../lib/api";
 import { HydrusDot, STATE_LABEL } from "../components/HydrusLights";
 import { HydrusPicker } from "../components/HydrusPicker";
+import { HydrusImportFailures } from "../components/HydrusImportFailures";
 import { useSites } from "../lib/site";
 import { DATE_FORMATS, formatBytes, type DateFormat } from "../lib/media";
 import { notify } from "../components/Toasts";
@@ -1275,7 +1276,7 @@ function HydrusCard({ s, set }: { s: Settings; set: <K extends keyof Settings>(k
         return;
       }
       const ok = await ask(
-        `Delete The Argonaut's copy of files Hydrus has?\n\n${planText(plan)}\n\nFrom now on this runs after files are sent. Save the settings to turn it on.`,
+        `Delete The Argonaut's copy of files Hydrus has?\n\n${planText(plan)}\n\nFrom now on this runs after sending or periodically while the import queue is busy. Pausing imports also pauses automatic cleanup. Save the settings to turn it on.`,
       );
       if (!ok) return;
     }
@@ -1291,7 +1292,8 @@ function HydrusCard({ s, set }: { s: Settings; set: <K extends keyof Settings>(k
         `Deleted ${r.files} files (${formatBytes(r.bytes)})` +
           (r.folders ? `, ${r.folders} empty folders` : "") +
           (r.kept ? `; kept ${r.kept} Hydrus didn't confirm or that changed` : "") +
-          (r.failed ? `; ${r.failed} couldn't be deleted` : ""),
+          (r.failed ? `; ${r.failed} couldn't be deleted` : "") +
+          `; ${r.destinationVerified} destination byte checks, ${r.destinationApiOnly} API-only confirmations`,
       );
     } catch (e) {
       notify(String(e), "err");
@@ -1575,7 +1577,7 @@ function HydrusClientRow({
     }
   };
   const resend = async () => {
-    if (!(await ask(`Send everything to “${c.name}” again? Files it has only get their tags, URLs and notes again.`))) return;
+    if (!(await ask(`Send everything to “${c.name}” again? Files it has only get their tags, URLs and notes again. Previously failed or held files keep their retry state; use Failed and held imports to retry them individually.`))) return;
     await api.hydrusResend(c.id);
     notify(`${c.name}: sending again`);
   };
@@ -1728,7 +1730,7 @@ function HydrusClientRow({
             Reclaim redundant previews
           </button>
           {busy === "thumbs" && <button className="btn" onClick={() => void api.hydrusCancelThumbnails()}>Cancel processing</button>}
-          <button className="btn" onClick={() => void resend()} title="Send all files and their tags, URLs and notes again">
+          <button className="btn" onClick={() => void resend()} title="Send all ordinary files and metadata again without resetting failed imports">
             Send everything again
           </button>
           <button
@@ -1786,6 +1788,7 @@ function HydrusClientRow({
           </button>
         </div>
       )}
+      {saved && <HydrusImportFailures clientId={c.id} />}
       {requestErr && (
         <p className="err small">
           {requestErr}

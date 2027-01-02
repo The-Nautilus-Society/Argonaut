@@ -20,7 +20,7 @@ export function HydrusDot({ state }: { state: HydrusState }) {
 }
 
 /** The Hydrus clients' status lights in the lower left of the window, one
- *  per client, with its name and latest message. Click: Hydrus settings. */
+ *  per client, with its name and latest message. Click: Hydrus Sync. */
 export function HydrusLights() {
   const qc = useQueryClient();
   const nav = useNavigate();
@@ -39,11 +39,11 @@ export function HydrusLights() {
             c.activity,
             c.synced || c.pending ? `${c.synced.toLocaleString()} files in Hydrus, ${c.pending.toLocaleString()} waiting` : "",
             c.foldersUnreachable ? `${c.foldersUnreachable} of ${c.folders} storage folders can't be reached` : "",
-            "Click for Hydrus settings",
+            "Click for Hydrus Sync",
           ]
             .filter(Boolean)
             .join("\n")}
-          onClick={() => nav("/settings#hydrus")}
+          onClick={() => nav("/hydrus-sync")}
         >
           <HydrusDot state={c.state} />
           <span className="name ellipsis">{c.name}</span>

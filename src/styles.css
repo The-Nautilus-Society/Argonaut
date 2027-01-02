@@ -824,6 +824,18 @@ summary.skipped-head { cursor: pointer; }
 .hydrus-tag-rule input.small { width: 120px; }
 @media (max-width: 720px) { .hydrus-tag-rule { grid-template-columns: 1fr; } }
 .hydrus-tag-details summary { cursor: pointer; }
+.hydrus-import-failure { border-top: 1px solid var(--line); padding: 10px 0; overflow-wrap: anywhere; }
+.hydrus-sync-clients { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(340px,100%),1fr)); gap: 12px; margin: 12px 0 18px; }
+.hydrus-sync-progress { display: grid; gap: 4px; }
+.hydrus-sync-bar { height: 8px; background: var(--bg-3); border-radius: 5px; overflow: hidden; display: flex; }
+.hydrus-sync-bar span { background: var(--ok); }
+.hydrus-sync-bar .held { background: var(--warn); }
+.hydrus-sync-bar .deleted { background: var(--muted); }
+.hydrus-sync-list { height: max(220px,calc(100vh - 380px)); overflow: auto; margin-top: 10px; }
+.hydrus-sync-row { display: grid; grid-template-columns: minmax(160px, 1fr) minmax(250px, 2fr); gap: 18px; padding: 12px; border-bottom: 1px solid var(--line); }
+.hydrus-sync-row .btn { align-self: start; }
+@media (max-width: 620px) { .hydrus-sync-row { grid-template-columns: 1fr; gap: 8px; } }
+
 .hydrus-tag-rule .row { gap: 4px 16px; }
 .hydrus-tags-pop { width: 320px; }
 .hydrus-tags-pop input, .hydrus-tags-pop select { width: 100%; }
