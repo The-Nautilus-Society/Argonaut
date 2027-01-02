@@ -62,12 +62,12 @@ function creatorRows(managed: ManagedCreator[], overview: CreatorHydrus[]): Crea
   return [...new Set(groups.values())];
 }
 
-function Progress({ counts }: { counts: ClientCounts }) {
+function Progress({ counts, label = "synced" }: { counts: ClientCounts; label?: string }) {
   const n = total(counts);
   const done = n ? Math.floor(ratio(counts) * 100) : 0;
   return <div className="hydrus-sync-progress">
     <div className="row between small">
-      <span>{counts.sent.toLocaleString()} / {n.toLocaleString()} synced</span>
+      <span>{counts.sent.toLocaleString()} / {n.toLocaleString()} {label}</span>
       <strong>{n ? `${done}%` : "—"}</strong>
     </div>
     <div className="hydrus-sync-bar" role="progressbar" aria-label="Hydrus sync progress" aria-valuenow={done} aria-valuemax={100}>
@@ -88,6 +88,7 @@ export function HydrusSyncPage() {
   const qc = useQueryClient();
   const settings = useQuery({ queryKey: ["settings"], queryFn: api.settings });
   const overview = useQuery({ queryKey: ["hydrusOverview"], queryFn: api.hydrusCreatorOverview, refetchInterval: 30_000 });
+  const booruOverview = useQuery({ queryKey: ["hydrusBooruOverview"], queryFn: api.hydrusBooruOverview, refetchInterval: 60_000 });
   const managed = useQuery({ queryKey: ["managedCreators"], queryFn: api.managedCreators, staleTime: 60_000 });
   const controls = useQuery({ queryKey: ["hydrusSyncControls"], queryFn: api.hydrusSyncControls });
   const statuses = useQuery(hydrusStatusQuery);
@@ -146,6 +147,7 @@ export function HydrusSyncPage() {
     estimateSize: () => 96, overscan: 8, getItemKey: (i) => keyOf(rows[i].identity) });
   const refresh = () => {
     void overview.refetch();
+    void booruOverview.refetch();
     void managed.refetch();
     void controls.refetch();
     void statuses.refetch();
@@ -174,6 +176,27 @@ export function HydrusSyncPage() {
         </section>;
       })}
     </div>
+    <section className="card stack">
+      <h2>Booru sync progress</h2>
+      <p className="muted small">Known library files and known Hydrus copies only. Each hash counts once per site and destination; sites overlap and are not added to the overall totals.</p>
+      {booruOverview.isPending && <p className="muted small"><span className="spinner" /> Counting matched hashes…</p>}
+      {booruOverview.isError && <p className="err">{String(booruOverview.error)}</p>}
+      {booruOverview.data?.map((r) => {
+        const counts = r.counts.filter((c) => !clientFilter || c.clientId === clientFilter);
+        if (clientFilter && !counts.length) return null;
+        return <div className="hydrus-sync-row" key={r.booru}>
+          <strong>{r.label}</strong>
+          <div className="stack">
+            {!counts.length && <span className="muted small">No known files</span>}
+            {counts.map((c) => <div key={c.clientId}>
+              <b className="small">{clients.find((x) => x.id === c.clientId)?.name ?? c.clientId}</b>
+              <Progress counts={c} label="present" />
+            </div>)}
+          </div>
+        </div>;
+      })}
+      {booruOverview.isSuccess && !booruOverview.data?.length && <span className="muted small">No Booru sites or matching files.</span>}
+    </section>
     <div className="row gap wrap">
       <h2 className="grow">Creator sync progress</h2>
       <input placeholder="Find creator…" aria-label="Find creator" value={query} onChange={(e) => { setQuery(e.target.value); scroll.current?.scrollTo(0, 0); }} />

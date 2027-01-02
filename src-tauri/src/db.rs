@@ -209,6 +209,8 @@ impl Db {
         let conn = self.conn()?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         conn.execute_batch(SCHEMA)?;
+        // Old passwords have no verified mirror provenance and remain private.
+        add_column_if_missing(&conn, "archive_passwords", "public_mirror_sha")?;
         add_typed_column_if_missing(&conn, "booru_scan_windows", "cursor", "TEXT")?;
         add_typed_column_if_missing(&conn, "booru_gap_audit_queue", "matched", "INTEGER")?;
         add_typed_column_if_missing(&conn, "booru_scan_windows", "checks", "INTEGER NOT NULL DEFAULT 0")?;
@@ -406,6 +408,11 @@ impl Db {
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS library_files_dest_nocase ON library_files (dest COLLATE NOCASE);
              CREATE INDEX IF NOT EXISTS downloads_dest_nocase ON downloads (dest COLLATE NOCASE);"
+        )?;
+        #[cfg(windows)]
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS downloads_pending_normalized_dest
+             ON downloads (replace(dest,char(92),'/') COLLATE NOCASE) WHERE status != 'done';"
         )?;
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS booru_blocked_md5 ON booru_blocked (md5);

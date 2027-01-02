@@ -686,6 +686,150 @@ pub fn creator_overview(core: &Core) -> Result<Vec<CreatorHydrus>> {
     Ok(out)
 }
 
+/// Booru coverage is a separate, overlapping view of known files, not an
+/// additional import queue. Each SHA counts once per board and destination.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BooruHydrus {
+    pub booru: String,
+    pub label: String,
+    pub counts: Vec<ClientCounts>,
+}
+
+// Start at known library rows, not the potentially enormous Booru cache.
+// Separate exact-hash probes let SQLite use both Booru hash indexes.
+const BOORU_LIBRARY_MATCHES: &str = "
+    WITH matches AS (
+        SELECT l.id, b.booru FROM library_files l
+        CROSS JOIN booru_posts b ON b.sha256 = lower(l.sha256)
+        WHERE l.quality IS NULL AND length(l.sha256)=64
+        UNION
+        SELECT l.id, b.booru FROM library_files l
+        CROSS JOIN booru_posts b ON b.md5 = lower(l.md5)
+        WHERE l.quality IS NULL AND length(l.md5)=32 AND length(l.sha256)=64
+          AND (b.sha256 IS NULL OR b.sha256=lower(l.sha256))
+          AND (b.md5_ok IS NULL OR b.md5_ok IN (1,'1'))
+        UNION
+        SELECT id, NULL FROM library_files
+        WHERE quality IS NULL AND post_id LIKE 'booru-%'
+    )
+    SELECT l.id, l.site, l.service, l.creator_id, l.post_id, lower(l.sha256),
+           m.booru, s.state, h.state
+    FROM matches m JOIN library_files l ON l.id=m.id
+    LEFT JOIN hydrus_sync s ON s.client_id=?1 AND s.library_id=l.id
+    LEFT JOIN hydrus_files h ON h.client_id=?1 AND h.sha256=lower(l.sha256)
+";
+
+// Existing Hydrus-only files may also be in the index. These are present
+// hashes, never remote-only unacquired listings. For MD5-only cross-board
+// matches demand a previously verified MD5-to-SHA link.
+const BOORU_HYDRUS_MATCHES: &str = "
+    SELECT h.sha256, b.booru FROM hydrus_files h
+    CROSS JOIN booru_posts b ON b.sha256=h.sha256
+    WHERE h.client_id=?1 AND h.state='present'
+    UNION
+    SELECT h.sha256, b.booru FROM hydrus_files h
+    CROSS JOIN booru_posts known ON known.sha256=h.sha256
+    CROSS JOIN booru_posts b ON b.md5=known.md5
+    WHERE h.client_id=?1 AND h.state='present' AND known.md5_ok IN (1,'1')
+      AND length(known.md5)=32 AND (b.md5_ok IS NULL OR b.md5_ok IN (1,'1'))
+      AND (b.sha256 IS NULL OR b.sha256=h.sha256)
+";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum CoverageState { Held, Waiting, Retry, Sent, Deleted }
+
+fn coverage_state(sync: Option<&str>, membership: Option<&str>) -> CoverageState {
+    match membership {
+        Some("present") => return CoverageState::Sent,
+        Some("deleted" | "trashed") => return CoverageState::Deleted,
+        _ => {}
+    }
+    match sync {
+        Some("done") if membership.is_none() => CoverageState::Sent,
+        Some("deleted") if membership.is_none() => CoverageState::Deleted,
+        Some("skipped") => CoverageState::Held,
+        Some("retry") => CoverageState::Retry,
+        _ => CoverageState::Waiting,
+    }
+}
+
+fn booru_counts_on(
+    conn: &r2d2_sqlite::rusqlite::Connection,
+    targets: &Targets,
+) -> Result<BTreeMap<String, Vec<ClientCounts>>> {
+    let mut out: BTreeMap<String, Vec<ClientCounts>> = BTreeMap::new();
+    let mut library = conn.prepare_cached(BOORU_LIBRARY_MATCHES)?;
+    let mut hydrus = conn.prepare_cached(BOORU_HYDRUS_MATCHES)?;
+    for c in &targets.clients {
+        // Unknown-hash legacy records retain their own identity until hashed.
+        let mut files: HashMap<(String, String), CoverageState> = HashMap::new();
+        let mut rows = library.query([&c.id])?;
+        while let Some(r) = rows.next()? {
+            let id: i64 = r.get(0)?;
+            let site: String = r.get(1)?;
+            let service: String = r.get(2)?;
+            let creator: String = r.get(3)?;
+            let post: String = r.get(4)?;
+            if !targets.ids(&site, &service, &creator, &post).contains(&c.id) { continue; }
+            let sha: Option<String> = r.get(5)?;
+            let board: Option<String> = r.get(6)?;
+            let board = board.or_else(|| crate::boorus::parse_queue_post_id(&post)
+                .map(|(b, _)| b.key().to_owned()));
+            let Some(board) = board else { continue };
+            let key = sha.filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+                .unwrap_or_else(|| format!("library:{id}"));
+            let sync: Option<String> = r.get(7)?;
+            let membership: Option<String> = r.get(8)?;
+            let state = coverage_state(sync.as_deref(), membership.as_deref());
+            files.entry((board, key)).and_modify(|s| *s = (*s).max(state)).or_insert(state);
+        }
+        let mut rows = hydrus.query([&c.id])?;
+        while let Some(r) = rows.next()? {
+            let sha: String = r.get(0)?;
+            let board: String = r.get(1)?;
+            if sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+                // A known present hash on this client is stronger evidence
+                // than an old delivery state for one of its aliases.
+                files.insert((board, sha.to_ascii_lowercase()), CoverageState::Sent);
+            }
+        }
+        let mut boards: BTreeMap<String, ClientCounts> = BTreeMap::new();
+        for ((board, _), state) in files {
+            let counts = boards.entry(board).or_insert_with(|| ClientCounts {
+                client_id: c.id.clone(), ..Default::default()
+            });
+            match state {
+                CoverageState::Sent => counts.sent += 1,
+                CoverageState::Deleted => { counts.deleted += 1; counts.not_sent += 1; }
+                CoverageState::Held => { counts.held += 1; counts.not_sent += 1; }
+                CoverageState::Waiting => counts.waiting += 1,
+                CoverageState::Retry => { counts.waiting += 1; counts.retrying += 1; }
+            }
+        }
+        for (board, counts) in boards {
+            out.entry(board).or_default().push(counts);
+        }
+    }
+    Ok(out)
+}
+
+pub fn booru_overview(core: &Core) -> Result<Vec<BooruHydrus>> {
+    let targets = Targets::load(core);
+    let conn = core.db.conn()?;
+    let mut counts = booru_counts_on(&conn, &targets)?;
+    for board in core.settings().boorus.active() {
+        counts.entry(board.key().to_owned()).or_default();
+    }
+    let mut out: Vec<_> = counts.into_iter().map(|(booru, counts)| BooruHydrus {
+        label: crate::boorus::Booru::parse(&booru)
+            .map(|b| b.label().to_owned()).unwrap_or_else(|| booru.clone()),
+        booru, counts,
+    }).collect();
+    out.sort_by_cached_key(|r| r.label.to_lowercase());
+    Ok(out)
+}
+
 const IMPORT_PAUSE_KEY: &str = "hydrus_import_paused";
 
 #[derive(Debug, serde::Serialize)]
@@ -1452,6 +1596,8 @@ fn route_tags(
     for (kind_id, tag) in tags {
         let Some(kind) = crate::hydrus::tag_kind(kind_id) else { continue };
         let rule = c.tag_rules.get(*kind_id);
+        let public_mirror_password = *kind_id == "public mirror password";
+        if public_mirror_password && !rule.is_some_and(|r| r.services.as_ref().is_some_and(|s| !s.is_empty())) { continue; }
         let tag = match rule.and_then(|r| r.namespace.as_deref()) {
             Some(ns) => renamed(kind, tag, ns),
             None => tag.clone(),
@@ -1463,9 +1609,16 @@ fn route_tags(
         };
         for s in services {
             match tag_repository(&s, known) {
+                Some(false) if public_mirror_password => continue,
                 Some(false) => {}
                 Some(true) => {
-                    if !kind.public || private_tag_namespace(&tag) {
+                    // Only the dedicated, verified archive-specific source may
+                    // produce a repository password tag. Other credential
+                    // tags remain blocked, even when renamed or opted in.
+                    let verified_password_tag = public_mirror_password && tag.strip_prefix("password hex:")
+                        .is_some_and(|v| !v.is_empty() && v.len() % 2 == 0 && v.bytes().all(|b| b.is_ascii_hexdigit()));
+                    if !kind.public || (private_tag_namespace(&tag) && !verified_password_tag)
+                        || (public_mirror_password && !verified_password_tag) {
                         continue;
                     }
                     if kind.requires_public_opt_in && !rule.is_some_and(|r| {
@@ -1891,6 +2044,13 @@ impl Extra {
         }
         self
     }
+    fn with_public_mirror_password(mut self, password: Option<&str>) -> Self {
+        if let Some(p) = password.filter(|p| !p.is_empty()) {
+            self.tags.push(("public mirror password", format!("password hex:{}", hex::encode(p.as_bytes()))));
+        }
+        self
+    }
+
 }
 
 /// Import a file: by its path when Hydrus runs on this computer, else by
@@ -2749,8 +2909,23 @@ async fn round(core: &Arc<Core>, c: &HydrusClient, session: &mut Session) -> Res
             Ok((state, note)) => {
                 mark(core, &c.id, row.id, state, note)?;
                 session.send_progress.settle(row.id, Some(state), &job);
-                if state == "done" && known.get(sha).map(|k| k.state) != Some("present") {
-                    imported.push(sha.clone());
+                if state == "done" {
+                    let new = known.get(sha).map(|k| k.state) != Some("present");
+                    if core.settings().hydrus.clean_up {
+                        // Record the new file's state before querying all aliases,
+                        // and reclaim this one path immediately. Cleanup failures
+                        // do not turn a completed import into a retry.
+                        let refreshed = if new {
+                            refresh_import_states(core, &api, &c.id, std::slice::from_ref(sha)).await
+                        } else { Ok(()) };
+                        if let Err(e) = refreshed {
+                            log::warn!("hydrus {}: refreshing completed import: {e}", c.name);
+                        } else if let Err(e) = crate::hydrus_cleanup::after_import(core, &row.dest, sha).await {
+                            log::warn!("hydrus {}: incremental clean-up: {e}", c.name);
+                        }
+                    } else if new {
+                        imported.push(sha.clone());
+                    }
                 }
             }
             Err(e @ Error::NetworkPaused) => return Err(e),
@@ -2970,6 +3145,16 @@ fn archive_password(core: &Core, id: i64) -> Option<String> {
             |r| r.get(0),
         )
         .ok()
+}
+
+/// Only a proven password tied to the current archive hash is eligible.
+fn public_mirror_password(core: &Core, id: i64, archive_sha: &str) -> Option<String> {
+    core.db.conn().ok()?.query_row(
+        "SELECT a.password FROM archive_passwords a JOIN library_files l ON l.id=a.archive_id
+         WHERE a.archive_id=?1 AND length(a.public_mirror_sha)=64 AND a.public_mirror_sha=l.sha256 COLLATE NOCASE
+           AND a.public_mirror_sha=?2 COLLATE NOCASE",
+        params![id, archive_sha], |r| r.get(0)
+    ).ok()
 }
 
 /// An archive was extracted (again): look at it afresh.
@@ -3204,7 +3389,10 @@ async fn send_archive(
             };
             let states = api.file_states(std::slice::from_ref(&sha)).await?;
             record_states(core, &c.id, &states)?;
-            let extra = Extra::default().with_password(password.as_deref());
+            // Repository tags belong to the exact verified archive hash,
+            // never to extracted members. The source may be an extracted twin.
+            let public_password = public_mirror_password(core, source, &sha);
+            let extra = Extra::default().with_password(password.as_deref()).with_public_mirror_password(public_password.as_deref());
             if imports_paused(core)? { return Ok(("paused", None)); }
             let (state, note) = send_one(
                 core,
@@ -3247,46 +3435,125 @@ async fn send_archive(
     Ok(("done", Some(notes.join("; "))))
 }
 
+/// A destructive archive action needs stricter proof than deduplication,
+/// which intentionally treats deleted and trashed files as already-known.
+fn archive_drop_members(core: &Core, row: &Row, folder: &Path, targets: &[String]) -> Result<Option<Vec<Member>>> {
+    if targets.is_empty() || crate::activity::archive_busy(row.id) {
+        return Ok(None);
+    }
+    let conn = core.db.conn()?;
+    let same: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM library_files WHERE id=?1 AND dest=?2 AND extracted_to=?3 AND quality IS NULL AND missing_at IS NULL)",
+        params![row.id, row.dest, folder.to_string_lossy()], |r| r.get(0),
+    )?;
+    if !same { return Ok(None); }
+    for id in targets {
+        let done: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM hydrus_sync WHERE client_id=?1 AND library_id=?2 AND state='done')",
+            params![id, row.id], |r| r.get(0),
+        )?;
+        if !done { return Ok(None); }
+    }
+    let contents = sort_members(read_members(&conn, row.id)?);
+    if contents.media.is_empty() || !contents.other.is_empty() || !contents.nested.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(contents.media))
+}
+
 /// Once every client an archive of only images and videos goes to has what
 /// was inside, delete the archive (Settings); its extracted files stay.
-async fn drop_media_archive(core: &Core, row: &Row) {
+async fn drop_media_archive(core: &Arc<Core>, row: &Row) {
     let settings = core.settings().hydrus;
-    if !settings.drop_media_archives || !Path::new(&row.dest).is_file() {
-        return;
-    }
-    let Some(folder) = crate::media::extracted_folder_of(core, row.id) else {
-        return;
-    };
+    let allow = || core.settings().hydrus.drop_media_archives && !imports_paused(core).unwrap_or(true);
+    if !allow() || !Path::new(&row.dest).is_file() { return; }
+    let Some(folder) = crate::media::extracted_folder_of(core, row.id) else { return; };
     let resolver = Targets::load(core);
     let targets = resolver.ids(&row.site, &row.service, &row.creator_id, &row.post_id);
-    if targets.is_empty() {
+    let Ok(Some(members)) = archive_drop_members(core, row, &folder, targets) else { return; };
+    let mut hashes: Vec<_> = members.iter().map(|m| m.sha.clone()).collect();
+    hashes.sort_unstable();
+    hashes.dedup();
+    for id in targets {
+        let Some(client) = settings.clients.iter().find(|c| &c.id == id) else { return; };
+        if !core.hydrus.is_online(id) || !allow() { return; }
+        let Ok(api) = Api::for_core(core, client) else { return; };
+        for chunk in hashes.chunks(100) {
+            let Ok(states) = api.file_states(chunk).await else { return; };
+            if record_states(core, id, &states).is_err() { return; }
+            // The normal loose-file round learns shard mappings after its
+            // imports. Archive-only batches need the same opportunity now.
+            learn_folders(core, &api, client, chunk).await;
+            for sha in chunk {
+                if !allow() { return; }
+                let Some(state) = states.iter().find(|s| s.hash.eq_ignore_ascii_case(sha) && s.state == "present") else { return; };
+                // No mapped byte proof means keep the archive, even when
+                // Hydrus's API says it was previously imported.
+                if !matches!(verify_import_destination(core, &api, client, sha, Some(state)).await, Ok(VERIFIED_IMPORT)) {
+                    return;
+                }
+            }
+        }
+    }
+
+    // The source, route and manifest may have changed while Hydrus was
+    // queried. Never delete a different set of volumes from the original.
+    let _save = core.content_commit.lock().await;
+    if !allow() { return; }
+    let current = Targets::load(core);
+    let current_targets = current.ids(&row.site, &row.service, &row.creator_id, &row.post_id);
+    if current_targets != targets
+        || archive_drop_members(core, row, &folder, targets).ok().flatten().as_ref() != Some(&members) {
         return;
     }
-    let Ok(conn) = core.db.conn() else {
-        return;
-    };
-    let all_done = targets.iter().all(|id| {
-        conn.query_row(
-            "SELECT 1 FROM hydrus_sync WHERE client_id = ?1 AND library_id = ?2 AND state = 'done'",
-            params![id, row.id],
-            |_| Ok(()),
-        )
-        .is_ok()
-    });
-    if !all_done {
-        return;
+    let root = core.download_root();
+    let volumes = crate::extract::volumes(Path::new(&row.dest));
+    if volumes.is_empty() { return; }
+    let mut protected = Vec::new();
+    for client in &core.settings().hydrus.clients {
+        let Ok(map) = crate::hydrus_store::folder_map(core, &client.id) else { return; };
+        for dir in map.into_values().chain(client.storage_roots.iter().cloned()) {
+            if let Ok(path) = Path::new(&dir).canonicalize() { protected.push(path); }
+        }
+    }
+    let Ok(conn) = core.db.conn() else { return; };
+    let mut source = Vec::new();
+    for path in &volumes {
+        if !crate::download::managed_file(&root, path)
+            || path.canonicalize().ok().is_none_or(|path| protected.iter().any(|dir| path.starts_with(dir))) {
+            return;
+        }
+        let Ok((sha, count)) = conn.query_row(
+            &format!("SELECT sha256,(SELECT count(*) FROM library_files WHERE dest=?1 COLLATE {}) FROM library_files
+             WHERE dest=?1 AND site=?2 AND service=?3 AND creator_id=?4 AND post_id=?5
+               AND missing_at IS NULL AND quality IS NULL", crate::download::PATH_COLLATION),
+            params![path.to_string_lossy(), row.site, row.service, row.creator_id, row.post_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+        ) else { return; };
+        if count != 1 { return; }
+        source.push((path.clone(), sha));
     }
     drop(conn);
-    // Only images and videos, every one in every target client.
-    if !media_archive_in_hydrus(core, row.id, targets) {
+    let checked = tokio::task::spawn_blocking(move || source.iter().all(|(path, sha)| {
+        crate::library_verify::verify_path(path, &root, sha) == crate::library_verify::Outcome::Matched
+    })).await.unwrap_or(false);
+    // The existing archive setting retains local extracted members; require
+    // those real files still match the archive index before deleting volumes.
+    let dir = folder.clone();
+    let manifest = members.clone();
+    let local = tokio::task::spawn_blocking(move || manifest.iter().all(|member| {
+        let Some((path, _)) = crate::media::checked_member_paths(&dir, &member.rel) else { return false; };
+        crate::download::managed_file(&dir, &path)
+            && crate::library_verify::verify_path(&path, &dir, &member.sha) == crate::library_verify::Outcome::Matched
+    })).await.unwrap_or(false);
+    if !checked || !local || !allow()
+        || volumes != crate::extract::volumes(Path::new(&row.dest))
+        || archive_drop_members(core, row, &folder, targets).ok().flatten().as_ref() != Some(&members)
+        || Targets::load(core).ids(&row.site, &row.service, &row.creator_id, &row.post_id) != targets {
         return;
     }
-    let _save = core.content_commit.lock().await;
     match core.after_extract(row.id, &folder.to_string_lossy(), true) {
-        Ok(true) => log::info!(
-            "hydrus: deleted {} (its images and videos are in Hydrus)",
-            row.name
-        ),
+        Ok(true) => log::info!("hydrus: deleted {} (all media members verified in Hydrus)", row.name),
         Ok(false) => {}
         Err(e) => log::warn!("hydrus: deleting {}: {e}", row.name),
     }
@@ -3950,6 +4217,70 @@ pub fn spawn(core: Arc<Core>) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn booru_coverage_deduplicates_per_site_and_respects_routing_and_hashes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = crate::db::Db::open(&tmp.path().join("booru-sync.db")).unwrap();
+        let conn = db.conn().unwrap();
+        let sha = "a".repeat(64);
+        let waiting = "b".repeat(64);
+        let only_hydrus = "c".repeat(64);
+        let conflict = "d".repeat(64);
+        let md5 = "1".repeat(32);
+        let md5_waiting = "2".repeat(32);
+        let md5_hydrus = "3".repeat(32);
+        for (n, post, hash, digest) in [
+            (1, "booru-danbooru-1", &sha, &md5),
+            (2, "booru-gelbooru-2", &sha, &md5),
+            (3, "booru-danbooru-3", &waiting, &md5_waiting),
+        ] {
+            conn.execute("INSERT INTO library_files(id,site,service,creator_id,post_id,url,dest,name,sha256,md5,completed_at)
+                VALUES(?1,'kemono','patreon','fixture',?2,?2,?2,'fixture',?3,?4,0)",
+                params![n,post,hash,digest]).unwrap();
+        }
+        for (board, post, hash, digest, ok) in [
+            ("danbooru","1",Some(sha.as_str()),md5.as_str(),Some(1)),
+            ("gelbooru","2",None,md5.as_str(),None),
+            ("gelbooru","22",None,md5.as_str(),None), // same bytes; no second count
+            ("xbooru","4",Some(conflict.as_str()),md5.as_str(),Some(0)), // claimed MD5 is wrong
+            ("e621","5",None,md5.as_str(),Some(0)), // known bad provider MD5
+            ("danbooru","3",Some(waiting.as_str()),md5_waiting.as_str(),Some(1)),
+            ("gelbooru","6",Some(only_hydrus.as_str()),md5_hydrus.as_str(),Some(1)),
+            ("danbooru","7",None,md5_hydrus.as_str(),None),
+        ] {
+            conn.execute("INSERT INTO booru_posts(booru,post_id,url,sha256,md5,md5_ok,fetched_at)
+                VALUES(?1,?2,'fixture',?3,?4,?5,0)",params![board,post,hash,digest,ok]).unwrap();
+        }
+        conn.execute("INSERT INTO hydrus_files(client_id,sha256,state,checked_at)
+            VALUES('h1',?1,'present',0),('h1',?2,'present',0)",params![sha,only_hydrus]).unwrap();
+        conn.execute("INSERT INTO hydrus_sync(client_id,library_id,state,updated_at)
+            VALUES('h1',1,'done',0),('h1',3,'retry',0)",[]).unwrap();
+        let mut targets = Targets {
+            clients: vec![HydrusClient { id: "h1".into(), ..Default::default() },
+                HydrusClient { id: "h2".into(), ..Default::default() }],
+            global: vec!["h1".into()], ..Default::default()
+        };
+        // Known unrelated cache rows are never queued.
+        let counts = booru_counts_on(&conn, &targets).unwrap();
+        assert_eq!(counts.len(),2); // neither wrong hash association is credited
+        let d = &counts["danbooru"][0];
+        let g = &counts["gelbooru"][0];
+        assert_eq!((d.client_id.as_str(),d.sent,d.waiting,d.retrying),("h1",2,1,1));
+        assert_eq!((g.client_id.as_str(),g.sent,g.waiting),("h1",2,0));
+
+        // Routed delivery goes to the selected client, not every configured client.
+        targets.posts.insert(("patreon".into(),"booru-danbooru-3".into()),vec!["h2".into()]);
+        let counts = booru_counts_on(&conn, &targets).unwrap();
+        assert_eq!((counts["danbooru"][0].sent,counts["danbooru"][0].waiting),(2,0));
+        assert_eq!((counts["danbooru"][1].client_id.as_str(),counts["danbooru"][1].waiting),("h2",1));
+        assert_eq!(counts["gelbooru"].len(),1);
+
+        conn.execute("UPDATE hydrus_files SET state='trashed' WHERE sha256=?1",[&sha]).unwrap();
+        let counts=booru_counts_on(&conn,&targets).unwrap();
+        assert_eq!((counts["danbooru"][0].sent,counts["danbooru"][0].deleted),(1,1));
+        assert_eq!((counts["gelbooru"][0].sent,counts["gelbooru"][0].deleted),(1,1));
+    }
+
     #[tokio::test]
     async fn import_priority_precedes_page_limit_and_pause_finishes_current_file() {
         let tmp = tempfile::tempdir().unwrap();
@@ -4033,6 +4364,7 @@ mod tests {
         settings.hydrus.clients = vec![c1.clone(), c2.clone()];
         settings.hydrus.default_client = c1.id.clone();
         settings.hydrus.always_push = true;
+        settings.hydrus.clean_up = true;
         let core = Arc::new(Core::new(
             app.handle().clone(), db.clone(), Arc::new(crate::http::Http::new(db.clone()).unwrap()),
             settings, crate::storage::Dirs::for_test(tmp.path()),
@@ -4066,13 +4398,13 @@ mod tests {
         }
         mark(&core,"h1",ids[0],"done",None).unwrap();
         assert_eq!(crate::hydrus_cleanup::preview(&core).unwrap().files,0);
-        assert_eq!(crate::hydrus_cleanup::run(&core).await.unwrap().files,0);
+        assert_eq!(crate::hydrus_cleanup::after_import(&core, &path.to_string_lossy(), &sha).await.unwrap().files,0);
         assert!(path.is_file());
 
         mark(&core,"h2",ids[1],"done",None).unwrap();
         assert_eq!(crate::hydrus_cleanup::preview(&core).unwrap().files,1);
         std::fs::write(&dests[1],b"corrupt mapped destination").unwrap();
-        let result = crate::hydrus_cleanup::run(&core).await.unwrap();
+        let result = crate::hydrus_cleanup::after_import(&core, &path.to_string_lossy(), &sha).await.unwrap();
         assert_eq!((result.files,result.kept),(0,1));
         assert!(path.is_file());
 
@@ -4082,7 +4414,7 @@ mod tests {
         let conn = db.conn().unwrap();
         conn.execute("UPDATE hydrus_folders SET prefix='00' WHERE client_id='h2'", []).unwrap();
         drop(conn);
-        let result = crate::hydrus_cleanup::run(&core).await.unwrap();
+        let result = crate::hydrus_cleanup::after_import(&core, &path.to_string_lossy(), &sha).await.unwrap();
         assert_eq!((result.files,result.kept),(0,1));
         assert!(path.is_file());
         let conn = db.conn().unwrap();
@@ -4091,7 +4423,9 @@ mod tests {
         set_import_paused(&core, true).unwrap();
         assert_eq!(crate::hydrus_cleanup::run_automatic(&core, None).await.unwrap().files,0);
         assert!(path.is_file());
-        let result = crate::hydrus_cleanup::run(&core).await.unwrap();
+        assert_eq!(crate::hydrus_cleanup::after_import(&core, &path.to_string_lossy(), &sha).await.unwrap().files,0);
+        set_import_paused(&core, false).unwrap();
+        let result = crate::hydrus_cleanup::after_import(&core, &path.to_string_lossy(), &sha).await.unwrap();
         assert_eq!((result.files,result.destination_verified,result.destination_api_only),(1,2,0));
         assert!(!path.exists());
         let conn = db.conn().unwrap();
@@ -4330,7 +4664,7 @@ mod tests {
         assert_eq!(r["ptr"], vec!["name:hello"]);
         assert_eq!(r["mine2"], vec!["filename:page 05"]);
         let mismatch = [("booru mismatch", crate::boorus::HASH_MISMATCH_TAG.to_string())];
-        assert_eq!(route_tags(&c, &known, MY_TAGS, &mismatch).0[MY_TAGS], vec![crate::boorus::HASH_MISMATCH_TAG]);
+        assert_eq!(route_tags(&c, &known, MY_TAGS, &mismatch).0[MY_TAGS], vec!["argonaut:booru md5 mismatch"]);
         c.tag_rules.insert(
             "booru mismatch".into(),
             TagRule { services: Some(vec!["ptr".into(), "mine2".into()]), namespace: None, public_services: vec!["ptr".into()] },
@@ -4339,6 +4673,12 @@ mod tests {
         assert!(!unavailable);
         assert!(!routed.contains_key("ptr"));
         assert_eq!(routed["mine2"], vec![crate::boorus::HASH_MISMATCH_TAG]);
+        for namespace in ["stashddl", "custom"] {
+            c.tag_rules.get_mut("booru mismatch").unwrap().namespace = Some(namespace.into());
+            let (routed, unavailable) = route_tags(&c, &known, MY_TAGS, &mismatch);
+            assert!(!unavailable && !routed.contains_key("ptr"));
+            assert_eq!(routed["mine2"], vec![format!("{namespace}:booru md5 mismatch")]);
+        }
         // Unknown, file and rating services cannot receive any kind.
         let (r, unavailable) = route_tags(&HydrusClient::default(), &[], "unknown", &tags);
         assert!(r.is_empty() && unavailable);
@@ -4402,6 +4742,44 @@ mod tests {
         assert_eq!(r["mine2"], vec!["comic"]);
         assert!(r["ptr"].contains(&"comic".into()));
         assert!(!r.contains_key("files") && !r.contains_key("rating") && !r.contains_key("removed"));
+    }
+
+    #[test]
+    fn verified_public_mirror_password_requires_its_own_repository_consent() {
+        use crate::hydrus::{HydrusService, TagRule};
+        let service = |key: &str, kind: i64| HydrusService {
+            key: key.into(), name: key.into(), kind, kind_name: String::new(),
+            tag_service: true, tag_repository: kind == 0, file_domain: false,
+        };
+        let known = vec![service(MY_TAGS, 5), service("ptr", 0), service("other", 0)];
+        let mut c = HydrusClient::default();
+        let password = "synthetic";
+        let extra = Extra::default().with_password(Some(password)).with_public_mirror_password(Some(password));
+        let tag = format!("password hex:{}", hex::encode(password));
+        let (routes, unavailable) = route_tags(&c, &known, MY_TAGS, &extra.tags);
+        assert!(!unavailable);
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[MY_TAGS], vec![tag.clone()]);
+        c.tag_rules.insert("password".into(), TagRule {
+            services: Some(vec![MY_TAGS.into(), "ptr".into()]), public_services: vec!["ptr".into()], namespace: None,
+        });
+        c.tag_rules.insert("public mirror password".into(), TagRule {
+            services: Some(vec![MY_TAGS.into(), "ptr".into(), "other".into()]), public_services: vec![], namespace: None,
+        });
+        assert!(!route_tags(&c, &known, MY_TAGS, &extra.tags).0.contains_key("ptr"));
+        c.tag_rules.get_mut("public mirror password").unwrap().public_services = vec!["ptr".into()];
+        // Extracted members use only with_password, like any unverified
+        // archive. Even when the repository rule is on, they stay private.
+        let member = Extra::default().with_password(Some(password));
+        assert!(!route_tags(&c, &known, MY_TAGS, &member.tags).0.contains_key("ptr"));
+        assert_eq!(route_tags(&c, &known, MY_TAGS, &member.tags).0[MY_TAGS], vec![tag.clone()]);
+        let (routes, unavailable) = route_tags(&c, &known, MY_TAGS, &extra.tags);
+        assert!(!unavailable);
+        assert_eq!(routes[MY_TAGS], vec![tag.clone()]);
+        assert_eq!(routes["ptr"], vec![tag]);
+        assert!(!routes.contains_key("other"));
+        let forged = [("public mirror password", "password:fixture".into()), ("public mirror password", "password hex:not hex".into())];
+        assert!(route_tags(&c, &known, MY_TAGS, &forged).0.is_empty());
     }
 
     #[test]
@@ -4558,11 +4936,13 @@ mod tests {
         let app = tauri::test::mock_app();
         let db = crate::db::Db::open(&tmp.join("t.db")).unwrap();
         let http = Arc::new(crate::http::Http::new(db.clone()).unwrap());
+        let mut settings = crate::settings::Settings::default();
+        settings.download_root = tmp.join("dl").to_string_lossy().into_owned();
         let core = Arc::new(Core::new(
             app.handle().clone(),
             db,
             http,
-            crate::settings::Settings::default(),
+            settings,
             crate::storage::Dirs::for_test(&tmp),
         ));
         let dl = tmp.join("dl");
@@ -4586,13 +4966,14 @@ mod tests {
         for name in ["media.zip", "mixed.zip", "nested.zip", "broken.zip"] {
             let dest = dl.join(name);
             conn.execute(
-                "INSERT INTO library_files (site, service, creator_id, post_id, url, dest, name, size, completed_at)
-                 VALUES ('kemono', 'patreon', '42', '7', ?1, ?2, ?3, ?4, 0)",
+                "INSERT INTO library_files (site, service, creator_id, post_id, url, dest, name, size, sha256, completed_at)
+                 VALUES ('kemono', 'patreon', '42', '7', ?1, ?2, ?3, ?4, ?5, 0)",
                 params![
                     format!("https://kemono.su/data/{name}"),
                     dest.to_string_lossy(),
                     name,
-                    std::fs::metadata(&dest).unwrap().len() as i64
+                    std::fs::metadata(&dest).unwrap().len() as i64,
+                    sha256_of(&dest).unwrap()
                 ],
             )
             .unwrap();
@@ -4617,7 +4998,9 @@ mod tests {
         s.hydrus.clients = vec![c.clone()];
         s.hydrus.default_client = c.id.clone();
         s.hydrus.always_push = true;
+        s.hydrus.drop_media_archives = false;
         core.update_settings(s).unwrap();
+        core.hydrus.set_online_for_test(&c);
         let mut session = Session::default();
         while round(&core, &c, &mut session).await.unwrap() {}
 
@@ -4674,8 +5057,36 @@ mod tests {
             Some(true)
         );
 
+        // Destructive proof must be live: a stale present cache, a corrupt
+        // destination shard, or an unverified archive source cannot authorize deletion.
+        let archive = dl.join("media.zip");
+        let source_hash = sha256_of(&archive).unwrap();
+        let row_for_drop = Row { id: ids["media.zip"], site: "kemono".into(), service: "patreon".into(),
+            creator_id: "42".into(), post_id: "7".into(), url: String::new(),
+            dest: archive.to_string_lossy().into_owned(), name: "media.zip".into(), sha256: Some(source_hash) };
+        let mut s = core.settings();
+        s.hydrus.drop_media_archives = true;
+        core.update_settings(s).unwrap();
+        let hash_a = sha256_of(&dl.join("media/a.png")).unwrap();
+        fake.have.lock().remove(&hash_a);
+        drop_media_archive(&core, &row_for_drop).await;
+        assert!(archive.is_file());
+        fake.have.lock().insert(hash_a.clone());
+        let shard = tmp.join("storage").join(format!("f{}", &hash_a[..2]));
+        std::fs::create_dir_all(&shard).unwrap();
+        let target = shard.join(format!("{hash_a}.png"));
+        std::fs::write(&target, b"corrupt mapped destination").unwrap();
+        core.db.conn().unwrap().execute(
+            "INSERT OR REPLACE INTO hydrus_folders(client_id,prefix,dir) VALUES('h1',?1,?2)",
+            params![&hash_a[..2], shard.to_string_lossy()],
+        ).unwrap();
+        drop_media_archive(&core, &row_for_drop).await;
+        assert!(archive.is_file());
+        std::fs::write(&target, b"A").unwrap();
+        drop_media_archive(&core, &row_for_drop).await;
+
         // The archive of only images is gone; its files and the others stay.
-        assert!(!dl.join("media.zip").exists());
+        assert!(!archive.exists());
         assert!(dl.join("media/sub/b.jpg").exists());
         assert!(dl.join("mixed.zip").exists() && dl.join("nested.zip").exists());
         let dest: String = core

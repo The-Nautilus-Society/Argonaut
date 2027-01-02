@@ -22,10 +22,11 @@ Some old strings remain as interoperability identifiers, not UI names:
   and the `stashddl-v…` filename prefix. New backups use `argonaut.db` and
   `argonaut-v…`. Restore accepts both.
 - Shared-cache and linked-account export format identifiers
-  (`stashddl-booru-cache`, `stashddl-linked-accounts`) and the Hydrus
-  hash-mismatch namespace `stashddl` are data contracts. Existing Hydrus
-  page names and access keys are retained; newly configured defaults use
-  the current brand.
+  (`stashddl-booru-cache`, `stashddl-linked-accounts`) are data contracts.
+  The old `stashddl:booru md5 mismatch` spelling remains an accepted library
+  search alias. Newly generated mismatch tags use `argonaut:booru md5 mismatch`
+  unless a custom Hydrus namespace was configured. Existing Hydrus page names
+  and access keys are retained; newly configured defaults use the current brand.
 - Old environment-variable names remain accepted so existing development
   workflows continue to work.
 - The About dialog and README still mention the former name so people

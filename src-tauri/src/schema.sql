@@ -160,6 +160,8 @@ CREATE TABLE IF NOT EXISTS archive_download_requests (
 );
 CREATE INDEX IF NOT EXISTS downloads_post ON downloads (site, service, creator_id, post_id);
 CREATE INDEX IF NOT EXISTS downloads_platform_post ON downloads (service, post_id, status);
+-- Incremental Hydrus cleanup checks one folder's unfinished downloads.
+CREATE INDEX IF NOT EXISTS downloads_pending_dest ON downloads (dest COLLATE NOCASE) WHERE status != 'done';
 
 -- Raw API response cache (stale-while-offline).
 CREATE TABLE IF NOT EXISTS http_cache (
@@ -267,7 +269,8 @@ END;
 CREATE TABLE IF NOT EXISTS archive_passwords (
     archive_id INTEGER PRIMARY KEY,
     password   TEXT NOT NULL,
-    found_at   INTEGER NOT NULL
+    found_at   INTEGER NOT NULL,
+    public_mirror_sha TEXT
 );
 
 -- The password (as the host wants it: Gofile takes its SHA-256) that

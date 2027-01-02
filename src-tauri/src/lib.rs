@@ -446,6 +446,7 @@ pub fn run() {
             commands::hydrus_set_creator_clients,
             commands::hydrus_set_post_clients,
             commands::hydrus_creator_overview,
+            commands::hydrus_booru_overview,
             commands::hydrus_sync_controls,
             commands::hydrus_set_import_paused,
             commands::hydrus_set_creator_priority,

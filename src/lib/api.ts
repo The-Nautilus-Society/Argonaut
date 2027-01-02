@@ -1997,6 +1997,12 @@ export interface ClientCounts {
   notSent: number;
 }
 
+export interface BooruHydrus {
+  booru: BooruKey;
+  label: string;
+  counts: ClientCounts[];
+}
+
 export interface CreatorHydrus {
   site: SiteId;
   service: string;
@@ -2561,6 +2567,7 @@ export const api = {
   hydrusSetPostClients: (r: Ref, postId: string, clients: string[] | null) =>
     invoke<void>("hydrus_set_post_clients", { ...r, postId, clients }),
   hydrusCreatorOverview: () => invoke<CreatorHydrus[]>("hydrus_creator_overview"),
+  hydrusBooruOverview: () => invoke<BooruHydrus[]>("hydrus_booru_overview"),
   hydrusCleanupPreview: () => invoke<CleanupPlan>("hydrus_cleanup_preview"),
   hydrusCleanupRun: () => invoke<CleanupResult>("hydrus_cleanup_run"),
   relayoutLibrary: (creatorTemplate: string, postTemplate: string, fileTemplate: string, again = false) =>

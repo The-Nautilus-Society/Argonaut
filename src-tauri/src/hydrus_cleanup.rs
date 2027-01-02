@@ -243,16 +243,45 @@ pub(crate) async fn run_automatic(core: &Arc<Core>, busy_cursor: Option<&mut i64
     run_inner(core, true, busy_cursor).await
 }
 
+/// Reclaim the just-synced physical pathname without scanning the library.
+pub(crate) async fn after_import(core: &Arc<Core>, dest: &str, sha: &str) -> Result<CleanupResult> {
+    if !core.settings().hydrus.clean_up || crate::hydrus_push::imports_paused(core)? {
+        return Ok(CleanupResult::default());
+    }
+    let (owner, dest, sha) = (core.clone(), dest.to_owned(), sha.to_ascii_lowercase());
+    let candidate = tokio::task::spawn_blocking(move || -> Result<Option<Candidate>> {
+        let path = Path::new(&dest);
+        if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit())
+            || crate::hydrus_push::is_archive(&dest)
+            || !path.starts_with(owner.download_root())
+            || hydrus_dirs(&owner).iter().any(|d| path.starts_with(d)) {
+            return Ok(None);
+        }
+        let Ok(meta) = std::fs::symlink_metadata(path) else { return Ok(None); };
+        if !meta.is_file() { return Ok(None); }
+        let resolver = crate::hydrus_push::Targets::load(&owner);
+        let conn = owner.db.conn()?;
+        let Some((clients, _)) = alias_targets(&conn, &resolver, &dest, &sha)? else { return Ok(None); };
+        Ok(Some(Candidate { dest, sha, size: meta.len() as i64, clients }))
+    }).await.map_err(|e| crate::error::Error::Other(e.to_string()))??;
+    run_selected(core, true, candidate.into_iter().collect(), true).await
+}
+
 async fn run_inner(core: &Arc<Core>, automatic: bool, busy_cursor: Option<&mut i64>) -> Result<CleanupResult> {
-    let paused = || automatic && crate::hydrus_push::imports_paused(core).unwrap_or(true);
-    if paused() { return Ok(CleanupResult::default()); }
+    if automatic && (!core.settings().hydrus.clean_up || crate::hydrus_push::imports_paused(core).unwrap_or(true)) { return Ok(CleanupResult::default()); }
     let c2 = core.clone();
     let cursor = busy_cursor.as_deref().copied();
     let (cands, next) = tokio::task::spawn_blocking(move || candidates(&c2, cursor))
         .await
         .map_err(|e| crate::error::Error::Other(e.to_string()))??;
     if let Some(cursor) = busy_cursor { *cursor = next; }
+    run_selected(core, automatic, cands, false).await
+}
+
+async fn run_selected(core: &Arc<Core>, automatic: bool, cands: Vec<Candidate>, targeted: bool) -> Result<CleanupResult> {
+    let paused = || automatic && (!core.settings().hydrus.clean_up || crate::hydrus_push::imports_paused(core).unwrap_or(true));
     let mut out = CleanupResult::default();
+    if paused() { return Ok(out); }
     if cands.is_empty() {
         return Ok(out);
     }
@@ -440,6 +469,17 @@ async fn run_inner(core: &Arc<Core>, automatic: bool, busy_cursor: Option<&mut i
             }
         }
     }
+    if targeted && !dirs.is_empty() && !paused() {
+        // Only inspect the affected directory and ancestors. A full pending
+        // queue scan per import is expensive on large libraries.
+        for (dir, posts) in dirs.drain() {
+            if paused() { break; }
+            match tidy_after_import(core, &dir, &posts, &root, &excluded_real).await {
+                Ok(n) => out.folders += n,
+                Err(e) => log::warn!("clean-up: kept post metadata because the queue could not be checked: {e}"),
+            }
+        }
+    }
     if !dirs.is_empty() && !paused() {
         // Read after Hydrus requests and file checks, not from the earlier
         // candidate snapshot. If the queue cannot be read, keep metadata.
@@ -515,6 +555,65 @@ impl Pending {
     }
 }
 
+/// Use the same locked post-folder guard after an incremental clean-up.
+async fn tidy_after_import(core: &Arc<Core>, dir: &Path, posts: &Posts, root: &Path,
+                           excluded_real: &[PathBuf]) -> Result<i64> {
+    let _save = core.content_commit.lock().await;
+    if core.download_root() != root || !core.settings().hydrus.clean_up
+        || crate::hydrus_push::imports_paused(core)? { return Ok(0); }
+    let mut conn = core.db.conn()?;
+    let tx = conn.write_transaction()?;
+    let removed = tidy_targeted(&tx, dir, root, posts, excluded_real)?;
+    tx.commit()?;
+    Ok(removed)
+}
+
+/// Indexed prefix search for any unfinished download under a directory.
+fn pending_under(conn: &r2d2_sqlite::rusqlite::Connection, dir: &Path) -> Result<bool> {
+    let base = dir.to_str().ok_or_else(|| crate::error::Error::other("non-Unicode cleanup path"))?;
+    // Windows accepts either separator. Escape LIKE wildcards in the path
+    // itself so a post name containing '%' cannot authorize removal.
+    let pattern = |p: &str, sep: char| format!("{}{sep}%", p.replace('!', "!!").replace('%', "!%").replace('_', "!_"));
+    let normalized = if cfg!(windows) { base.replace('\\', "/") } else { base.to_owned() };
+    let dest = if cfg!(windows) { "replace(dest,char(92),'/')" } else { "dest" };
+    let mut st = conn.prepare_cached(&format!(
+        "SELECT EXISTS(SELECT 1 FROM downloads WHERE status!='done' AND {dest} LIKE ?1 ESCAPE '!')",
+    ))?;
+    Ok(st.query_row([pattern(&normalized, '/')], |r| r.get(0))?)
+}
+
+fn tidy_targeted(conn: &r2d2_sqlite::rusqlite::Connection, dir: &Path, root: &Path, posts: &Posts,
+                 excluded_real: &[PathBuf]) -> Result<i64> {
+    let Some(real_root) = root.canonicalize().ok() else { return Ok(0); };
+    for (service, post) in posts {
+        let pending: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM downloads WHERE service=?1 AND post_id=?2 AND status!='done')",
+            params![service, post], |r| r.get(0),
+        )?;
+        if pending { return Ok(0); }
+    }
+    let mut removed = 0;
+    let mut d = dir.to_path_buf();
+    let mut ids: BTreeSet<String> = posts.iter().map(|(_, id)| id.clone()).collect();
+    while d.starts_with(root) && d != root {
+        let Some(real) = d.canonicalize().ok() else { break; };
+        if real == real_root || !real.starts_with(&real_root)
+            || excluded_real.iter().any(|p| real.starts_with(p) || p.starts_with(&real))
+            || !std::fs::symlink_metadata(&d).is_ok_and(|m| m.file_type().is_dir() && !m.file_type().is_symlink()) {
+            break;
+        }
+        let Some(files) = only_leftovers(&d, &ids) else { break; };
+        if pending_under(conn, &d)? { break; }
+        for f in files { let _ = std::fs::remove_file(f); }
+        if std::fs::remove_dir(&d).is_err() { break; }
+        removed += 1;
+        ids.clear();
+        let Some(parent) = d.parent() else { break; };
+        d = parent.to_path_buf();
+    }
+    Ok(removed)
+}
+
 /// Remove `dir` and the folders above it (up to `root`) when only link
 /// files and post metadata are left. Returns folders removed.
 fn tidy(dir: &Path, root: &Path, post_ids: &BTreeSet<String>, pending: &HashSet<PathBuf>) -> i64 {
@@ -581,7 +680,7 @@ mod tests {
     fn keeps_metadata_until_the_last_queued_file_finishes() {
         let tmp = std::env::temp_dir().join(format!("argonaut-pending-tidy-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
-        let post = tmp.join("creator").join("post");
+        let post = tmp.join("creator").join("post_%");
         std::fs::create_dir_all(&post).unwrap();
         std::fs::write(post.join("post.json"), r#"{"password":"fixture"}"#).unwrap();
         std::fs::write(post.join("123.url"), "fixture link").unwrap();
@@ -599,10 +698,15 @@ mod tests {
         assert_eq!(tidy(&post, &tmp, &ids, &pending.folders), 0);
         assert!(post.join("post.json").exists());
         assert!(post.join("123.url").exists());
+        let posts = [("patreon".into(), "123".into())].into();
+        assert!(pending_under(&db, &post).unwrap());
+        assert_eq!(tidy_targeted(&db, &post, &tmp, &posts, &[]).unwrap(), 0);
+        assert!(post.join("post.json").exists());
         db.execute("UPDATE downloads SET status = 'done'", []).unwrap();
         let pending = Pending::load(&db, &tmp).unwrap();
         assert!(pending.posts.is_empty());
-        assert_eq!(tidy(&post, &tmp, &ids, &pending.folders), 2);
+        assert!(!pending_under(&db, &post).unwrap());
+        assert_eq!(tidy_targeted(&db, &post, &tmp, &posts, &[]).unwrap(), 2);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
